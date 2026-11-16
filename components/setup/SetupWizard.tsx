@@ -10,8 +10,8 @@ import { ThemeToggle } from "@/components/ui/ThemeToggle";
 import { BrandLockup } from "@/components/brand/BrandLockup";
 import Fireflies from "@/components/Fireflies";
 import { type Environment } from "@/lib/utils";
-import { saveSession, clearSession, loadSession } from "@/lib/auth/session";
-import { loadIdentity, markSetupComplete, clearIdentity, clearSetup } from "@/lib/auth/identity";
+import { saveSession, loadSession } from "@/lib/auth/session";
+import { fetchAppUser, markSetupComplete, signOut } from "@/lib/auth/identity";
 
 /* ── Eye toggle for secret fields ── */
 function EyeButton({ show, onToggle }: { show: boolean; onToggle: () => void }) {
@@ -216,14 +216,12 @@ export function SetupWizard() {
 
   const [identityEmail, setIdentityEmail] = useState("");
 
-  /* Require an app identity (signed-in team member) to be here. */
+  /* The app session is enforced by proxy.ts; this only shows who is signed in (and catches a session that ended meanwhile). */
   useEffect(() => {
-    const id = loadIdentity();
-    if (!id) {
-      router.replace("/login");
-      return;
-    }
-    setIdentityEmail(id.email);
+    fetchAppUser().then((user) => {
+      if (user) setIdentityEmail(user.email);
+      else window.location.assign("/login?returnTo=%2Fsetup");
+    });
 
     // Returning from Salesforce sign-in (see connectWithOAuth / the callback page).
     const params = new URLSearchParams(window.location.search);
@@ -287,12 +285,7 @@ export function SetupWizard() {
     } catch {}
   };
 
-  const handleSignOut = () => {
-    clearSession();
-    clearIdentity();
-    clearSetup();
-    router.replace("/login");
-  };
+  const handleSignOut = signOut;
 
   const connectSalesforce = async () => {
     setError("");

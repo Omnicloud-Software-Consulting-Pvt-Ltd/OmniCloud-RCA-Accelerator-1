@@ -6,8 +6,8 @@ import { useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
 import Image from "next/image";
 import NotificationBell from "@/components/notifications/NotificationBell";
-import { loadSession, clearSession } from "@/lib/auth/session";
-import { loadIdentity, isSetupComplete, clearIdentity, clearSetup } from "@/lib/auth/identity";
+import { loadSession } from "@/lib/auth/session";
+import { isSetupComplete, signOut } from "@/lib/auth/identity";
 import type { SessionData } from "@/lib/auth/types";
 
 // ── ORBIT PARTICLE ────────────────────────────────────────────────────────────
@@ -673,10 +673,6 @@ export default function DashboardPage() {
 
   useEffect(() => {
     setMounted(true);
-    if (!loadIdentity()) {
-      router.replace("/login");
-      return;
-    }
     if (!isSetupComplete()) {
       router.replace("/setup");
       return;
@@ -689,12 +685,7 @@ export default function DashboardPage() {
     setSession(s);
   }, [router]);
 
-  const handleSignOut = () => {
-    clearSession();
-    clearIdentity();
-    clearSetup();
-    router.replace("/login");
-  };
+  const handleSignOut = signOut;
 
   if (!mounted || !session) {
     return (

@@ -1,38 +1,35 @@
-import type { IdentityData } from "./types";
+import type { AppUser } from "./types";
+import { clearSession } from "./session";
 
 /**
- * App-level identity (the signed-in Omnicloud team member) and first-run
- * setup state. Both are stored client-side for Phase A routing gates.
+ * Browser-side helpers for the app login (the signed-in user, not the Salesforce connection).
  *
- * - Identity answers "is someone signed in?" (Phase A: dev stub; Phase B: Entra).
- * - The setup flag answers "has the mandatory first-run setup wizard been
- *   completed?" The actual secrets (Anthropic key, Salesforce token) live in
- *   httpOnly cookies; this flag is only a synchronous hint for route gating.
+ * The app session itself is an httpOnly cookie the browser can't read; proxy.ts already redirects pages to /login
+ * when it's missing. These helpers only show who is signed in and start sign-out.
+ *
+ * The setup flag answers "has the first-run setup wizard (Salesforce org + Anthropic key) been completed in this
+ * browser?" — a synchronous hint for page routing, not a secret.
  */
 
-const IDENTITY_KEY = "omnicloud_identity";
 const SETUP_KEY = "omnicloud_setup_complete";
 
-export function saveIdentity(data: IdentityData): void {
+/** The signed-in app user, or null if the session has ended (the caller should then go to /login). */
+export async function fetchAppUser(): Promise<AppUser | null> {
   try {
-    localStorage.setItem(IDENTITY_KEY, JSON.stringify(data));
-  } catch {}
-}
-
-export function loadIdentity(): IdentityData | null {
-  try {
-    const raw = localStorage.getItem(IDENTITY_KEY);
-    if (!raw) return null;
-    return JSON.parse(raw) as IdentityData;
+    const res = await fetch("/api/auth/me", { cache: "no-store" });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { user?: AppUser };
+    return data.user ?? null;
   } catch {
     return null;
   }
 }
 
-export function clearIdentity(): void {
-  try {
-    localStorage.removeItem(IDENTITY_KEY);
-  } catch {}
+/** Clears this browser's local hints, then lets /logout end the app, Salesforce, DocuSign and Cognito sessions. */
+export function signOut(): void {
+  clearSession();
+  clearSetup();
+  window.location.assign("/logout");
 }
 
 export function markSetupComplete(): void {

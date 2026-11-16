@@ -2,14 +2,12 @@
 
 import React, { useState, useEffect } from "react";
 import { motion, useMotionValue, useTransform } from "framer-motion";
-import { useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
 import { OmnionMascot } from "./OmnionMascot";
 import { BrandLockup } from "@/components/brand/BrandLockup";
 import { ThemeToggle } from "@/components/ui/ThemeToggle";
 import Fireflies from "@/components/Fireflies";
 import type { MascotMood } from "@/lib/auth/types";
-import { saveIdentity, loadIdentity, isSetupComplete } from "@/lib/auth/identity";
 
 /* ── TYPEWRITER HOOK ── */
 function useTypewriter(words: string[], speed = 80, pause = 2200) {
@@ -147,23 +145,18 @@ function SystemStatus() {
   );
 }
 
-/* ── MICROSOFT LOGO (4 squares) ── */
-function MicrosoftLogo() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 21 21" aria-hidden="true">
-      <rect x="1" y="1" width="9" height="9" fill="#F25022" />
-      <rect x="11" y="1" width="9" height="9" fill="#7FBA00" />
-      <rect x="1" y="11" width="9" height="9" fill="#00A4EF" />
-      <rect x="11" y="11" width="9" height="9" fill="#FFB900" />
-    </svg>
-  );
-}
-
 /* ══════════════════════════════════════════════════════════
-   MAIN LOGIN PAGE
+   MAIN LOGIN PAGE — the welcome screen before sign-in. The actual login form (password, MFA, Microsoft / Google)
+   is Cognito's: "Sign in" navigates to `signInHref` (/login/start), which hands over to Cognito.
 ══════════════════════════════════════════════════════════ */
-export function LoginPage() {
-  const router = useRouter();
+export function LoginPage({ signInHref, trialHref, devMode }: {
+  /** /login/start?returnTo=… */
+  signInHref: string;
+  /** The website's pricing page, where a plan is picked before sign-up. */
+  trialHref: string;
+  /** AUTH_DEV_BYPASS is on (local development): "Sign in" signs in a test user without Cognito. */
+  devMode: boolean;
+}) {
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme !== "light";
 
@@ -177,27 +170,12 @@ export function LoginPage() {
   const rotateX = useTransform(mouseY, [-300, 300], [4, -4]);
   const rotateY = useTransform(mouseX, [-300, 300], [-4, 4]);
 
-  /* If already signed in, skip the login screen. */
+  /* Coming back with the browser's Back button restores this page from cache: clear the "Signing in…" state. */
   useEffect(() => {
-    if (loadIdentity()) {
-      router.replace(isSetupComplete() ? "/dashboard" : "/setup");
-    }
-  }, [router]);
-
-  /* Phase A stub: stand in for Microsoft Entra sign-in until the Entra app
-     registration exists. Establishes an app identity and routes onward. */
-  const handleMicrosoftSignIn = () => {
-    setSigningIn(true);
-    saveIdentity({
-      email: "team.member@omnicloudconsulting.com",
-      name: "Omnicloud Team Member",
-      provider: "stub",
-      signedInAt: Date.now(),
-    });
-    setTimeout(() => {
-      router.push(isSetupComplete() ? "/dashboard" : "/setup");
-    }, 700);
-  };
+    const reset = (e: PageTransitionEvent) => { if (e.persisted) setSigningIn(false); };
+    window.addEventListener("pageshow", reset);
+    return () => window.removeEventListener("pageshow", reset);
+  }, []);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -455,7 +433,7 @@ OMNICLOUD © 2026 · OMNIVERSE
                     Sign in to OmniVerse
                   </h2>
                   <p className="text-sm" style={{ color: isDark ? "rgba(160,184,216,0.65)" : "rgba(15,45,100,0.72)" }}>
-                    Restricted to Omnicloud team members
+                    Use your work email, Microsoft or Google account
                   </p>
                 </div>
               </motion.div>
@@ -466,47 +444,67 @@ OMNICLOUD © 2026 · OMNIVERSE
                   : "linear-gradient(90deg, transparent, rgba(0,71,171,0.1), transparent)",
               }} />
 
-              {/* Microsoft sign-in */}
-              <motion.button
-                onClick={handleMicrosoftSignIn}
-                disabled={signingIn}
-                className="w-full rounded-xl py-3.5 px-5 text-sm font-semibold flex items-center justify-center gap-3 cursor-pointer"
+              {/* Sign in → /login/start → Cognito's login page */}
+              <motion.a
+                href={signInHref}
+                onClick={(e) => { if (signingIn) e.preventDefault(); else setSigningIn(true); }}
+                aria-busy={signingIn}
+                className="w-full rounded-xl py-3.5 px-5 text-sm font-semibold flex items-center justify-center gap-3"
                 style={{
-                  background: isDark ? "rgba(255,255,255,0.95)" : "#FFFFFF",
-                  border: "1px solid rgba(0,0,0,0.12)",
-                  color: "#1F1F1F",
-                  boxShadow: "0 2px 12px rgba(0,0,0,0.18)",
+                  background: "linear-gradient(135deg, #1E90FF 0%, #0047AB 100%)",
+                  border: "1px solid rgba(30,144,255,0.5)",
+                  color: "#FFFFFF",
+                  boxShadow: "0 4px 18px rgba(30,144,255,0.35)",
                   cursor: signingIn ? "wait" : "pointer",
                   opacity: signingIn ? 0.75 : 1,
+                  textDecoration: "none",
                 }}
-                whileHover={signingIn ? {} : { y: -1, boxShadow: "0 6px 20px rgba(0,0,0,0.22)" }}
+                whileHover={signingIn ? {} : { y: -1, boxShadow: "0 8px 24px rgba(30,144,255,0.45)" }}
                 whileTap={signingIn ? {} : { y: 0, scale: 0.99 }}
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ delay: 0.5, duration: 0.4 }}
               >
-                <MicrosoftLogo />
-                {signingIn ? "Signing in…" : "Sign in with Microsoft"}
-              </motion.button>
+                {signingIn ? "Signing in…" : "Sign in"}
+                {!signingIn && (
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M5 12h14M13 6l6 6-6 6" />
+                  </svg>
+                )}
+              </motion.a>
 
-              {/* Dev stub notice — Phase A */}
-              <p className="mt-3 text-center text-[11px]"
-                style={{ color: isDark ? "rgba(90,122,154,0.6)" : "rgba(15,45,100,0.72)" }}>
-                Development sign-in · Microsoft Entra wiring pending
-              </p>
+              {devMode && (
+                <p className="mt-3 text-center text-[11px]"
+                  style={{ color: isDark ? "rgba(255,190,90,0.85)" : "rgba(154,91,0,0.9)" }}>
+                  Local development · signs in as a test user (Cognito not connected yet)
+                </p>
+              )}
+
+              {/* New customers pick a plan on the website first; its "Start free trial" buttons come back to /signup. */}
+              <motion.p className="mt-6 text-center text-sm"
+                style={{ color: isDark ? "rgba(160,184,216,0.75)" : "rgba(15,45,100,0.78)" }}
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                transition={{ delay: 0.65, duration: 0.4 }}>
+                New to OmniVerse?{" "}
+                <a href={trialHref} className="font-semibold underline-offset-4 hover:underline"
+                  style={{ color: isDark ? "#5FC8FF" : "#0047AB" }}>
+                  Start a free trial →
+                </a>
+              </motion.p>
 
               {/* Footer */}
               <motion.div className="mt-8 flex flex-col gap-4"
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 transition={{ delay: 0.75, duration: 0.5 }}>
-                <div className="flex items-center justify-center gap-2 text-[11px]"
-                  style={{ color: isDark ? "rgba(90,122,154,0.6)" : "rgba(15,45,100,0.72)" }}>
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
+                <div className="flex items-center justify-center gap-2 text-[11px] text-center"
+                  style={{ color: isDark ? "rgba(90,122,154,0.75)" : "rgba(15,45,100,0.72)" }}>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" className="shrink-0"
                     stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
                   </svg>
-                  256-bit encrypted · SOC 2 Type II · GDPR compliant
+                  Secure sign-in by Amazon Cognito · OmniCloud never sees your password
                 </div>
               </motion.div>
             </div>

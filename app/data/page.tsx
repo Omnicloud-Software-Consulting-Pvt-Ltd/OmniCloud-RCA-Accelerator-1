@@ -7,8 +7,8 @@ import { useTheme } from "next-themes";
 import Image from "next/image";
 import { useUrlParams } from "@/lib/navigation/useUrlParams";
 import { APP_DEEP_LINK_EVENT } from "@/lib/notifications/destinations";
-import { loadSession, clearSession } from "@/lib/auth/session";
-import { loadIdentity, isSetupComplete, clearIdentity, clearSetup } from "@/lib/auth/identity";
+import { loadSession } from "@/lib/auth/session";
+import { isSetupComplete, signOut } from "@/lib/auth/identity";
 import type { SessionData } from "@/lib/auth/types";
 import { toCreatedSalesforceRecord } from "@/lib/salesforce/recordUrl";
 import { useSalesforceSuccess, useNotify } from "@/components/notifications/SalesforceSuccessContext";
@@ -2037,7 +2037,6 @@ function DataPageContent() {
 
   useEffect(() => {
     setMounted(true);
-    if (!loadIdentity()) { router.replace("/login"); return; }
     if (!isSetupComplete()) { router.replace("/setup"); return; }
     const s = loadSession();
     if (!s) { router.replace("/setup"); return; }
@@ -2274,7 +2273,7 @@ function DataPageContent() {
         <NavBar
           session={session}
           isDark={isDark}
-          onSignOut={() => { clearSession(); clearIdentity(); clearSetup(); router.replace("/login"); }}
+          onSignOut={signOut}
         />
 
         <div className="flex flex-1 overflow-hidden">

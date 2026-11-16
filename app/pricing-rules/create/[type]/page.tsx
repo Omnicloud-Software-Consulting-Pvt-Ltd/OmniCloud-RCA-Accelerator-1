@@ -5,7 +5,7 @@ import { useParams, useRouter } from "next/navigation";
 import { motion } from "framer-motion";
 import { useTheme } from "next-themes";
 import { loadSession } from "@/lib/auth/session";
-import { loadIdentity, isSetupComplete } from "@/lib/auth/identity";
+import { isSetupComplete } from "@/lib/auth/identity";
 import CreatePricingRuleFlow from "@/components/data/pricing-rules/CreatePricingRuleFlow";
 import { Ic, tokens } from "@/components/data/pricing-rules/shared";
 import { PRICING_TYPE_LABELS, type PricingType } from "@/lib/pricing-rules/types";
@@ -34,7 +34,6 @@ export default function CreatePricingRuleTypePage() {
 
   useEffect(() => {
     setMounted(true);
-    if (!loadIdentity()) { router.replace("/login"); return; }
     if (!isSetupComplete()) { router.replace("/setup"); return; }
     if (!loadSession()) { router.replace("/setup"); return; }
     setAuthorized(true);

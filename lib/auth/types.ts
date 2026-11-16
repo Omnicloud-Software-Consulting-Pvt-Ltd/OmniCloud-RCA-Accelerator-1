@@ -14,14 +14,12 @@ export interface SessionData {
 }
 
 /**
- * App-level identity = "who is the Omnicloud team member using the app".
+ * The signed-in app user (from GET /api/auth/me) = who is using the app.
  * Distinct from SessionData (which is the Salesforce org connection).
- * In Phase A this is populated by a dev stub; in Phase B by Microsoft Entra.
  */
-export interface IdentityData {
+export interface AppUser {
   email: string;
-  name: string;
-  /** How the identity was established. "stub" = Phase A dev bypass. */
-  provider: "stub" | "microsoft";
-  signedInAt: number;
+  name: string | null;
+  /** "cognito" = signed in through Amazon Cognito; "dev" = AUTH_DEV_BYPASS (local development only). */
+  provider: "cognito" | "dev";
 }

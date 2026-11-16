@@ -5,8 +5,8 @@ import { motion, AnimatePresence } from "framer-motion";
 import { useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
 import Image from "next/image";
-import { loadSession, clearSession } from "@/lib/auth/session";
-import { loadIdentity, isSetupComplete, clearIdentity, clearSetup } from "@/lib/auth/identity";
+import { loadSession } from "@/lib/auth/session";
+import { isSetupComplete, signOut } from "@/lib/auth/identity";
 import type { SessionData } from "@/lib/auth/types";
 import NotificationBell from "@/components/notifications/NotificationBell";
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1036,7 +1036,6 @@ export default function MetadataPage() {
 
   useEffect(() => {
     setMounted(true);
-    if (!loadIdentity()) { router.replace("/login"); return; }
     if (!isSetupComplete()) { router.replace("/setup"); return; }
     const s = loadSession();
     if (!s) { router.replace("/setup"); return; }
@@ -1073,7 +1072,7 @@ export default function MetadataPage() {
       <GridBg isDark={isDark} />
 
       <div className="relative z-10 flex flex-col h-full">
-        <NavBar session={session} isDark={isDark} onSignOut={() => { clearSession(); clearIdentity(); clearSetup(); router.replace("/login"); }} />
+        <NavBar session={session} isDark={isDark} onSignOut={signOut} />
 
         {/* Body */}
         <div className="flex flex-1 overflow-hidden">
