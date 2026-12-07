@@ -1,4 +1,5 @@
 import type { NextRequest, NextResponse } from "next/server";
+import { accountForSession } from "@/lib/accounts/server/accounts";
 import type { PlanKey } from "@/lib/subscription/plans";
 import { readAuthConfig } from "./config";
 import { buildCognitoUrl, callbackUrl } from "./cognito";
@@ -21,13 +22,15 @@ export async function startLogin(
 
   const existing = await getAppSession(req, config.sessionKey, store);
   if (existing) {
-    // TODO(Stripe, Phase 3): a signed-in user arriving from a plan card goes to Checkout (or the dashboard if the company already has a plan).
+    // A signed-in user arriving from a plan card goes on to Checkout (returnTo is /billing/checkout for /signup).
+    // TODO(Phase 3): send them to the dashboard / billing portal instead if their company already has a plan.
     if (p.plan) await store.update(existing.id, { pendingPlan: p.plan });
     return redirectTo(new URL(p.returnTo, config.appUrl));
   }
 
   if (config.mode === "dev-bypass") {
-    return startAppSession(redirectTo(new URL(p.returnTo, config.appUrl)), { ...DEV_BYPASS_USER, pendingPlan: p.plan }, config.sessionKey, store);
+    const account = await accountForSession(DEV_BYPASS_USER);
+    return startAppSession(redirectTo(new URL(p.returnTo, config.appUrl)), { ...DEV_BYPASS_USER, ...account, pendingPlan: p.plan }, config.sessionKey, store);
   }
 
   const cognito = config.cognito!;

@@ -21,3 +21,17 @@ const PLAN_KEY_SET: ReadonlySet<string> = new Set(PLAN_KEYS);
 export function isPlanKey(value: unknown): value is PlanKey {
   return typeof value === "string" && PLAN_KEY_SET.has(value);
 }
+
+/**
+ * Free-trial length added at Stripe Checkout. TODO(confirm): not decided yet; null = no trial, the customer pays
+ * straight away. Keep it in step with TRIAL_DAYS on the website (lib/rca-accelerator.ts).
+ */
+export const TRIAL_DAYS: number | null = null;
+
+const PLAN_NAMES: Record<string, string> = { rca: "RCA", rcb: "RCB", bundle: "Bundle (RCA + RCB)" };
+
+/** "bundle_monthly" → "Bundle (RCA + RCB), billed monthly", for pages the customer sees. */
+export function planLabel(key: PlanKey): string {
+  const [plan, interval] = key.split("_");
+  return `${PLAN_NAMES[plan] ?? plan}, billed ${interval === "yearly" ? "yearly" : "monthly"}`;
+}

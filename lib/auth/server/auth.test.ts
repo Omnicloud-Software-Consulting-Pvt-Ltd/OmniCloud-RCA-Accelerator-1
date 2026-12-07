@@ -20,6 +20,7 @@ const COGNITO_ENV = {
   COGNITO_USER_POOL_ID: "eu-west-2_AbC123xyz",
   COGNITO_CLIENT_ID: "client123",
   COGNITO_CLIENT_SECRET: "secret456",
+  DATABASE_URL: "postgres://app:pw@db.example.internal:5432/rca_accelerator",
 };
 
 // ── Plans ────────────────────────────────────────────────────────────────────
@@ -48,7 +49,10 @@ test("every missing setting is reported by name, never with a value", () => {
   assert.equal(r.ok, false);
   if (r.ok) return;
   const text = r.problems.join("\n");
-  for (const name of ["APP_URL", "APP_SESSION_SECRET", "COGNITO_DOMAIN", "COGNITO_USER_POOL_ID", "COGNITO_CLIENT_ID", "COGNITO_CLIENT_SECRET"]) assert.match(text, new RegExp(name));
+  for (const name of ["APP_URL", "APP_SESSION_SECRET", "COGNITO_DOMAIN", "COGNITO_USER_POOL_ID", "COGNITO_CLIENT_ID", "COGNITO_CLIENT_SECRET", "DATABASE_URL"]) assert.match(text, new RegExp(name));
+  const withoutDb = { ...COGNITO_ENV, DATABASE_URL: undefined };
+  assert.equal(readAuthConfig(withoutDb).ok, false, "production needs a database");
+  assert.equal(readAuthConfig({ ...withoutDb, NODE_ENV: "development" }).ok, true, "development may run without one");
   const leaky = readAuthConfig({ ...COGNITO_ENV, APP_SESSION_SECRET: "too-short-secret-value" });
   assert.equal(leaky.ok, false);
   if (!leaky.ok) assert.doesNotMatch(leaky.problems.join(" "), /too-short-secret-value/);
@@ -207,9 +211,9 @@ test("ID tokens are refused for the wrong pool, app, use, nonce, expiry, key or 
 
 // ── Proxy rules ──────────────────────────────────────────────────────────────
 
-test("only the sign-in routes and static images are public; every API route needs a session", () => {
-  for (const p of ["/login", "/login/start", "/signup", "/logout", "/auth/callback", "/omnion.png", "/icon.png"]) assert.equal(isPublicPath(p), true, p);
-  for (const p of ["/", "/dashboard", "/data", "/setup", "/metadata", "/api/sf/query", "/api/auth/me", "/api/files/report.png", "/api/auth/callback/salesforce", "/loginx"]) assert.equal(isPublicPath(p), false, p);
+test("only the sign-in routes, static images and the signed Stripe webhook are public; every other API route needs a session", () => {
+  for (const p of ["/login", "/login/start", "/signup", "/logout", "/auth/callback", "/omnion.png", "/icon.png", "/api/stripe/webhook"]) assert.equal(isPublicPath(p), true, p);
+  for (const p of ["/", "/dashboard", "/data", "/setup", "/metadata", "/api/sf/query", "/api/auth/me", "/api/files/report.png", "/api/auth/callback/salesforce", "/loginx", "/api/stripe/webhookx", "/api/stripe", "/billing/checkout", "/billing/portal"]) assert.equal(isPublicPath(p), false, p);
   assert.equal(isApiPath("/api/orders"), true);
   assert.equal(isApiPath("/apiary"), false);
   assert.equal(loginRedirectPath("/dashboard", ""), "/login");

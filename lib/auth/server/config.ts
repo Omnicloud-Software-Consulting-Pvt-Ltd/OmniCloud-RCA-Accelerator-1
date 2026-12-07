@@ -80,6 +80,11 @@ export function readAuthConfig(env: Env = process.env): AuthConfigResult {
   const sessionKey = loadEncryptionKey(env.APP_SESSION_SECRET);
   if (!sessionKey) problems.push("APP_SESSION_SECRET is missing or invalid (32 random bytes, as base64 or 64 hex characters).");
 
+  // Sessions, users and companies live in Postgres. Only local development may run without it (in-memory sessions).
+  if (env.NODE_ENV === "production" && !env.DATABASE_URL?.trim()) {
+    problems.push("DATABASE_URL is missing (the Postgres connection string, for example postgres://user:password@host:5432/rca_accelerator).");
+  }
+
   const mode: AuthConfig["mode"] = bypassRequested && isDev ? "dev-bypass" : "cognito";
   let cognito: CognitoConfig | null = null;
   if (mode === "cognito") {

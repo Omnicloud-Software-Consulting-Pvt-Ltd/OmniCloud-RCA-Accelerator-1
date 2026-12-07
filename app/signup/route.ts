@@ -1,8 +1,8 @@
 import type { NextRequest } from "next/server";
 import { readAuthConfig, DEFAULT_WEBSITE_URL } from "@/lib/auth/server/config";
-import { DEFAULT_AFTER_LOGIN } from "@/lib/auth/server/loginTransaction";
 import { redirectTo } from "@/lib/auth/server/session";
 import { startLogin } from "@/lib/auth/server/startLogin";
+import { CHECKOUT_PATH } from "@/lib/subscription/checkout";
 import { isPlanKey } from "@/lib/subscription/plans";
 
 /**
@@ -16,6 +16,6 @@ export async function GET(req: NextRequest) {
     const config = readAuthConfig();
     return redirectTo(`${config.ok ? config.config.websiteUrl : DEFAULT_WEBSITE_URL}/pricing`);
   }
-  // TODO(Stripe, Phase 3): after sign-up, go to Stripe Checkout for `plan` instead of the dashboard.
-  return startLogin(req, { screen: "signup", plan, returnTo: DEFAULT_AFTER_LOGIN });
+  // After sign-in, /billing/checkout hands the customer to Stripe Checkout for `plan`.
+  return startLogin(req, { screen: "signup", plan, returnTo: CHECKOUT_PATH });
 }

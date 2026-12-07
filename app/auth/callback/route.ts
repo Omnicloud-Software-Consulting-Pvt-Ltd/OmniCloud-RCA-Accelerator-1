@@ -1,4 +1,5 @@
 import type { NextRequest } from "next/server";
+import { accountForSession } from "@/lib/accounts/server/accounts";
 import { readAuthConfig } from "@/lib/auth/server/config";
 import { CognitoError, callbackUrl, cognitoJwks, exchangeCode, verifyIdToken } from "@/lib/auth/server/cognito";
 import { LOGIN_TX_COOKIE, loginTxCookieOptions, readLoginTransaction, stateMatches } from "@/lib/auth/server/loginTransaction";
@@ -11,8 +12,8 @@ const USER_CANCELLED = new Set(["access_denied"]);
  * GET /auth/callback — Cognito returns here after login or sign-up. Checks the state against this browser's sign-in
  * transaction, exchanges the code (with the PKCE verifier) for an ID token, verifies it, and starts the app session.
  *
- * TODO(Phase 2, needs the database): find or create the user; on a first sign-up create the company and make this
- * user its Owner. TODO(Stripe, Phase 3): a new company with a plan goes to Checkout instead of `returnTo`.
+ * Finds or creates the user (and, on their first sign-in, their company with them as Owner) when a database is
+ * configured. A sign-up from a plan card has `returnTo` = /billing/checkout, which goes on to Stripe Checkout.
  */
 export async function GET(req: NextRequest) {
   const result = readAuthConfig();
@@ -43,9 +44,11 @@ export async function GET(req: NextRequest) {
   try {
     const idToken = await exchangeCode(cognito, { code, verifier: tx.verifier, redirectUri: callbackUrl(config.appUrl) });
     const user = await verifyIdToken(idToken, { issuer: cognito.issuer, clientId: cognito.clientId, nonce: tx.nonce, jwks: cognitoJwks(cognito.issuer) });
+    const signedIn = { userSub: user.sub, email: user.email, name: user.name, provider: "cognito" as const };
+    const account = await accountForSession(signedIn);
     const res = redirectTo(new URL(tx.returnTo, config.appUrl));
     res.cookies.set(LOGIN_TX_COOKIE, "", loginTxCookieOptions(0));
-    return startAppSession(res, { userSub: user.sub, email: user.email, name: user.name, provider: "cognito", pendingPlan: tx.plan }, config.sessionKey);
+    return startAppSession(res, { ...signedIn, ...account, pendingPlan: tx.plan }, config.sessionKey);
   } catch (err) {
     const code = err instanceof CognitoError ? err.code : "UNEXPECTED";
     console.error("[auth] sign-in callback failed", { code, message: err instanceof Error ? err.message : String(err) });

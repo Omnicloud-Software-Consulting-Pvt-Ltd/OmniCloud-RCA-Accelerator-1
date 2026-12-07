@@ -3,8 +3,11 @@
  * pages redirect to /login, API routes answer 401.
  */
 
-/** The sign-in routes themselves, plus the Next.js development overlay's own endpoints. */
-const PUBLIC_EXACT = new Set(["/login", "/login/start", "/signup", "/logout"]);
+/**
+ * The sign-in routes themselves, the Stripe webhook (Stripe has no app session; the route checks Stripe's signature
+ * instead), plus the Next.js development overlay's own endpoints.
+ */
+const PUBLIC_EXACT = new Set(["/login", "/login/start", "/signup", "/logout", "/api/stripe/webhook"]);
 const PUBLIC_PREFIXES = ["/auth/", "/__nextjs"];
 
 /** Static files served from /public (logos, mascot images) and app icons. Never applies under /api. */
