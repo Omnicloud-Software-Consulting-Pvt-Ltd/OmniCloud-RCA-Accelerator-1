@@ -119,8 +119,8 @@ async function checkEsignatureAccess(baseUri: string, accountId: string, accessT
 }
 
 export async function completeCallback(req: NextRequest, fetchImpl: FetchLike = fetch): Promise<NextResponse> {
-  const origin = req.nextUrl.origin;
-  const back = (params: Record<string, string>) => new URL(`${SETTINGS_PATH}&${new URLSearchParams(params).toString()}`, origin);
+  const origin = appOrigin(req.nextUrl.origin);
+  const back =(params: Record<string, string>) => new URL(`${SETTINGS_PATH}&${new URLSearchParams(params).toString()}`, origin);
   const key = loadEncryptionKey();
   if (!key) return NextResponse.redirect(back({ ds_error: "DOCUSIGN_ENCRYPTION_KEY_MISSING" }));
   const jar = new CookieJar(key);

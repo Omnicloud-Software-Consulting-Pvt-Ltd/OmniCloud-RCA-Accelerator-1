@@ -1,0 +1,18 @@
+# Never send secrets, local data or build output into the image build.
+.env*
+!.env.example
+*.pem
+.git
+.github
+.next
+.vercel
+.data
+.vscode
+node_modules
+coverage
+diagnostics
+dist
+npm-debug.log*
+*.tsbuildinfo
+Dockerfile
+.dockerignore

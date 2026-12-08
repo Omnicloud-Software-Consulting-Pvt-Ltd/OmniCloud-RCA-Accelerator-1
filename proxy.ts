@@ -22,7 +22,9 @@ export function proxy(req: NextRequest) {
     if (isApiPath(pathname)) {
       return NextResponse.json({ error: "Not signed in", code: "APP_UNAUTHENTICATED" }, { status: 401, headers: { "Cache-Control": "no-store" } });
     }
-    return NextResponse.redirect(new URL(loginRedirectPath(pathname, search), req.url));
+    // APP_URL, not the request URL: behind the load balancer the proxy sees the container's own address
+    // (http://0.0.0.0:3000), which the browser can't reach.
+    return NextResponse.redirect(new URL(loginRedirectPath(pathname, search), process.env.APP_URL?.trim() || req.url));
   }
 
   const res = NextResponse.next();

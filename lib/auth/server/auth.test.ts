@@ -211,9 +211,9 @@ test("ID tokens are refused for the wrong pool, app, use, nonce, expiry, key or 
 
 // ── Proxy rules ──────────────────────────────────────────────────────────────
 
-test("only the sign-in routes, static images and the signed Stripe webhook are public; every other API route needs a session", () => {
-  for (const p of ["/login", "/login/start", "/signup", "/logout", "/auth/callback", "/omnion.png", "/icon.png", "/api/stripe/webhook"]) assert.equal(isPublicPath(p), true, p);
-  for (const p of ["/", "/dashboard", "/data", "/setup", "/metadata", "/api/sf/query", "/api/auth/me", "/api/files/report.png", "/api/auth/callback/salesforce", "/loginx", "/api/stripe/webhookx", "/api/stripe", "/billing/checkout", "/billing/portal"]) assert.equal(isPublicPath(p), false, p);
+test("only the sign-in routes, static images, the signed Stripe webhook and the health check are public; every other API route needs a session", () => {
+  for (const p of ["/login", "/login/start", "/signup", "/logout", "/auth/callback", "/omnion.png", "/icon.png", "/api/stripe/webhook", "/api/health"]) assert.equal(isPublicPath(p), true, p);
+  for (const p of ["/", "/dashboard", "/data", "/setup", "/metadata", "/api/sf/query", "/api/auth/me", "/api/files/report.png", "/api/auth/callback/salesforce", "/loginx", "/api/stripe/webhookx", "/api/stripe", "/billing/checkout", "/billing/portal", "/api/healthx", "/api/health/details"]) assert.equal(isPublicPath(p), false, p);
   assert.equal(isApiPath("/api/orders"), true);
   assert.equal(isApiPath("/apiary"), false);
   assert.equal(loginRedirectPath("/dashboard", ""), "/login");

@@ -62,3 +62,6 @@ Thumbs.db
 
 # Salesforce CLI local cache (org metadata catalogs) — never committed
 /.sf/
+
+# bundled migration runner (built inside the container image)
+/dist

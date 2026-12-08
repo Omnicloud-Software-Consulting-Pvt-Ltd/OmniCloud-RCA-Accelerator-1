@@ -28,10 +28,11 @@ export class DocuSignOAuthError extends Error {
 }
 
 /**
- * The app's public origin, used for the Redirect URI. NEXTAUTH_URL (the app's configured public URL, already used by the Salesforce
- * OAuth routes) wins; otherwise the request's own origin. Never taken from a request body or query parameter.
+ * The app's public origin, used for the Redirect URI. The configured public URL (APP_URL, or the older NEXTAUTH_URL) wins;
+ * otherwise the request's own origin. The configured one matters behind a load balancer, where the request's origin is
+ * the container's internal address. Never taken from a request body or query parameter.
  */
-export function appOrigin(nextUrlOrigin: string, configured: string | undefined = process.env.NEXTAUTH_URL): string {
+export function appOrigin(nextUrlOrigin: string, configured: string | undefined = process.env.APP_URL || process.env.NEXTAUTH_URL): string {
   return (configured?.trim() || nextUrlOrigin).replace(/\/+$/, "");
 }
 

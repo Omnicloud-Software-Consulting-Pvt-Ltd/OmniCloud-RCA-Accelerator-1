@@ -1,0 +1,62 @@
+# Builds the app's container image and pushes it to Amazon ECR (account 034327895170, us-east-2).
+#
+# Runs on every push to staging or master, or manually (Actions > Build and push image > Run workflow).
+# No AWS keys are stored in GitHub: the job signs in to AWS with GitHub's OIDC token and assumes the IAM role in the
+# repository variable AWS_DEPLOY_ROLE_ARN (Settings > Secrets and variables > Actions > Variables). That role's trust
+# policy only accepts the branches listed below; add a branch here and in the role's trust policy together.
+#
+# Image tags: the commit SHA (what a deployment should point at) and "latest".
+name: Build and push image
+
+on:
+  push:
+    branches: [staging, master]
+  workflow_dispatch:
+
+permissions:
+  id-token: write # for the AWS OIDC sign-in
+  contents: read
+
+concurrency:
+  group: build-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-2
+  ECR_REPOSITORY: rca-accelerator
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Sign in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        run: |
+          echo "Pushed ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}" >> "$GITHUB_STEP_SUMMARY"
