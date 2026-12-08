@@ -36,7 +36,10 @@ ENV NODE_ENV=production \
 
 # Amazon RDS certificate bundle: DATABASE_URL uses sslmode=verify-full&sslrootcert=/app/certs/rds-global-bundle.pem
 # so the database connection is encrypted and the server's certificate is checked.
-ADD --chmod=644 https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /app/certs/rds-global-bundle.pem
+# ADD saves downloaded files as owner-only (0600) and --chmod isn't reliably applied to URL sources, so set the
+# permissions explicitly: the app runs as "node" and must be able to read the bundle.
+ADD https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /app/certs/rds-global-bundle.pem
+RUN chmod 0755 /app/certs && chmod 0644 /app/certs/rds-global-bundle.pem
 
 COPY --from=build --chown=node:node /app/.next/standalone ./
 COPY --from=build --chown=node:node /app/.next/static ./.next/static
@@ -47,5 +50,7 @@ COPY --from=build --chown=node:node /app/dist/migrate.cjs ./dist/migrate.cjs
 RUN mkdir -p /app/.data && chown node:node /app/.data
 
 USER node
+# Fail the build (not the first deploy) if the app user can't read the certificate bundle.
+RUN node -e "const p='/app/certs/rds-global-bundle.pem'; if (!require('fs').readFileSync(p, 'utf8').includes('BEGIN CERTIFICATE')) { console.error('Not a certificate bundle: ' + p); process.exit(1); }"
 EXPOSE 3000
 CMD ["sh", "-c", "if [ \"${RUN_MIGRATIONS:-true}\" = \"true\" ]; then node dist/migrate.cjs; fi && exec node server.js"]
