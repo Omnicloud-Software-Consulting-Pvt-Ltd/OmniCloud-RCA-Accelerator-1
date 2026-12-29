@@ -1,5 +1,6 @@
 import type { BrandingConfig, CompanySettings, MergeFieldValues } from "@/lib/contracts/types";
 import { substituteMergeFields } from "@/lib/contracts/documents/mergeFields";
+import { cssFontStyle } from "@/lib/contracts/documents/fonts";
 
 export const DEFAULT_BRANDING: BrandingConfig = {
   companyName: "Your Company",
@@ -25,6 +26,11 @@ export const DEFAULT_BRANDING: BrandingConfig = {
   letterSpacing: 0,
   textColor: "#1A1A1A",
   pageBackground: "#FFFFFF",
+  headingFontStyle: "bold",
+  paragraphFontStyle: "normal",
+  paragraphSpacing: 8,
+  sectionSpacing: 18,
+  tableCellPadding: 7,
 
   pageSize: "A4",
   orientation: "portrait",
@@ -100,18 +106,51 @@ const JUSTIFY_FOR_POSITION: Record<BrandingConfig["logoPosition"], string> = { l
  * never drift on branding. This is the HTML side; lib/contracts/documents/pdf.ts
  * applies the same BrandingConfig to the PDF renderer's own primitives.
  */
+/**
+ * Document styles for the HTML preview: the chosen heading/paragraph fonts and styles, paragraph and section spacing, and
+ * real tables (full width, borders, padded cells, shaded header row, right-aligned amounts) — scoped to the document so
+ * the app's own styles are untouched.
+ */
+export function documentCss(branding: BrandingConfig, scope: string): string {
+  const pad = branding.tableCellPadding ?? 7;
+  const pSp = branding.paragraphSpacing ?? 8;
+  const secSp = branding.sectionSpacing ?? 18;
+  const headingFont = cssFont(branding.headingFont || branding.fontFamily);
+  const paragraphFont = cssFont(branding.paragraphFont || branding.fontFamily);
+  return `
+    .${scope} p, .${scope} li, .${scope} td { font-family: ${paragraphFont}; ${cssFontStyle(branding.paragraphFontStyle, false)} }
+    .${scope} p { margin: 0 0 ${pSp}px; }
+    .${scope} h1, .${scope} h2, .${scope} h3 { font-family: ${headingFont}; ${cssFontStyle(branding.headingFontStyle, true)} color: ${branding.primaryColor}; }
+    .${scope} h1 { font-size: 1.7em; margin: 0 0 ${pSp}px; }
+    .${scope} h2 { font-size: 1.2em; margin: ${secSp}px 0 ${pSp}px; padding-bottom: 4px; border-bottom: 1px solid #e3e7ee; }
+    .${scope} h3 { font-size: 1.05em; margin: ${Math.round(secSp * 0.7)}px 0 ${pSp}px; }
+    .${scope} ul, .${scope} ol { margin: 0 0 ${pSp}px; padding-left: 22px; }
+    .${scope} li { margin-bottom: ${Math.max(2, Math.round(pSp / 2))}px; }
+    .${scope} table { width: 100%; border-collapse: collapse; margin: 4px 0 ${pSp + 6}px; table-layout: auto; }
+    .${scope} th, .${scope} td { border: 1px solid #d0d5dd; padding: ${pad}px ${Math.round(pad * 1.6)}px; text-align: left; vertical-align: top; line-height: 1.4; }
+    .${scope} th { background: #f2f4f7; font-family: ${headingFont}; font-weight: 700; font-style: normal; color: #1f2937; }
+    .${scope} td.num, .${scope} th.num { text-align: right; }
+    .${scope} td.num { white-space: nowrap; }
+    .${scope} table { font-size: 0.95em; }
+    .${scope} tr:nth-child(even) td { background: #fafbfc; }
+  `;
+}
+
+/** Font stacks go inside style="…" attributes, so a double quote in a stored value must become a single quote. */
+const cssFont = (s: string | null | undefined) => (s ?? "").replace(/"/g, "'");
+
 export function renderBrandedHtml(bodyHtml: string, branding: BrandingConfig, values: MergeFieldValues): string {
   const merged = sanitizeBasic(substituteMergeFields(bodyHtml, values));
   const m = branding.pageMargins;
-  return `<div style="font-family: ${branding.fontFamily}; font-size: ${branding.fontSize}pt; line-height: ${branding.lineHeight}; letter-spacing: ${branding.letterSpacing}px; color: ${branding.textColor}; background: ${branding.pageBackground}; max-width: 720px; margin: 0 auto; padding: ${m.top}px ${m.right}px ${m.bottom}px ${m.left}px;">
+  return `<style>${documentCss(branding, "ocdoc")}</style><div class="ocdoc" style="font-family: ${cssFont(branding.paragraphFont || branding.fontFamily)}; font-size: ${branding.fontSize}pt; line-height: ${branding.lineHeight}; letter-spacing: ${branding.letterSpacing}px; color: ${branding.textColor}; background: ${branding.pageBackground}; max-width: 720px; margin: 0 auto; padding: ${m.top}px ${m.right}px ${m.bottom}px ${m.left}px;">
     <div style="display:flex; align-items:center; justify-content:${JUSTIFY_FOR_POSITION[branding.logoPosition]}; gap:12px; border-bottom: 3px solid ${branding.primaryColor}; padding-bottom: ${branding.headerMargin}px; margin-bottom: 20px; min-height: ${branding.headerHeight}px;">
       ${branding.logoUrl ? `<img src="${branding.logoUrl}" alt="" style="width:${branding.logoWidth}px; height:${branding.logoMaintainAspectRatio ? "auto" : `${branding.logoHeight}px`}; object-fit: contain;" />` : ""}
       <div>
-        <div style="font-size: 18px; font-weight: 700; color: ${branding.primaryColor}; font-family: ${branding.headingFont};">${escapeHtml(branding.companyName)}</div>
+        <div style="font-size: 18px; font-weight: 700; color: ${branding.primaryColor}; font-family: ${cssFont(branding.headingFont)};">${escapeHtml(branding.companyName)}</div>
         ${companyDetailLines(branding).map(line => `<div style="font-size: 11px; color: #555; margin-top: 2px;">${escapeHtml(line)}</div>`).join("")}
       </div>
     </div>
-    <div style="font-family: ${branding.paragraphFont};">${merged}</div>
+    <div>${merged}</div>
     <div style="margin-top: 24px; padding-top: 12px; border-top: 1px solid #ddd; font-size: 12px; color: #555;">
       <p>${escapeHtml(branding.termsText)}</p>
       <p>${escapeHtml(branding.signatureBlockText)}</p>

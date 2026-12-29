@@ -3,7 +3,8 @@ import { soqlEscape } from "@/lib/salesforce/client";
 import { rankProductNameMatches } from "@/lib/quotes/catalog/search";
 import type { CatalogProduct } from "@/lib/quotes/types";
 import { buildSalesforceRecordUrl } from "@/lib/salesforce/recordUrl";
-import { normalizeForCompare, type DuplicateSimilarRecord, type DuplicateExistingRecord, type DuplicateCheckResult } from "@/lib/duplicateDetection";
+import { isSameBundle } from "@/lib/bundles/bundleCode";
+import { type DuplicateSimilarRecord, type DuplicateExistingRecord, type DuplicateCheckResult } from "@/lib/duplicateDetection";
 
 interface Product2Row {
   Id: string;
@@ -94,36 +95,29 @@ export async function checkBundleDuplicate(
   client: SalesforceClient,
   input: { name: string; code?: string | null; excludeId?: string },
 ): Promise<DuplicateCheckResult> {
-  const codeMatches = input.code ? await queryByField(client, "ProductCode", input.code, input.excludeId) : [];
-  const exactCode = input.code
-    ? codeMatches.find(r => normalizeForCompare(r.ProductCode ?? "") === normalizeForCompare(input.code!)) ?? null
-    : null;
-
-  const target = normalizeForCompare(input.name);
+  // Duplicate = SAME complete name AND SAME ProductCode (isSameBundle). Similar names, or a matching code under a different
+  // name, are different bundles: allowed, never reported.
   const nameMatches = await queryByField(client, "Name", input.name, input.excludeId);
-  const exactName = nameMatches.find(r => normalizeForCompare(r.Name) === target) ?? null;
+  const match = nameMatches.find(r => isSameBundle(r, input.name, input.code)) ?? null;
+  if (!match) return { isDuplicate: false, similarRecords: [] };
 
+  // Listed inside the "already exists" dialog only — similar names never open it on their own.
   const similarCandidates = await findSimilarBundleCandidates(client, input.name, input.excludeId);
   const ranked = rankProductNameMatches(input.name, similarCandidates.map(toCatalogProductShape));
   const similarRecords: DuplicateSimilarRecord[] = ranked.candidates
-    .filter(c => c.matchType !== "exact" && (!exactName || c.product.id !== exactName.Id))
+    .filter(c => c.matchType !== "exact" && c.product.id !== match.Id)
     .slice(0, 5)
     .map(c => ({ recordId: c.product.id, recordName: c.product.name, recordCode: c.product.productCode }));
 
-  const match = exactName ?? exactCode;
-  if (match) {
-    return {
-      isDuplicate: true,
-      matchType: exactName ? "exact-name" : "exact-code",
-      objectApiName: "Product2",
-      recordId: match.Id,
-      recordName: match.Name,
-      recordCode: match.ProductCode ?? null,
-      salesforceUrl: buildSalesforceRecordUrl(client.instanceUrl, "Product2", match.Id),
-      existing: await buildExistingRecord(client, match),
-      similarRecords,
-    };
-  }
-
-  return { isDuplicate: false, similarRecords };
+  return {
+    isDuplicate: true,
+    matchType: "exact-name",
+    objectApiName: "Product2",
+    recordId: match.Id,
+    recordName: match.Name,
+    recordCode: match.ProductCode ?? null,
+    salesforceUrl: buildSalesforceRecordUrl(client.instanceUrl, "Product2", match.Id),
+    existing: await buildExistingRecord(client, match),
+    similarRecords,
+  };
 }

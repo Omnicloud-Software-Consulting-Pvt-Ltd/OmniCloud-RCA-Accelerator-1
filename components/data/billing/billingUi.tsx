@@ -8,6 +8,7 @@ import { quoteApiGet, type ErrorPanelDataLike } from "@/lib/quotes/client/apiCli
 import { toBillingErrorPanel, statusColor } from "@/lib/billing/client";
 import type { BillingAnalysisStep, BillingValidationIssue, BillingValidationResult } from "@/lib/billing/types";
 import { Z } from "@/lib/ui/overlay";
+import { recordFormColors } from "@/components/forms/RecordForm";
 
 /**
  * GET-and-cache hook for billing views. `loading` is derived (request key vs.
@@ -49,14 +50,15 @@ export function StatusPill({ status, isDark }: { status: string | null | undefin
   );
 }
 
+/** Card in the Record Form section style (tinted header strip, CRM card colours). */
 export function Panel({ isDark, title, icon, right, children, padding = 16 }: { isDark: boolean; title?: string; icon?: string; right?: ReactNode; children: ReactNode; padding?: number }) {
-  const t = tokens(isDark);
+  const c = recordFormColors(isDark);
   return (
-    <div style={{ borderRadius: 14, border: `1px solid ${t.border}`, background: t.surface, boxShadow: t.shadow, overflow: "hidden" }}>
+    <div style={{ borderRadius: 12, border: c.cardBorder, background: c.cardBg, backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)", overflow: "hidden" }}>
       {title && (
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "11px 16px", borderBottom: `1px solid ${t.border}` }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, fontWeight: 700, color: t.heading }}>
-            {icon && <span style={{ color: t.accent, display: "inline-flex" }}><Ic n={icon} s={14} /></span>} {title}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "12px 20px", borderBottom: c.stripBorder, background: c.stripBg, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, fontWeight: 600, color: c.sectionLabel }}>
+            {icon && <span style={{ color: c.sectionIcon, display: "inline-flex" }}><Ic n={icon} s={14} /></span>} {title}
           </div>
           {right}
         </div>
@@ -205,10 +207,10 @@ export function Modal({ isDark, title, tone, children, actions }: { isDark: bool
 
 /** Label / value row. */
 export function Row({ isDark, label, children }: { isDark: boolean; label: string; children: ReactNode }) {
-  const t = tokens(isDark);
+  const c = recordFormColors(isDark);
   return (
     <div style={{ display: "grid", gridTemplateColumns: "minmax(150px, 190px) 1fr", gap: 12, fontSize: 12.5, alignItems: "baseline" }}>
-      <span style={{ color: t.dim, fontWeight: 600 }}>{label}</span><span style={{ color: t.heading, fontWeight: 700 }}>{children}</span>
+      <span style={{ color: c.label, fontWeight: 500, fontSize: 11.5 }}>{label}</span><span style={{ color: c.heading, fontWeight: 600 }}>{children}</span>
     </div>
   );
 }

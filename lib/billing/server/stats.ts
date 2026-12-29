@@ -1,7 +1,7 @@
 import type { SalesforceClient } from "@/lib/salesforce/client";
-import { normalizeApiVersionNumber, soqlEscape } from "@/lib/salesforce/client";
+import { normalizeApiVersionNumber } from "@/lib/salesforce/client";
 import { createTTLCache } from "@/lib/salesforce/cache";
-import { BILLING_MODULES, getBillingModule, type BillingModuleDef } from "@/lib/billing/registry";
+import { BILLING_MODULES, getBillingModule, listFilterCondition, type BillingModuleDef } from "@/lib/billing/registry";
 import { billingDescribeGlobal, resolveModuleFromGlobal } from "@/lib/billing/server/discovery";
 import { TAX_DASHBOARD_MODULES, TAX_MODULES } from "@/lib/taxes/modules";
 import type { BillingModuleStatus } from "@/lib/billing/types";
@@ -82,7 +82,7 @@ async function computeModuleStats(client: SalesforceClient, modules: CountableMo
   const queryable = base.filter(s => s.available && s.queryable && s.sobject);
   const defOf = (key: string) => modules.find(d => d.key === key)!;
   // Fixed list filters (e.g. only Revenue Standard Tax decision tables) apply to the counts too.
-  const whereOf = (key: string) => { const f = defOf(key).listFilter ?? []; return f.length ? ` WHERE ${f.map(x => `${x.field} = '${soqlEscape(x.value)}'`).join(" AND ")}` : ""; };
+  const whereOf = (key: string) => { const f = defOf(key).listFilter ?? []; return f.length ? ` WHERE ${f.map(listFilterCondition).join(" AND ")}` : ""; };
   const grouped = queryable.filter(s => defOf(s.moduleKey).statusFields.length > 0);
   const groupedSoql = grouped.map(s => {
     const statusField = defOf(s.moduleKey).statusFields[0];

@@ -191,6 +191,8 @@ export interface OrderItemAttributeFieldSchema {
   orderItemField: FieldRef | null;
   attributeField: FieldRef | null;
   valueField: FieldRef | null;
+  /** AttributePicklistValueId — Salesforce matches a picklist value by its CODE; when Code ≠ Value (e.g. studio-created values) the Id must be sent (p14 2026-11-24: "Enter an Attribute Picklist Value"). */
+  picklistValueField?: FieldRef | null;
 }
 
 /* ── OrderItemRelationship (independent discovery from QuoteLineRelationship, §5.1) ── */
@@ -204,6 +206,10 @@ export interface OrderItemRelationshipFieldSchema {
   quantityScaleMethodField: FieldRef | null;
   relationshipTypeField: FieldRef | null;
   pricingInclusionField: FieldRef | null;
+  /** Boolean (IsComponentPriceIncluded) or Revenue Cloud picklist (AssociatedOrderItemPricing) — and the picklist's active values. */
+  pricingInclusionKind?: "boolean" | "picklist" | null;
+  pricingInclusionIncludedValue?: string | null;
+  pricingInclusionNotIncludedValue?: string | null;
   requiredFieldsNotMapped: FieldRef[];
 }
 
@@ -235,6 +241,8 @@ export interface OrderRepricingSummary {
   message: string | null;
   lines: OrderRepricingLineResult[];
   attemptErrors: OrderRepricingAttemptError[];
+  /** When pricing failed: which stage of the org's pricing setup failed (lib/pricing/server/pricingDiagnosis.ts). */
+  diagnosis?: { category: string; confirmed: boolean; problems: string[] } | null;
 }
 
 /* ── Order line item draft tree — identical shape to Quote's (§8: "thin type alias") ── */

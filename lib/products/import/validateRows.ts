@@ -1,6 +1,7 @@
 import type { SalesforceClient } from "@/lib/salesforce/client";
 import { fetchSellingModels, matchSellingModel, type SellingModelRecord } from "@/lib/products/server/sellingModel";
 import { fetchCatalogNames, fetchCategoryNames } from "@/lib/products/server/catalogLookup";
+import { NOT_IN_CATALOG_MESSAGE } from "@/lib/products/catalogPlacement";
 import type { ProductPayload } from "@/lib/products/types";
 import type { CanonicalField } from "./columnMapping";
 
@@ -169,6 +170,9 @@ export async function validateImportRows(
     if (input.category) {
       categoryResolved = categoryMap.has(input.category.toLowerCase());
       if (!categoryResolved) issues.push({ level: "warning", field: "category", message: `Category "${input.category}" could not be resolved in Salesforce — it will be created automatically when this product is created.` });
+    }
+    if (!input.catalog || !input.category) {
+      issues.push({ level: "warning", field: input.catalog ? "category" : "catalog", message: NOT_IN_CATALOG_MESSAGE });
     }
 
     // Duplicate Prevention (§14): only an EXACT full-name match (trim +

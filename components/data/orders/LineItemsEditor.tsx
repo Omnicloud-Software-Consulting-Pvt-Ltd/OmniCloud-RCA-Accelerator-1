@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import ProductCatalogBrowser, { type CatalogAddedInfo } from "@/components/data/orders/ProductCatalogBrowser";
 import LineItemTree from "@/components/data/quotes/LineItemTree";
 import BundleConfiguratorDialog from "@/components/data/orders/BundleConfiguratorDialog";
+import { hasChoosableAttributes } from "@/lib/quotes/util/attributeChoice";
 import { Section, Ic, tokens, formatCurrency } from "@/components/data/quotes/shared";
 import { quoteApiGet, quoteApiPost } from "@/lib/quotes/client/apiClient";
 import { updateDraftNode, removeDraftNode, findRootByProductId } from "@/lib/quotes/util/draftTree";
@@ -115,7 +116,8 @@ export default function LineItemsEditor({ isDark, pricebookId, initialRoots, onC
         return;
       }
 
-      if (configuration.requiresConfiguration) {
+      // Optional picklist attributes with a default must still be choosable (p15 2026-11-26) — open the configurator for them too.
+      if (configuration.requiresConfiguration || hasChoosableAttributes(configuration.attributes)) {
         // Ambiguous bundle choices need the user's input — the placeholder
         // can't become the real draft on its own; remove it and hand off to
         // the configurator dialog, which builds and adds the real draft.

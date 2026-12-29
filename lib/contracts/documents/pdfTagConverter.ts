@@ -21,7 +21,12 @@ export type PdfBlock =
   | { kind: "heading"; level: 1 | 2 | 3; lines: PdfTextRun[][] }
   | { kind: "paragraph"; lines: PdfTextRun[][] }
   | { kind: "list"; ordered: boolean; items: PdfTextRun[][][] }
-  | { kind: "table"; rows: { cells: PdfTextRun[][][]; header: boolean }[] }
+  | {
+      kind: "table";
+      rows: { cells: PdfTextRun[][][]; header: boolean; align?: ("left" | "right")[] }[];
+      /** Relative column widths from the header cells' data-w="N" (absent = equal columns). */
+      widths?: number[];
+    }
   | { kind: "image"; src: string }
   | { kind: "pagebreak" };
 
@@ -64,23 +69,35 @@ function parseListItems(listHtml: string): PdfTextRun[][][] {
   return items;
 }
 
-function parseTableRows(tableHtml: string): { cells: PdfTextRun[][][]; header: boolean }[] {
-  const rows: { cells: PdfTextRun[][][]; header: boolean }[] = [];
-  const rowRe = /<tr>([\s\S]*?)<\/tr>/gi;
+/**
+ * Table rows. Cells may carry two optional attributes: class="num" (or align="right") right-aligns the cell (amounts),
+ * and data-w="N" on a header cell sets that column's relative width. Other attributes are ignored.
+ */
+function parseTableRows(tableHtml: string): { rows: { cells: PdfTextRun[][][]; header: boolean; align: ("left" | "right")[] }[]; widths?: number[] } {
+  const rows: { cells: PdfTextRun[][][]; header: boolean; align: ("left" | "right")[] }[] = [];
+  let widths: number[] | undefined;
+  const rowRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
   let rm: RegExpExecArray | null;
   while ((rm = rowRe.exec(tableHtml))) {
     const rowHtml = rm[1];
     const cells: PdfTextRun[][][] = [];
+    const align: ("left" | "right")[] = [];
+    const w: number[] = [];
     let header = false;
-    const cellRe = /<(td|th)>([\s\S]*?)<\/\1>/gi;
+    const cellRe = /<(td|th)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
     let cm: RegExpExecArray | null;
     while ((cm = cellRe.exec(rowHtml))) {
+      const attrs = cm[2] ?? "";
       if (cm[1].toLowerCase() === "th") header = true;
-      cells.push(parseInline(cm[2]));
+      align.push(/class=["'][^"']*\bnum\b/i.test(attrs) || /align=["']right["']/i.test(attrs) ? "right" : "left");
+      const dw = attrs.match(/data-w=["']?(\d+(?:\.\d+)?)/i);
+      w.push(dw ? Number(dw[1]) : 1);
+      cells.push(parseInline(cm[3]));
     }
-    rows.push({ cells, header });
+    if (header && !widths && w.some(x => x !== 1)) widths = w;
+    rows.push({ cells, header, align });
   }
-  return rows;
+  return { rows, widths };
 }
 
 /**
@@ -91,7 +108,7 @@ function parseTableRows(tableHtml: string): { cells: PdfTextRun[][][]; header: b
  */
 export function parseHtmlToPdfBlocks(bodyHtml: string): PdfBlock[] {
   const blocks: PdfBlock[] = [];
-  const re = /<(h1|h2|h3|p)>([\s\S]*?)<\/\1>|<(ul|ol)>([\s\S]*?)<\/\3>|<table>([\s\S]*?)<\/table>|<img[^>]*\bsrc=["']([^"']*)["'][^>]*>|<hr\b[^>]*\bclass=["'][^"']*pdf-pagebreak[^"']*["'][^>]*\/?>/gi;
+  const re = /<(h1|h2|h3|p)>([\s\S]*?)<\/\1>|<(ul|ol)>([\s\S]*?)<\/\3>|<table\b[^>]*>([\s\S]*?)<\/table>|<img[^>]*\bsrc=["']([^"']*)["'][^>]*>|<hr\b[^>]*\bclass=["'][^"']*pdf-pagebreak[^"']*["'][^>]*\/?>/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(bodyHtml))) {
     if (m[1]) {
@@ -102,7 +119,8 @@ export function parseHtmlToPdfBlocks(bodyHtml: string): PdfBlock[] {
     } else if (m[3]) {
       blocks.push({ kind: "list", ordered: m[3].toLowerCase() === "ol", items: parseListItems(m[4]) });
     } else if (m[5] != null) {
-      blocks.push({ kind: "table", rows: parseTableRows(m[5]) });
+      const t = parseTableRows(m[5]);
+      blocks.push({ kind: "table", rows: t.rows, ...(t.widths ? { widths: t.widths } : {}) });
     } else if (m[6] != null) {
       blocks.push({ kind: "image", src: m[6] });
     } else {

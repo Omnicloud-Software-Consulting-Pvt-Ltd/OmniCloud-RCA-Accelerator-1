@@ -1,6 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useState, useMemo, useRef } from "react";
+import { createContext, useCallback, useContext, useEffect, useState, useMemo, useRef } from "react";
+import CrmImportWizard from "@/components/data/crm/CrmImportWizard";
+import { FieldInput, LookupInput, type FieldDef } from "@/components/data/crm/CrmFieldInputs";
+import CrmHistory from "@/components/data/crm/CrmHistory";
+import CrmLeadConvert from "@/components/data/crm/CrmLeadConvert";
+import CrmRelationshipMap from "@/components/data/crm/CrmRelationshipMap";
+import CrmCaseActions from "@/components/data/crm/CrmCaseActions";
+import type { CrmTableObject } from "@/components/data/crm/CrmRecordTable";
+import { crmPromptGuide } from "@/lib/ai/promptGuides/crm";
+import { planRecordName, type CrmPlan, type CrmPlanRecord } from "@/lib/crm/plan";
 import { motion, AnimatePresence } from "framer-motion";
 import { useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
@@ -8,6 +17,7 @@ import Image from "next/image";
 import { useUrlParams } from "@/lib/navigation/useUrlParams";
 import { APP_DEEP_LINK_EVENT } from "@/lib/notifications/destinations";
 import { loadSession, clearSession } from "@/lib/auth/session";
+import { beginSalesforceReconnect } from "@/lib/auth/reconnect";
 import { loadIdentity, isSetupComplete, clearIdentity, clearSetup } from "@/lib/auth/identity";
 import type { SessionData } from "@/lib/auth/types";
 import { toCreatedSalesforceRecord } from "@/lib/salesforce/recordUrl";
@@ -49,16 +59,26 @@ import BillingWorkspace from "@/components/data/billing/BillingWorkspace";
 import TaxesWorkspace, { taxesNavKey, type TaxesUrlPatch } from "@/components/data/taxes/TaxesWorkspace";
 import RampWorkspace, { type RampView } from "@/components/data/ramp/RampWorkspace";
 import AssetLifecycleWorkspace from "@/components/data/assetLifecycle/AssetLifecycleWorkspace";
+import UsageWorkspace from "@/components/data/usage/UsageWorkspace";
+import { USAGE_SECTIONS, type UsageSectionId } from "@/lib/usage/modules";
+import DroWorkspace from "@/components/data/dro/DroWorkspace";
+import { DRO_SECTIONS, type DroSectionId } from "@/lib/dro/modules";
 import RevenueCoreDashboard from "@/components/data/revenue-core/RevenueCoreDashboard";
 import type { RevenueCoreNavTarget } from "@/lib/revenueCore/modules";
 import ModuleIntro, { ModuleIntroContext } from "@/components/help/ModuleIntro";
-import FieldHelp from "@/components/help/FieldHelp";
 import { moduleGuideKeyFor, taxesIntroKey } from "@/lib/help/moduleGuides";
-import { Ic, hexToRgb, ObjectWorkspace, DashboardModuleFrame, type StatDef, type ActionDef } from "@/components/data/dashboardShell";
+import { RecordPreviewScreen, RecordSuccessScreen } from "@/components/forms/RecordReview";
+import { Ic, hexToRgb, ObjectWorkspace, DashboardModuleFrame, type StatDef, type ActionDef, type RecentOp } from "@/components/data/dashboardShell";
+import { CRM_OBJECTS, crmFieldMap, crmFields, isCrmObjectId, lookupIdKey, type CrmObjectId, type CrmObjectMeta, type CrmPromptResult, type CrmLookupResult } from "@/lib/crm/objects";
+import { RecordAiPrompt, RecordFormShell, RecordFormHeader, RecordFormBody, RecordFormFooter, RecordSection, RecordOutlineButton, RecordPrimaryButton, JsonPreviewSection } from "@/components/forms/RecordForm";
 
 type AppMode = "browse" | "workflow" | "preview" | "success";
-type FieldType = "text" | "email" | "phone" | "url" | "number" | "currency" | "date" | "select" | "textarea";
-interface FieldDef { id: string; label: string; type: FieldType; required?: boolean; placeholder?: string; options?: string[]; span?: 1 | 2 }
+/** Core CRM screens opened from a dashboard card (the card's workflow) instead of the Create form. */
+const CRM_VIEW_MODES = ["import", "history", "convert", "relationships", "escalate", "assign"] as const;
+type CrmViewMode = (typeof CRM_VIEW_MODES)[number];
+const isCrmViewMode = (v: string): v is CrmViewMode => (CRM_VIEW_MODES as readonly string[]).includes(v);
+const isHistoryCrmObject = (v: string): v is CrmTableObject => ["leads", "accounts", "contacts", "opportunities", "cases"].includes(v);
+// FieldDef / FieldInput / LookupInput: components/data/crm/CrmFieldInputs.tsx (shared with the Edit form).
 interface SectionDef { id: string; label: string; icon: string; fields: FieldDef[] }
 export interface DataObject { id: string; label: string; icon: string; groupId: string; groupLabel: string; badge?: string; color: string; stats: StatDef[]; actions: ActionDef[]; form?: SectionDef[]; sfApiName?: string; fieldMap?: Record<string, string>; billingModule?: string | null;
   /** Taxes section item: a Taxes view ("configure" | "calculation" | "readiness") or a tax module key; null = Taxes dashboard. */
@@ -66,156 +86,21 @@ export interface DataObject { id: string; label: string; icon: string; groupId: 
   /** RAMP section item: the RAMP workspace view it opens (components/data/ramp/RampWorkspace). */
   rampView?: string | null;
   /** Asset Lifecycle section item: the section it opens (components/data/assetLifecycle/AssetLifecycleWorkspace). */
-  lifecycleSection?: string | null }
+  lifecycleSection?: string | null;
+  /** Usage Management section item: the page it opens (components/data/usage/UsageWorkspace). */
+  usageSection?: string | null;
+  /** Dynamic Revenue Orchestrator section item: the page it opens (components/data/dro/DroWorkspace). */
+  droSection?: string | null }
 interface DataGroup { id: string; label: string; icon: string; color: string; items: DataObject[] }
 
-const ACCOUNT_FORM: SectionDef[] = [
-  {
-    id: "basic",
-    label: "Basic Information",
-    icon: "building",
-    fields: [
-      { id: "accountName", label: "Account Name", type: "text", required: true, placeholder: "Enter account name", span: 2 },
-      { id: "phone", label: "Phone", type: "phone", placeholder: "(555) 000-0000" },
-      { id: "website", label: "Website", type: "url", placeholder: "https://example.com" },
-      { id: "accountNumber", label: "Account Number", type: "text", placeholder: "ACC-0001" },
-      { id: "type", label: "Type", type: "select", options: ["Analyst", "Competitor", "Customer", "Integrator", "Investor", "Partner", "Press", "Prospect", "Reseller", "Other"] },
-      { id: "industry", label: "Industry", type: "select", options: ["Agriculture", "Apparel", "Banking", "Biotechnology", "Chemicals", "Communications", "Construction", "Consulting", "Education", "Electronics", "Energy", "Engineering", "Entertainment", "Environmental", "Finance", "Food & Beverage", "Government", "Healthcare", "Hospitality", "Insurance", "Machinery", "Manufacturing", "Media", "Not For Profit", "Recreation", "Retail", "Shipping", "Technology", "Telecommunications", "Transportation", "Utilities", "Other"] },
-    ],
-  },
-  {
-    id: "business",
-    label: "Business Details",
-    icon: "briefcase",
-    fields: [
-      { id: "annualRevenue", label: "Annual Revenue", type: "currency", placeholder: "0.00" },
-      { id: "employees", label: "Employees", type: "number", placeholder: "0" },
-      { id: "tickerSymbol", label: "Ticker Symbol", type: "text", placeholder: "ACME" },
-      { id: "ownership", label: "Ownership", type: "select", options: ["Public", "Private", "Subsidiary", "Other"] },
-    ],
-  },
-  {
-    id: "billing",
-    label: "Billing Address",
-    icon: "map-pin",
-    fields: [
-      { id: "billingStreet", label: "Billing Street", type: "text", placeholder: "123 Main St", span: 2 },
-      { id: "billingCity", label: "City", type: "text", placeholder: "San Francisco" },
-      { id: "billingState", label: "State", type: "text", placeholder: "CA" },
-      { id: "billingZip", label: "Zip", type: "text", placeholder: "94105" },
-      { id: "billingCountry", label: "Country", type: "select", options: ["United States", "Canada", "United Kingdom", "Australia", "Germany", "France", "Japan", "India", "Brazil", "Other"] },
-    ],
-  },
-  {
-    id: "relationships",
-    label: "Relationships",
-    icon: "git-branch",
-    fields: [
-      { id: "parentAccount", label: "Parent Account", type: "text", placeholder: "Search accounts..." },
-      { id: "accountOwner", label: "Account Owner", type: "text", placeholder: "Search users..." },
-      { id: "accountSource", label: "Account Source", type: "select", options: ["Web", "Phone Inquiry", "Partner Referral", "Purchased List", "Other"] },
-      { id: "rating", label: "Rating", type: "select", options: ["Hot", "Warm", "Cold"] },
-    ],
-  },
-  {
-    id: "notes",
-    label: "Notes",
-    icon: "file-text",
-    fields: [
-      { id: "description", label: "Description", type: "textarea", placeholder: "Enter account description...", span: 2 },
-    ],
-  },
-];
-
-const CONTACT_FORM: SectionDef[] = [
-  {
-    id: "identity",
-    label: "Identity",
-    icon: "user",
-    fields: [
-      { id: "firstName", label: "First Name", type: "text", required: true, placeholder: "John" },
-      { id: "lastName", label: "Last Name", type: "text", required: true, placeholder: "Doe" },
-      { id: "title", label: "Title", type: "text", placeholder: "VP of Sales" },
-      { id: "email", label: "Email", type: "email", placeholder: "john@example.com" },
-      { id: "phone", label: "Phone", type: "phone", placeholder: "(555) 000-0000" },
-      { id: "mobile", label: "Mobile", type: "phone", placeholder: "(555) 000-0001" },
-    ],
-  },
-  {
-    id: "organization",
-    label: "Organization",
-    icon: "building",
-    fields: [
-      { id: "accountName", label: "Account Name", type: "text", placeholder: "Search accounts..." },
-      { id: "department", label: "Department", type: "text", placeholder: "Sales" },
-      { id: "reportsTo", label: "Reports To", type: "text", placeholder: "Search contacts..." },
-    ],
-  },
-  {
-    id: "address",
-    label: "Address",
-    icon: "map-pin",
-    fields: [
-      { id: "mailingStreet", label: "Mailing Street", type: "text", placeholder: "123 Main St", span: 2 },
-      { id: "mailingCity", label: "City", type: "text", placeholder: "San Francisco" },
-      { id: "mailingState", label: "State", type: "text", placeholder: "CA" },
-      { id: "mailingZip", label: "Zip", type: "text", placeholder: "94105" },
-      { id: "mailingCountry", label: "Country", type: "select", options: ["United States", "Canada", "United Kingdom", "Australia", "Germany", "France", "Japan", "India", "Brazil", "Other"] },
-    ],
-  },
-  {
-    id: "notes",
-    label: "Notes",
-    icon: "file-text",
-    fields: [
-      { id: "description", label: "Description", type: "textarea", placeholder: "Enter contact description...", span: 2 },
-    ],
-  },
-];
-
-const OPPORTUNITY_FORM: SectionDef[] = [
-  {
-    id: "details",
-    label: "Opportunity Details",
-    icon: "trending-up",
-    fields: [
-      { id: "opportunityName", label: "Opportunity Name", type: "text", required: true, placeholder: "Enter opportunity name", span: 2 },
-      { id: "accountName", label: "Account Name", type: "text", required: true, placeholder: "Search accounts..." },
-      { id: "closeDate", label: "Close Date", type: "date", required: true },
-      { id: "stage", label: "Stage", type: "select", options: ["Prospecting", "Qualification", "Needs Analysis", "Value Proposition", "Id Decision Makers", "Perception Analysis", "Proposal Price Quote", "Negotiation Review", "Closed Won", "Closed Lost"] },
-      { id: "amount", label: "Amount", type: "currency", placeholder: "0.00" },
-      { id: "probability", label: "Probability", type: "number", placeholder: "0" },
-    ],
-  },
-  {
-    id: "additional",
-    label: "Additional Info",
-    icon: "info",
-    fields: [
-      { id: "leadSource", label: "Lead Source", type: "select", options: ["Web", "Phone Inquiry", "Partner Referral", "Purchased List", "Other"] },
-      { id: "type", label: "Type", type: "select", options: ["Existing Customer", "New Customer"] },
-      { id: "priceBook", label: "Price Book", type: "select", options: ["Standard Price Book", "Custom Price Book"] },
-      { id: "campaignSource", label: "Campaign Source", type: "text", placeholder: "Search campaigns..." },
-    ],
-  },
-  {
-    id: "forecast",
-    label: "Forecast",
-    icon: "bar-chart",
-    fields: [
-      { id: "forecastCategory", label: "Forecast Category", type: "select", options: ["Omitted", "Pipeline", "Best Case", "Commit", "Closed"] },
-      { id: "nextStep", label: "Next Step", type: "textarea", placeholder: "Describe the next step...", span: 2 },
-    ],
-  },
-  {
-    id: "notes",
-    label: "Notes",
-    icon: "file-text",
-    fields: [
-      { id: "description", label: "Description", type: "textarea", placeholder: "Enter opportunity description...", span: 2 },
-    ],
-  },
-];
+// Core CRM forms come from the shared spec (lib/crm/objects.ts): every field states the Salesforce field it writes.
+const ACCOUNT_FORM: SectionDef[] = CRM_OBJECTS.accounts.sections;
+const CONTACT_FORM: SectionDef[] = CRM_OBJECTS.contacts.sections;
+const LEAD_FORM: SectionDef[] = CRM_OBJECTS.leads.sections;
+const OPPORTUNITY_FORM: SectionDef[] = CRM_OBJECTS.opportunities.sections;
+const CASE_FORM: SectionDef[] = CRM_OBJECTS.cases.sections;
+const CATALOG_FORM: SectionDef[] = CRM_OBJECTS.catalogs.sections;
+const CATEGORY_FORM: SectionDef[] = CRM_OBJECTS.categories.sections;
 
 const ORDER_FORM: SectionDef[] = [
   {
@@ -337,6 +222,30 @@ const DATA_GROUPS: DataGroup[] = [
     color: "#00D4FF",
     items: [
       {
+        id: "leads",
+        label: "Leads",
+        icon: "user-plus",
+        groupId: "crm",
+        groupLabel: "Core CRM",
+        badge: "89",
+        color: "#00D4FF",
+        stats: [
+          { label: "Total", value: "89" },
+          { label: "Unowned", value: "14" },
+          { label: "Converted", value: "23" },
+          { label: "Hot", value: "11" },
+        ],
+        actions: [
+          { id: "create-lead", title: "Create Lead", desc: "Add a new lead record", icon: "plus", accent: "#00D4FF", workflow: "create" },
+          { id: "import-leads", title: "Import Leads", desc: "Bulk import from CSV or Excel", icon: "upload", accent: "#3AABFF", workflow: "import" },
+          { id: "lead-history", title: "Lead History", desc: "Every lead in the org — search, view and edit", icon: "clock", accent: "#60B8FF", workflow: "history" },
+          { id: "convert-lead", title: "Convert Lead", desc: "Pick leads to convert into Account, Contact and Opportunity", icon: "arrow-right", accent: "#00D4FF", workflow: "convert" },
+        ],
+        form: LEAD_FORM,
+        sfApiName: "Lead",
+        fieldMap: crmFieldMap("leads"),
+      },
+      {
         id: "accounts",
         label: "Accounts",
         icon: "building",
@@ -352,23 +261,13 @@ const DATA_GROUPS: DataGroup[] = [
         ],
         actions: [
           { id: "create-account", title: "Create Account", desc: "Add a new account record", icon: "plus", accent: "#00D4FF", badge: "AI", workflow: "create" },
-          { id: "import-accounts", title: "Import Accounts", desc: "Bulk import from CSV or file", icon: "upload", accent: "#3AABFF", badge: "AI" },
-          { id: "bulk-update", title: "Bulk Update", desc: "Update multiple accounts at once", icon: "edit", accent: "#00D4FF" },
-          { id: "ai-insights", title: "AI Insights", desc: "Get AI-powered account insights", icon: "sparkles", accent: "#60B8FF", badge: "AI" },
-          { id: "relationship-map", title: "Relationship Map", desc: "Visualize account relationships", icon: "git-branch", accent: "#00D4FF" },
-          { id: "duplicate-detection", title: "Duplicate Detection", desc: "Find and merge duplicates", icon: "search", accent: "#3AABFF", badge: "AI" },
-          { id: "segmentation", title: "Segmentation", desc: "Segment accounts by criteria", icon: "filter", accent: "#3AABFF", badge: "AI" },
-          { id: "analytics", title: "Analytics", desc: "View account analytics", icon: "bar-chart", accent: "#00D4FF" },
+          { id: "import-accounts", title: "Import Accounts", desc: "Bulk import from CSV or Excel", icon: "upload", accent: "#3AABFF", workflow: "import" },
+          { id: "account-history", title: "Account History", desc: "Every account in the org — search, view and edit", icon: "clock", accent: "#60B8FF", workflow: "history" },
+          { id: "relationship-map", title: "Relationship Map", desc: "An account's contacts, opportunities, quotes, orders, cases and parent/child accounts", icon: "git-branch", accent: "#00D4FF", workflow: "relationships" },
         ],
         form: ACCOUNT_FORM,
         sfApiName: "Account",
-        fieldMap: {
-          accountName: "Name", phone: "Phone", website: "Website", accountNumber: "AccountNumber",
-          type: "Type", industry: "Industry", annualRevenue: "AnnualRevenue", employees: "NumberOfEmployees",
-          tickerSymbol: "TickerSymbol", ownership: "Ownership", billingStreet: "BillingStreet",
-          billingCity: "BillingCity", billingState: "BillingState", billingZip: "BillingPostalCode",
-          billingCountry: "BillingCountry", description: "Description",
-        },
+        fieldMap: crmFieldMap("accounts"),
       },
       {
         id: "contacts",
@@ -386,43 +285,13 @@ const DATA_GROUPS: DataGroup[] = [
         ],
         actions: [
           { id: "create-contact", title: "Create Contact", desc: "Add a new contact record", icon: "plus", accent: "#00D4FF", badge: "AI", workflow: "create" },
-          { id: "import-contacts", title: "Import Contacts", desc: "Bulk import from CSV or file", icon: "upload", accent: "#3AABFF" },
-          { id: "relationship-map", title: "Relationship Map", desc: "Visualize contact relationships", icon: "git-branch", accent: "#00D4FF" },
-          { id: "activity-timeline", title: "Activity Timeline", desc: "View contact activity history", icon: "clock", accent: "#60B8FF" },
-          { id: "duplicate-check", title: "Duplicate Check", desc: "Find and merge duplicates", icon: "search", accent: "#3AABFF", badge: "AI" },
-          { id: "email-campaign", title: "Email Campaign", desc: "Send targeted email campaigns", icon: "send", accent: "#00D4FF" },
+          { id: "import-contacts", title: "Import Contacts", desc: "Bulk import from CSV or Excel", icon: "upload", accent: "#3AABFF", workflow: "import" },
+          { id: "contact-history", title: "Contact History", desc: "Every contact in the org — search, view and edit", icon: "clock", accent: "#60B8FF", workflow: "history" },
+          { id: "relationship-map", title: "Relationship Map", desc: "A contact's account, manager, direct reports, opportunity roles and cases", icon: "git-branch", accent: "#00D4FF", workflow: "relationships" },
         ],
         form: CONTACT_FORM,
         sfApiName: "Contact",
-        fieldMap: {
-          firstName: "FirstName", lastName: "LastName", title: "Title", email: "Email",
-          phone: "Phone", mobile: "MobilePhone", department: "Department",
-          mailingStreet: "MailingStreet", mailingCity: "MailingCity", mailingState: "MailingState",
-          mailingZip: "MailingPostalCode", mailingCountry: "MailingCountry", description: "Description",
-        },
-      },
-      {
-        id: "leads",
-        label: "Leads",
-        icon: "user-plus",
-        groupId: "crm",
-        groupLabel: "Core CRM",
-        badge: "89",
-        color: "#00D4FF",
-        stats: [
-          { label: "Total", value: "89" },
-          { label: "Unowned", value: "14" },
-          { label: "Converted", value: "23" },
-          { label: "Hot", value: "11" },
-        ],
-        actions: [
-          { id: "create-lead", title: "Create Lead", desc: "Add a new lead record", icon: "plus", accent: "#00D4FF", workflow: "create" },
-          { id: "import-leads", title: "Import Leads", desc: "Bulk import from CSV or file", icon: "upload", accent: "#3AABFF", badge: "AI" },
-          { id: "ai-lead-score", title: "AI Lead Score", desc: "Score leads with AI", icon: "sparkles", accent: "#60B8FF", badge: "AI" },
-          { id: "convert-lead", title: "Convert Lead", desc: "Convert lead to opportunity", icon: "arrow-right", accent: "#00D4FF" },
-          { id: "mass-email", title: "Mass Email", desc: "Send bulk email to leads", icon: "send", accent: "#00D4FF" },
-          { id: "assignment-rules", title: "Assignment Rules", desc: "Configure lead assignment", icon: "sliders", accent: "#3AABFF" },
-        ],
+        fieldMap: crmFieldMap("contacts"),
       },
       {
         id: "opportunities",
@@ -440,41 +309,55 @@ const DATA_GROUPS: DataGroup[] = [
         ],
         actions: [
           { id: "create-opportunity", title: "Create Opportunity", desc: "Add a new opportunity", icon: "plus", accent: "#00D4FF", badge: "AI", workflow: "create" },
-          { id: "pipeline-view", title: "Pipeline View", desc: "View opportunities pipeline", icon: "bar-chart", accent: "#00D4FF" },
-          { id: "ai-forecast", title: "AI Forecast", desc: "Get AI revenue forecast", icon: "sparkles", accent: "#60B8FF", badge: "AI" },
-          { id: "stage-analysis", title: "Stage Analysis", desc: "Analyze stage conversion rates", icon: "pie-chart", accent: "#3AABFF" },
-          { id: "win-loss-report", title: "Win/Loss Report", desc: "Analyze win and loss trends", icon: "trending-down", accent: "#3AABFF" },
-          { id: "clone-opportunity", title: "Clone Opportunity", desc: "Duplicate an opportunity", icon: "copy", accent: "#00D4FF" },
+          { id: "import-opportunities", title: "Import Opportunities", desc: "Bulk import from CSV or Excel", icon: "upload", accent: "#3AABFF", workflow: "import" },
+          { id: "opportunity-history", title: "Opportunity History", desc: "Every opportunity in the org, newest first — search, view and edit", icon: "clock", accent: "#60B8FF", workflow: "history" },
         ],
         form: OPPORTUNITY_FORM,
         sfApiName: "Opportunity",
-        fieldMap: {
-          opportunityName: "Name", closeDate: "CloseDate", stage: "StageName",
-          amount: "Amount", probability: "Probability", leadSource: "LeadSource",
-          type: "Type", forecastCategory: "ForecastCategoryName",
-          nextStep: "NextStep", description: "Description",
-        },
+        fieldMap: crmFieldMap("opportunities"),
       },
       {
-        id: "cases",
-        label: "Cases",
-        icon: "life-buoy",
+        id: "products",
+        label: "Products",
+        icon: "package",
         groupId: "crm",
         groupLabel: "Core CRM",
-        badge: "34",
+        badge: "312",
         color: "#00D4FF",
         stats: [
-          { label: "Open", value: "34" },
-          { label: "Critical", value: "5" },
-          { label: "SLA Breach", value: "2" },
-          { label: "Avg", value: "1.4d" },
+          { label: "Total", value: "312" },
+          { label: "Active", value: "289" },
+          { label: "Bundles", value: "47" },
+          { label: "Categories", value: "18" },
         ],
         actions: [
-          { id: "create-case", title: "Create Case", desc: "Add a new support case", icon: "plus", accent: "#3AABFF", workflow: "create" },
-          { id: "escalate", title: "Escalate", desc: "Escalate critical cases", icon: "alert", accent: "#E84444" },
-          { id: "bulk-assign", title: "Bulk Assign", desc: "Assign cases to agents", icon: "users", accent: "#3AABFF" },
-          { id: "sla-report", title: "SLA Report", desc: "View SLA compliance report", icon: "clock", accent: "#60B8FF" },
-          { id: "knowledge-suggest", title: "Knowledge Suggest", desc: "AI-suggested knowledge articles", icon: "sparkles", accent: "#00D4FF", badge: "AI" },
+          { id: "create-product", title: "Create Product", desc: "Add a new product", icon: "plus", accent: "#00D4FF", workflow: "create" },
+          { id: "bulk-import", title: "Bulk Import", desc: "Import products from file", icon: "upload", accent: "#3AABFF", badge: "AI" },
+          { id: "price-update", title: "Price Update", desc: "Update product pricing", icon: "dollar-sign", accent: "#00D4FF" },
+          { id: "clone-product", title: "Clone Product", desc: "Duplicate a product", icon: "copy", accent: "#00D4FF" },
+          { id: "catalog-view", title: "Catalog View", desc: "Browse product catalog", icon: "layers", accent: "#3AABFF" },
+        ],
+      },
+      {
+        id: "quotes",
+        label: "Quotes",
+        icon: "file-text",
+        groupId: "crm",
+        groupLabel: "Core CRM",
+        badge: "78",
+        color: "#00D4FF",
+        stats: [
+          { label: "Open", value: "78" },
+          { label: "Won", value: "34" },
+          { label: "Draft", value: "12" },
+          { label: "Value", value: "$1.8M" },
+        ],
+        actions: [
+          { id: "create-quote", title: "Create Quote", desc: "Add a new quote", icon: "plus", accent: "#00D4FF", badge: "AI", workflow: "create" },
+          { id: "generate-pdf", title: "Generate PDF", desc: "Export quote as PDF", icon: "download", accent: "#3AABFF" },
+          { id: "send-to-customer", title: "Send to Customer", desc: "Email quote to customer", icon: "send", accent: "#00D4FF" },
+          { id: "ai-pricing", title: "AI Pricing", desc: "Get AI pricing recommendations", icon: "sparkles", accent: "#60B8FF", badge: "AI" },
+          { id: "analytics", title: "Analytics", desc: "View quote analytics", icon: "bar-chart", accent: "#00D4FF" },
         ],
       },
       {
@@ -528,48 +411,29 @@ const DATA_GROUPS: DataGroup[] = [
         ],
       },
       {
-        id: "products",
-        label: "Products",
-        icon: "package",
+        id: "cases",
+        label: "Cases",
+        icon: "life-buoy",
         groupId: "crm",
         groupLabel: "Core CRM",
-        badge: "312",
+        badge: "34",
         color: "#00D4FF",
         stats: [
-          { label: "Total", value: "312" },
-          { label: "Active", value: "289" },
-          { label: "Bundles", value: "47" },
-          { label: "Categories", value: "18" },
+          { label: "Open", value: "34" },
+          { label: "Critical", value: "5" },
+          { label: "SLA Breach", value: "2" },
+          { label: "Avg", value: "1.4d" },
         ],
         actions: [
-          { id: "create-product", title: "Create Product", desc: "Add a new product", icon: "plus", accent: "#00D4FF", workflow: "create" },
-          { id: "bulk-import", title: "Bulk Import", desc: "Import products from file", icon: "upload", accent: "#3AABFF", badge: "AI" },
-          { id: "price-update", title: "Price Update", desc: "Update product pricing", icon: "dollar-sign", accent: "#00D4FF" },
-          { id: "clone-product", title: "Clone Product", desc: "Duplicate a product", icon: "copy", accent: "#00D4FF" },
-          { id: "catalog-view", title: "Catalog View", desc: "Browse product catalog", icon: "layers", accent: "#3AABFF" },
+          { id: "create-case", title: "Create Case", desc: "Add a new support case", icon: "plus", accent: "#3AABFF", workflow: "create" },
+          { id: "import-cases", title: "Import Cases", desc: "Bulk import from CSV or Excel", icon: "upload", accent: "#3AABFF", workflow: "import" },
+          { id: "case-history", title: "Case History", desc: "Every case in the org — search, view and edit", icon: "clock", accent: "#60B8FF", workflow: "history" },
+          { id: "escalate", title: "Escalate", desc: "Set open cases to Escalated (and High priority)", icon: "alert", accent: "#E84444", workflow: "escalate" },
+          { id: "bulk-assign", title: "Bulk Assign", desc: "Assign open cases to a user or a Case queue", icon: "users", accent: "#3AABFF", workflow: "assign" },
         ],
-      },
-      {
-        id: "quotes",
-        label: "Quotes",
-        icon: "file-text",
-        groupId: "crm",
-        groupLabel: "Core CRM",
-        badge: "78",
-        color: "#00D4FF",
-        stats: [
-          { label: "Open", value: "78" },
-          { label: "Won", value: "34" },
-          { label: "Draft", value: "12" },
-          { label: "Value", value: "$1.8M" },
-        ],
-        actions: [
-          { id: "create-quote", title: "Create Quote", desc: "Add a new quote", icon: "plus", accent: "#00D4FF", badge: "AI", workflow: "create" },
-          { id: "generate-pdf", title: "Generate PDF", desc: "Export quote as PDF", icon: "download", accent: "#3AABFF" },
-          { id: "send-to-customer", title: "Send to Customer", desc: "Email quote to customer", icon: "send", accent: "#00D4FF" },
-          { id: "ai-pricing", title: "AI Pricing", desc: "Get AI pricing recommendations", icon: "sparkles", accent: "#60B8FF", badge: "AI" },
-          { id: "analytics", title: "Analytics", desc: "View quote analytics", icon: "bar-chart", accent: "#00D4FF" },
-        ],
+        form: CASE_FORM,
+        sfApiName: "Case",
+        fieldMap: crmFieldMap("cases"),
       },
     ],
   },
@@ -591,26 +455,59 @@ const DATA_GROUPS: DataGroup[] = [
         actions: [],
       },
       {
+        id: "attributes",
+        label: "Attributes",
+        icon: "sliders",
+        groupId: "revenue",
+        groupLabel: "Revenue Cloud Core",
+        badge: "89",
+        color: "#00D4FF",
+        stats: [
+          { label: "Attributes", value: "89" },
+          { label: "Types", value: "12" },
+          { label: "Picklists", value: "34" },
+          { label: "Deployed", value: "87" },
+        ],
+        actions: [
+          { id: "create-attribute", title: "Create Attribute", desc: "Add a new attribute", icon: "plus", accent: "#3AABFF", workflow: "create" },
+          { id: "bulk-import", title: "Bulk Import", desc: "Import attributes from file", icon: "upload", accent: "#00D4FF", badge: "AI" },
+          { id: "attribute-groups", title: "Attribute Groups", desc: "Organize attributes into groups", icon: "layers", accent: "#00D4FF" },
+          { id: "deploy", title: "Deploy", desc: "Deploy attributes to production", icon: "rocket", accent: "#00D4FF" },
+        ],
+      },
+      // Catalogs / Categories use the Core CRM engine (lib/crm): Salesforce ProductCatalog / ProductCategory, live counts,
+      // AI prompt → form → Preview Record → Create Record → created screen, CSV/Excel import.
+      {
         id: "catalogs",
         label: "Catalogs",
         icon: "layers",
         groupId: "revenue",
         groupLabel: "Revenue Cloud Core",
-        badge: "8",
         color: "#00D4FF",
-        stats: [
-          { label: "Catalogs", value: "8" },
-          { label: "Active", value: "7" },
-          { label: "Products", value: "312" },
-          { label: "Categories", value: "42" },
-        ],
+        stats: [],
         actions: [
-          { id: "create-catalog", title: "Create Catalog", desc: "Add a new product catalog", icon: "plus", accent: "#00D4FF", workflow: "create" },
-          { id: "add-products", title: "Add Products", desc: "Add products to catalog", icon: "package", accent: "#00D4FF" },
-          { id: "manage-categories", title: "Manage Categories", desc: "Organize catalog categories", icon: "layers", accent: "#3AABFF" },
-          { id: "publish-catalog", title: "Publish Catalog", desc: "Publish catalog to storefront", icon: "rocket", accent: "#00D4FF" },
-          { id: "clone-catalog", title: "Clone Catalog", desc: "Duplicate a catalog", icon: "copy", accent: "#00D4FF" },
+          { id: "create-catalog", title: "Create Catalog", desc: "Add a new product catalog (ProductCatalog)", icon: "plus", accent: "#00D4FF", badge: "AI", workflow: "create" },
+          { id: "import-catalogs", title: "Import Catalogs", desc: "Bulk import from CSV or Excel", icon: "upload", accent: "#3AABFF", workflow: "import" },
         ],
+        form: CATALOG_FORM,
+        sfApiName: "ProductCatalog",
+        fieldMap: crmFieldMap("catalogs"),
+      },
+      {
+        id: "categories",
+        label: "Categories",
+        icon: "git-branch",
+        groupId: "revenue",
+        groupLabel: "Revenue Cloud Core",
+        color: "#00D4FF",
+        stats: [],
+        actions: [
+          { id: "create-category", title: "Create Category", desc: "Add a category or sub-category to a catalog (ProductCategory)", icon: "plus", accent: "#00D4FF", badge: "AI", workflow: "create" },
+          { id: "import-categories", title: "Import Categories", desc: "Bulk import from CSV or Excel", icon: "upload", accent: "#3AABFF", workflow: "import" },
+        ],
+        form: CATEGORY_FORM,
+        sfApiName: "ProductCategory",
+        fieldMap: crmFieldMap("categories"),
       },
       {
         id: "bundles",
@@ -658,28 +555,45 @@ const DATA_GROUPS: DataGroup[] = [
           { id: "deploy-rules", title: "Deploy Rules", desc: "Deploy rules to production", icon: "rocket", accent: "#00D4FF" },
         ],
       },
-      {
-        id: "attributes",
-        label: "Attributes",
-        icon: "sliders",
-        groupId: "revenue",
-        groupLabel: "Revenue Cloud Core",
-        badge: "89",
-        color: "#00D4FF",
-        stats: [
-          { label: "Attributes", value: "89" },
-          { label: "Types", value: "12" },
-          { label: "Picklists", value: "34" },
-          { label: "Deployed", value: "87" },
-        ],
-        actions: [
-          { id: "create-attribute", title: "Create Attribute", desc: "Add a new attribute", icon: "plus", accent: "#3AABFF", workflow: "create" },
-          { id: "bulk-import", title: "Bulk Import", desc: "Import attributes from file", icon: "upload", accent: "#00D4FF", badge: "AI" },
-          { id: "attribute-groups", title: "Attribute Groups", desc: "Organize attributes into groups", icon: "layers", accent: "#00D4FF" },
-          { id: "deploy", title: "Deploy", desc: "Deploy attributes to production", icon: "rocket", accent: "#00D4FF" },
-        ],
-      },
     ],
+  },
+  // Usage Management (under Revenue Cloud Core) — one workspace (components/data/usage/UsageWorkspace); every item opens it at that
+  // page. Objects, counts and records come live from the connected org (/api/usage/*, /api/billing/um-*), so no static numbers here.
+  {
+    id: "usage",
+    label: "Usage Management",
+    icon: "activity",
+    color: "#00D4FF",
+    items: USAGE_SECTIONS.map(s => ({
+      id: s.id === "home" ? "usage-management" : `usage-${s.id}`,
+      label: s.id === "home" ? "Usage Management Home" : s.label,
+      icon: s.icon,
+      usageSection: s.id,
+      groupId: "usage",
+      groupLabel: "Usage Management",
+      color: "#00D4FF",
+      stats: [],
+      actions: [],
+    })),
+  },
+  // Dynamic Revenue Orchestrator (Revenue Cloud Advanced) — one workspace (components/data/dro/DroWorkspace); every item opens it at
+  // that page. Objects, counts, plans and steps come live from the connected org (/api/dro/*, /api/billing/dro-*).
+  {
+    id: "dro",
+    label: "Dynamic Revenue Orchestrator",
+    icon: "git-branch",
+    color: "#7C83FF",
+    items: DRO_SECTIONS.map(s => ({
+      id: s.id === "home" ? "dro" : `dro-${s.id}`,
+      label: s.id === "home" ? "DRO Dashboard" : s.label,
+      icon: s.icon,
+      droSection: s.id,
+      groupId: "dro",
+      groupLabel: "Dynamic Revenue Orchestrator",
+      color: "#7C83FF",
+      stats: [],
+      actions: [],
+    })),
   },
   // Revenue Cloud Billing — one grouped workspace (components/data/billing/BillingWorkspace).
   // Every item opens the same workspace, pre-navigated to its module; stats/actions come live
@@ -747,14 +661,13 @@ const DATA_GROUPS: DataGroup[] = [
     icon: "trending-up",
     color: "#00D4FF",
     items: ([
-      { id: "ramp", label: "RAMP Home", icon: "trending-up", rampView: "home" },
+      { id: "ramp", label: "RAMP Dashboard", icon: "trending-up", rampView: "home" },
       { id: "ramp-product-setup", label: "Product Ramp Setup", icon: "package", rampView: "product-setup" },
       { id: "ramp-schedules", label: "Ramp Schedules", icon: "calendar", rampView: "schedules" },
       { id: "ramp-deals", label: "Ramp Deals", icon: "trending-up", rampView: "deals" },
       { id: "ramp-group-deals", label: "Group Ramp Deals", icon: "layers", rampView: "group-deals" },
       { id: "ramp-executions", label: "Ramp Execution Center", icon: "activity", rampView: "executions" },
       { id: "ramp-history", label: "Ramp History", icon: "clock", rampView: "history" },
-      { id: "ramp-ai-builder", label: "AI Ramp Builder", icon: "sparkles", rampView: "ai-builder" },
     ] as const).map(item => ({
       ...item,
       groupId: "ramp",
@@ -786,138 +699,22 @@ const DATA_GROUPS: DataGroup[] = [
       actions: [],
     })),
   },
-  {
-    id: "service",
-    label: "Service Cloud",
-    icon: "life-buoy",
-    color: "#3AABFF",
-    items: [
-      {
-        id: "work-orders",
-        label: "Work Orders",
-        icon: "tool",
-        groupId: "service",
-        groupLabel: "Service Cloud",
-        badge: "67",
-        color: "#3AABFF",
-        stats: [
-          { label: "Open", value: "67" },
-          { label: "In Progress", value: "34" },
-          { label: "Completed 7d", value: "22" },
-          { label: "Overdue", value: "4" },
-        ],
-        actions: [
-          { id: "create-work-order", title: "Create Work Order", desc: "Add a new work order", icon: "plus", accent: "#3AABFF", workflow: "create" },
-          { id: "assign-tech", title: "Assign Tech", desc: "Assign technician to work order", icon: "users", accent: "#00D4FF" },
-          { id: "schedule", title: "Schedule", desc: "Schedule work order appointment", icon: "calendar", accent: "#60B8FF" },
-          { id: "analytics", title: "Analytics", desc: "View work order analytics", icon: "bar-chart", accent: "#3AABFF" },
-        ],
-      },
-      {
-        id: "entitlements",
-        label: "Entitlements",
-        icon: "shield",
-        groupId: "service",
-        groupLabel: "Service Cloud",
-        badge: "112",
-        color: "#3AABFF",
-        stats: [
-          { label: "Active", value: "112" },
-          { label: "Expiring 30d", value: "8" },
-          { label: "Warnings", value: "3" },
-          { label: "Coverage", value: "94%" },
-        ],
-        actions: [
-          { id: "create-entitlement", title: "Create Entitlement", desc: "Add a new entitlement", icon: "plus", accent: "#3AABFF", workflow: "create" },
-          { id: "bulk-renew", title: "Bulk Renew", desc: "Renew multiple entitlements", icon: "refresh", accent: "#00D4FF" },
-          { id: "analytics", title: "Analytics", desc: "View entitlement analytics", icon: "bar-chart", accent: "#3AABFF" },
-          { id: "import", title: "Import", desc: "Import entitlements from file", icon: "upload", accent: "#00D4FF" },
-        ],
-      },
-      {
-        id: "knowledge",
-        label: "Knowledge",
-        icon: "book",
-        groupId: "service",
-        groupLabel: "Service Cloud",
-        badge: "456",
-        color: "#3AABFF",
-        stats: [
-          { label: "Articles", value: "456" },
-          { label: "Published", value: "421" },
-          { label: "Draft", value: "23" },
-          { label: "Views 7d", value: "3.4k" },
-        ],
-        actions: [
-          { id: "create-article", title: "Create Article", desc: "Add a new knowledge article", icon: "plus", accent: "#3AABFF", badge: "AI", workflow: "create" },
-          { id: "ai-suggest", title: "AI Suggest", desc: "AI-powered article suggestions", icon: "sparkles", accent: "#60B8FF", badge: "AI" },
-          { id: "review-queue", title: "Review Queue", desc: "Review articles pending approval", icon: "list", accent: "#00D4FF" },
-          { id: "analytics", title: "Analytics", desc: "View knowledge analytics", icon: "bar-chart", accent: "#3AABFF" },
-        ],
-      },
-      {
-        id: "queues",
-        label: "Queues",
-        icon: "list",
-        groupId: "service",
-        groupLabel: "Service Cloud",
-        badge: "12",
-        color: "#3AABFF",
-        stats: [
-          { label: "Queues", value: "12" },
-          { label: "Members", value: "89" },
-          { label: "Open", value: "234" },
-          { label: "Avg Wait", value: "4.2h" },
-        ],
-        actions: [
-          { id: "create-queue", title: "Create Queue", desc: "Add a new queue", icon: "plus", accent: "#3AABFF", workflow: "create" },
-          { id: "manage-members", title: "Manage Members", desc: "Add or remove queue members", icon: "users", accent: "#00D4FF" },
-          { id: "analytics", title: "Analytics", desc: "View queue analytics", icon: "bar-chart", accent: "#3AABFF" },
-        ],
-      },
-    ],
-  },
-  {
-    id: "custom",
-    label: "Custom Objects",
-    icon: "cube",
-    color: "#60B8FF",
-    items: [
-      {
-        id: "custom-records",
-        label: "Custom Records",
-        icon: "cube",
-        groupId: "custom",
-        groupLabel: "Custom Objects",
-        badge: "∞",
-        color: "#60B8FF",
-        stats: [
-          { label: "Objects", value: "12" },
-          { label: "Records", value: "4.2k" },
-          { label: "Active", value: "11" },
-          { label: "Fields", value: "89" },
-        ],
-        actions: [
-          { id: "create-record", title: "Create Record", desc: "Add a new custom record", icon: "plus", accent: "#60B8FF", badge: "AI", workflow: "create" },
-          { id: "bulk-import", title: "Bulk Import", desc: "Import records from file", icon: "upload", accent: "#3AABFF", badge: "AI" },
-          { id: "schema-view", title: "Schema View", desc: "View object schema", icon: "code", accent: "#00D4FF" },
-          { id: "deploy", title: "Deploy", desc: "Deploy custom objects", icon: "rocket", accent: "#00D4FF" },
-          { id: "analytics", title: "Analytics", desc: "AI-powered record analytics", icon: "bar-chart", accent: "#60B8FF", badge: "AI" },
-        ],
-      },
-    ],
-  },
 ];
 
 const ALL_OBJECTS: DataObject[] = DATA_GROUPS.flatMap(g => g.items);
+
+/** Live sidebar badges (record counts from Salesforce) for Core CRM items, keyed by item id — overrides the static badge. */
+const LiveBadgeContext = createContext<Record<string, string>>({});
+
 const AI_EXAMPLES = [
-  "Create 50 healthcare accounts in the US...",
-  "Find high-value opportunities closing this quarter...",
+  "Create an account Acme Health in Healthcare, phone 212-555-0199...",
+  "New hot lead Jane Smith from Globex, email jane@globex.com...",
+  "Opportunity for Acme Corp worth $120k closing end of quarter...",
+  "High priority case for Acme Corp about login failures...",
+  "Contact John Doe at Acme Corp, title CFO, email john@acme.com...",
   "Show all contracts expiring in 30 days...",
   "Generate enterprise bundle orders for tech companies...",
   "Identify at-risk renewals with low engagement scores...",
-  "Import contacts from CSV and deduplicate...",
-  "Analyze churn risk for top 100 accounts...",
   "Create renewal orders for all subscriptions due next month...",
 ];
 
@@ -1032,6 +829,9 @@ function SidebarItem({
   obj, isDark, selected, onSelect, collapsed,
 }: { obj: DataObject; isDark: boolean; selected: boolean; onSelect: () => void; collapsed: boolean }) {
   const rgb = hexToRgb(obj.color);
+  // Core CRM items show their live Salesforce count (never the static placeholder).
+  const liveBadges = useContext(LiveBadgeContext);
+  const badge = liveBadges[obj.id] ?? (isCrmObjectId(obj.id) ? null : obj.badge);
   return (
     <motion.button
       onClick={onSelect}
@@ -1056,7 +856,7 @@ function SidebarItem({
       {!collapsed && (
         <>
           <span className="flex-1 text-[12px] font-medium truncate">{obj.label}</span>
-          {obj.badge && (
+          {badge && (
             <span
               className="text-[9px] px-1.5 py-0.5 rounded-full font-medium"
               style={{
@@ -1064,7 +864,7 @@ function SidebarItem({
                 color: selected ? obj.color : isDark ? "rgba(0,212,255,0.5)" : "rgba(0,71,171,0.70)",
               }}
             >
-              {obj.badge}
+              {badge}
             </span>
           )}
         </>
@@ -1243,8 +1043,8 @@ function Sidebar({
 // ─────────────────────────────────────────────────────────────────────────────
 // AI COMMAND BAR
 // ─────────────────────────────────────────────────────────────────────────────
-function AICommandBar({ isDark, value, onChange, onSubmit }: {
-  isDark: boolean; value: string; onChange: (v: string) => void; onSubmit: () => void;
+function AICommandBar({ isDark, value, onChange, onSubmit, busy = false }: {
+  isDark: boolean; value: string; onChange: (v: string) => void; onSubmit: () => void; busy?: boolean;
 }) {
   const [focused, setFocused] = useState(false);
   const [phIdx, setPhIdx] = useState(0);
@@ -1287,7 +1087,7 @@ function AICommandBar({ isDark, value, onChange, onSubmit }: {
           onChange={e => onChange(e.target.value)}
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
-          onKeyDown={e => { if (e.key === "Enter" && value.trim()) onSubmit(); }}
+          onKeyDown={e => { if (e.key === "Enter" && value.trim() && !busy) onSubmit(); }}
           className="flex-1 bg-transparent outline-none text-[13px]"
           style={{ color: isDark ? "rgba(200,225,245,0.9)" : "rgba(0,15,45,0.85)" }}
           placeholder={AI_EXAMPLES[phIdx]}
@@ -1302,14 +1102,16 @@ function AICommandBar({ isDark, value, onChange, onSubmit }: {
             <motion.button
               initial={{ opacity: 0, scale: 0.7 }}
               animate={{ opacity: 1, scale: 1 }}
-              onClick={onSubmit}
+              onClick={busy ? undefined : onSubmit}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer"
-              style={{ background: "linear-gradient(135deg, #1E90FF 0%, #00D4FF 100%)", color: "rgba(0,10,20,0.9)" }}
-              whileHover={{ scale: 1.04 }}
-              whileTap={{ scale: 0.96 }}
+              style={{ background: "linear-gradient(135deg, #1E90FF 0%, #00D4FF 100%)", color: "rgba(0,10,20,0.9)", opacity: busy ? 0.75 : 1 }}
+              whileHover={busy ? {} : { scale: 1.04 }}
+              whileTap={busy ? {} : { scale: 0.96 }}
             >
-              <Ic n="send" s={12} />
-              Run
+              {busy ? (
+                <motion.span animate={{ rotate: 360 }} transition={{ duration: 0.8, repeat: Infinity, ease: "linear" }}><Ic n="refresh" s={12} /></motion.span>
+              ) : <Ic n="send" s={12} />}
+              {busy ? "Reading…" : "Run"}
             </motion.button>
           )}
         </div>
@@ -1319,240 +1121,214 @@ function AICommandBar({ isDark, value, onChange, onSubmit }: {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// FIELD INPUT
+// PROMPT RESULT BANNER (what the prompt filled, and what still needs a decision)
 // ─────────────────────────────────────────────────────────────────────────────
-function FieldInput({ field, value, onChange, isDark }: {
-  field: FieldDef; value: string; onChange: (v: string) => void; isDark: boolean;
+function PromptResultBanner({ result, isDark, onPick, onDismiss }: {
+  result: CrmPromptResult; isDark: boolean;
+  onPick: (fieldId: string, r: CrmLookupResult) => void; onDismiss: () => void;
 }) {
-  const [focused, setFocused] = useState(false);
-
-  const baseStyle: React.CSSProperties = {
-    width: "100%",
-    padding: "8px 12px",
-    borderRadius: 8,
-    background: isDark
-      ? focused ? "rgba(0,212,255,0.06)" : "rgba(0,212,255,0.03)"
-      : focused ? "rgba(246,250,255,0.98)" : "rgba(226,239,255,0.92)",
-    border: focused
-      ? "1px solid rgba(0,212,255,0.35)"
-      : isDark ? "1px solid rgba(0,212,255,0.13)" : "1px solid rgba(0,71,171,0.22)",
-    boxShadow: focused ? "0 0 0 3px rgba(0,212,255,0.07)" : "none",
-    color: isDark ? "rgba(200,225,245,0.9)" : "rgba(0,15,45,0.85)",
-    fontSize: 13,
-    outline: "none",
-    fontFamily: "inherit",
-    transition: "border 0.18s, box-shadow 0.18s, background 0.18s",
-  };
-
-  const handlers = {
-    onFocus: () => setFocused(true),
-    onBlur: () => setFocused(false),
-  };
-
+  const filled = Object.keys(result.values).filter(k => !k.endsWith("__id")).length;
+  const open = result.lookups.filter(l => l.status !== "resolved");
+  const text = isDark ? "rgba(160,190,220,0.8)" : "rgba(0,15,55,0.84)";
+  const warn = isDark ? "rgba(255,180,90,0.85)" : "rgba(150,85,0,0.9)";
   return (
-    <div className={field.span === 2 ? "col-span-2" : ""}>
-      <div className="flex items-center gap-1 mb-1.5">
-        <label className="block text-[11px] font-medium" style={{ color: isDark ? "rgba(130,160,200,0.7)" : "rgba(0,15,55,0.78)" }}>
-          {field.label}
-          {field.required && <span style={{ color: "#00D4FF", marginLeft: 3 }}>*</span>}
-        </label>
-        <FieldHelp isDark={isDark} label={field.label} apiName={field.id} />
+    <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="rounded-xl p-4"
+      style={{ background: isDark ? "rgba(6,14,28,0.6)" : "rgba(225,238,255,0.90)", border: isDark ? "1px solid rgba(0,212,255,0.18)" : "1px solid rgba(0,212,255,0.25)" }}>
+      <div className="flex items-center gap-2 mb-2">
+        <span style={{ color: "#1E90FF" }}><Ic n="sparkles" s={14} /></span>
+        <span className="text-[11px] font-semibold tracking-widest" style={{ color: "#1E90FF" }}>FILLED FROM YOUR PROMPT</span>
+        <span className="text-[10px] font-mono" style={{ color: isDark ? "rgba(0,212,255,0.5)" : "rgba(0,71,171,0.6)" }}>{result.source === "ai" ? "AI" : "built-in parser"} · {filled} fields</span>
+        <button type="button" onClick={onDismiss} className="ml-auto text-[10px] cursor-pointer" style={{ color: isDark ? "rgba(120,150,190,0.6)" : "rgba(0,15,55,0.55)" }}>Dismiss</button>
       </div>
+      <p className="text-[11.5px] mb-2" style={{ color: text }}>Review every field below — nothing is saved to Salesforce until you preview and click Create Record.</p>
+      <div className="flex flex-col gap-1.5 text-[11.5px]">
+        {result.lookups.filter(l => l.status === "resolved").map(l => (
+          <div key={l.id} className="flex gap-2" style={{ color: text }}><span style={{ color: "#00C875" }}><Ic n="check-circle" s={12} /></span>{l.message}</div>
+        ))}
+        {open.map(l => (
+          <div key={l.id} style={{ color: warn }}>
+            <div className="flex gap-2"><Ic n="alert" s={12} />{l.message}</div>
+            {!!l.candidates?.length && (
+              <div className="flex flex-wrap gap-1.5 mt-1 ml-5">
+                {l.candidates.map(c => (
+                  <button key={c.id} type="button" onClick={() => onPick(l.id, c)} className="text-[10.5px] px-2 py-0.5 rounded-md cursor-pointer"
+                    style={{ border: isDark ? "1px solid rgba(0,212,255,0.25)" : "1px solid rgba(0,71,171,0.3)", color: isDark ? "rgba(0,212,255,0.85)" : "#0047AB" }}>
+                    {c.name}{c.sub ? " · " + c.sub : ""}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+        {result.missingRequired.length > 0 && (
+          <div className="flex gap-2" style={{ color: warn }}><Ic n="info" s={12} />Still required: {result.missingRequired.join(", ")}</div>
+        )}
+        {result.notes.map((n, i) => (
+          <div key={i} className="flex gap-2" style={{ color: text }}><Ic n="info" s={12} />{n}</div>
+        ))}
+      </div>
+    </motion.div>
+  );
+}
 
-      {field.type === "textarea" ? (
-        <textarea
-          value={value}
-          onChange={e => onChange(e.target.value)}
-          {...handlers}
-          rows={3}
-          placeholder={field.placeholder}
-          style={{ ...baseStyle, resize: "vertical" }}
-        />
-      ) : field.type === "select" ? (
-        <select
-          value={value}
-          onChange={e => onChange(e.target.value)}
-          {...handlers}
-          style={{ ...baseStyle, cursor: "pointer", appearance: "none" }}
-        >
-          <option value="">Select {field.label}…</option>
-          {field.options?.map(opt => <option key={opt} value={opt}>{opt}</option>)}
-        </select>
-      ) : (
-        <input
-          type={field.type === "currency" ? "text" : field.type === "phone" ? "tel" : field.type === "url" ? "url" : field.type === "email" ? "email" : field.type === "number" ? "number" : "text"}
-          value={value}
-          onChange={e => onChange(e.target.value)}
-          {...handlers}
-          placeholder={field.type === "currency" && !field.placeholder ? "$0.00" : field.placeholder}
-          style={baseStyle}
-        />
+// ─────────────────────────────────────────────────────────────────────────────
+// AI PROMPT SECTION (top of the Core CRM create form: prompt → Generate fills the fields below)
+// ─────────────────────────────────────────────────────────────────────────────
+/** Other NEW records found in the same prompt — created and linked together with the form's record when it is saved. */
+export interface RelatedPlan {
+  mainRef: string;
+  /** The whole plan in creation order (includes the form's own record, mainRef). */
+  records: CrmPlanRecord[];
+  included: Record<string, boolean>;
+  /** Records already created (kept across a retry so nothing is created twice). */
+  created: Record<string, { id: string; name: string }>;
+  failed: Record<string, string>;
+}
+
+function AiPromptSection({ isDark, objectId, prompt, onPromptChange, onGenerate, generating, related, onToggleRelated }: {
+  isDark: boolean; objectId: CrmObjectId; prompt: string; onPromptChange: (v: string) => void; onGenerate: () => void; generating: boolean;
+  related: RelatedPlan | null; onToggleRelated: (ref: string) => void;
+}) {
+  const singular = CRM_OBJECTS[objectId].singular;
+  const others = related ? related.records.filter(r => r.ref !== related.mainRef) : [];
+  const name = (ref: string) => { const r = related?.records.find(x => x.ref === ref); return r ? CRM_OBJECTS[r.object].singular + " “" + planRecordName(r) + "”" : ref; };
+  const text = isDark ? "rgba(160,190,220,0.8)" : "rgba(0,15,55,0.84)";
+  const dim = isDark ? "rgba(120,150,190,0.6)" : "rgba(0,15,55,0.55)";
+  return (
+    <RecordAiPrompt
+      isDark={isDark}
+      subject={singular.toLowerCase()}
+      prompt={prompt}
+      onPromptChange={onPromptChange}
+      onGenerate={onGenerate}
+      generating={generating}
+      guide={crmPromptGuide(objectId)}
+      status={<span className="text-[10.5px]" style={{ color: dim }}>Ctrl/⌘ + Enter · nothing is saved until you click Create Record</span>}
+    >
+      {others.length > 0 && related && (
+        <div className="rounded-lg p-3 flex flex-col gap-2" style={{ border: isDark ? "1px solid rgba(0,212,255,0.14)" : "1px solid rgba(0,71,171,0.18)" }}>
+          <div className="text-[11.5px] font-semibold" style={{ color: text }}>Also in your prompt — created and linked together with this {singular.toLowerCase()} when you click Create Record:</div>
+          {others.map(r => {
+            const done = related.created[r.ref];
+            const failed = related.failed[r.ref];
+            const blocked = r.errors.length > 0;
+            const links = Object.entries(r.links).map(([, ref]) => ref === related.mainRef ? "this " + singular.toLowerCase() : name(ref));
+            const first = Object.values(related.records.find(x => x.ref === related.mainRef)?.links ?? {}).includes(r.ref);
+            return (
+              <label key={r.ref} className="flex items-start gap-2 text-[11.5px]" style={{ color: text, cursor: blocked || done ? "default" : "pointer" }}>
+                <input type="checkbox" checked={!!done || (!blocked && !!related.included[r.ref])} disabled={blocked || !!done} onChange={() => onToggleRelated(r.ref)} style={{ marginTop: 2 }} />
+                <span className="flex-1">
+                  <span className="font-semibold">{name(r.ref)}</span>
+                  {links.length > 0 && <span style={{ color: dim }}> · linked to {links.join(", ")}</span>}
+                  {first && <span style={{ color: dim }}> · created first</span>}
+                  {done && <span style={{ color: "#00C875" }}> · created ✓</span>}
+                  {failed && <span style={{ color: "#E84444" }}> · failed: {failed}</span>}
+                  {blocked && <span className="block" style={{ color: "#E84444" }}>Can&apos;t be created: {r.errors.map(e => e.message).join(" ")}</span>}
+                </span>
+              </label>
+            );
+          })}
+        </div>
       )}
-    </div>
+    </RecordAiPrompt>
   );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // WORKFLOW FORM (Create Record deep workspace)
 // ─────────────────────────────────────────────────────────────────────────────
-function WorkflowForm({ obj, isDark, formData, onChange, onPreview, onCancel }: {
+function WorkflowForm({ obj, isDark, formData, onChange, onPick, onPreview, onCancel, promptResult, onDismissPrompt, aiPrompt }: {
   obj: DataObject; isDark: boolean;
   formData: Record<string, string>;
   onChange: (id: string, val: string) => void;
+  /** Lookup fields: a record picked from Salesforce (null clears it). */
+  onPick: (fieldId: string, r: CrmLookupResult | null) => void;
   onPreview: () => void;
   onCancel: () => void;
+  promptResult?: CrmPromptResult | null;
+  onDismissPrompt?: () => void;
+  /** Core CRM: the AI Prompt section shown above the fields. */
+  aiPrompt?: Omit<Parameters<typeof AiPromptSection>[0], "isDark"> | null;
 }) {
   const form = obj.form ?? DEFAULT_FORM;
   const requiredFields = form.flatMap(s => s.fields.filter(f => f.required));
   const filledRequired = requiredFields.filter(f => formData[f.id]?.trim()).length;
   const allFilled = filledRequired === requiredFields.length;
-  const progress = requiredFields.length ? Math.min(100, (filledRequired / requiredFields.length) * 100) : 100;
 
   return (
-    <div className="flex flex-col h-full">
-      {/* Form header */}
-      <div
-        className="px-6 py-3.5 shrink-0 flex items-center justify-between gap-4"
-        style={{ borderBottom: isDark ? "1px solid rgba(0,212,255,0.08)" : "1px solid rgba(0,71,171,0.14)" }}
-      >
-        <div className="flex items-center gap-3">
-          <motion.button
-            onClick={onCancel}
-            className="flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-1.5 rounded-lg cursor-pointer"
-            style={{ color: isDark ? "rgba(90,122,154,0.7)" : "rgba(0,31,91,0.70)", border: isDark ? "1px solid rgba(0,212,255,0.1)" : "1px solid rgba(0,71,171,0.18)", background: "transparent" }}
-            whileHover={{ background: isDark ? "rgba(0,212,255,0.06)" : "rgba(0,71,171,0.09)" }}
-            whileTap={{ scale: 0.97 }}
-          >
-            <Ic n="arrow-left" s={12} />
-            Cancel
-          </motion.button>
-          <div className="h-4 w-px" style={{ background: isDark ? "rgba(0,212,255,0.12)" : "rgba(0,71,171,0.18)" }} />
-          <div>
-            <div className="flex items-center gap-2">
-              <div className="w-5 h-5 rounded-md flex items-center justify-center" style={{ background: `rgba(${hexToRgb(obj.color)},0.2)`, color: obj.color }}>
-                <Ic n={obj.icon} s={12} />
-              </div>
-              <span className="text-[14px] font-bold" style={{ color: isDark ? "white" : "#001F5B", letterSpacing: "-0.02em" }}>
-                Create {obj.label.replace(/s$/, "").replace(/ies$/, "y")}
-              </span>
-            </div>
-            <p className="text-[10px] ml-7 mt-0.5" style={{ color: isDark ? "rgba(100,130,170,0.55)" : "rgba(0,15,55,0.67)" }}>
-              {form.length} sections · {requiredFields.length} required fields
-            </p>
-          </div>
-        </div>
-
-        {/* Progress pill */}
-        <div className="hidden sm:flex items-center gap-2.5 shrink-0">
-          <div className="h-1.5 w-32 rounded-full overflow-hidden" style={{ background: isDark ? "rgba(0,212,255,0.08)" : "rgba(0,71,171,0.14)" }}>
-            <motion.div
-              className="h-full rounded-full"
-              style={{ background: allFilled ? "linear-gradient(90deg, #1E90FF, #00D4FF)" : "linear-gradient(90deg, #1E90FF, #3AABFF)" }}
-              animate={{ width: `${progress}%` }}
-              transition={{ duration: 0.35 }}
-            />
-          </div>
-          <span className="text-[10px] font-mono" style={{ color: isDark ? "rgba(0,212,255,0.5)" : "rgba(0,71,171,0.66)" }}>
-            {filledRequired}/{requiredFields.length}
-          </span>
-        </div>
-      </div>
-
-      {/* Form sections */}
-      <div className="flex-1 overflow-y-auto px-6 py-6" style={{ scrollbarWidth: "thin" }}>
-        <div className="max-w-3xl mx-auto flex flex-col gap-6">
-          {form.map((section, si) => (
-            <motion.div
-              key={section.id}
-              initial={{ opacity: 0, y: 14 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: si * 0.055, duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-              className="rounded-xl overflow-hidden"
-              style={{
-                background: isDark ? "rgba(6,14,28,0.6)" : "rgba(226,239,255,0.92)",
-                border: isDark ? "1px solid rgba(0,212,255,0.08)" : "1px solid rgba(0,71,171,0.14)",
-                backdropFilter: "blur(12px)",
-                WebkitBackdropFilter: "blur(12px)",
-              }}
-            >
-              <div
-                className="flex items-center gap-2 px-5 py-3"
-                style={{
-                  borderBottom: isDark ? "1px solid rgba(0,212,255,0.06)" : "1px solid rgba(0,71,171,0.10)",
-                  background: isDark ? "rgba(0,212,255,0.025)" : "rgba(0,71,171,0.10)",
-                }}
-              >
-                <span style={{ color: isDark ? "rgba(0,212,255,0.55)" : "rgba(0,71,171,0.70)" }}><Ic n={section.icon} s={14} /></span>
-                <span className="text-[12px] font-semibold" style={{ color: isDark ? "rgba(160,190,220,0.8)" : "rgba(0,15,55,0.88)" }}>{section.label}</span>
-              </div>
-              <div className="p-5 grid grid-cols-2 gap-4">
-                {section.fields.map(field => (
-                  <FieldInput
-                    key={field.id} field={field}
-                    value={formData[field.id] ?? ""}
-                    onChange={v => onChange(field.id, v)}
-                    isDark={isDark}
-                  />
-                ))}
-              </div>
-            </motion.div>
-          ))}
-        </div>
-      </div>
-
-      {/* Footer actions */}
-      <div
-        className="px-6 py-3.5 shrink-0 flex items-center justify-between gap-3"
-        style={{
-          borderTop: isDark ? "1px solid rgba(0,212,255,0.08)" : "1px solid rgba(0,71,171,0.14)",
-          background: isDark ? "rgba(1,9,24,0.55)" : "rgba(220,233,255,0.90)",
-        }}
-      >
-        <motion.button
-          onClick={onCancel}
-          className="text-[12px] font-medium px-4 py-2 rounded-lg cursor-pointer"
-          style={{ color: isDark ? "rgba(90,122,154,0.7)" : "rgba(0,31,91,0.70)", border: isDark ? "1px solid rgba(0,212,255,0.1)" : "1px solid rgba(0,71,171,0.18)", background: "transparent" }}
-          whileHover={{ background: isDark ? "rgba(0,212,255,0.05)" : "rgba(0,71,171,0.09)" }}
-          whileTap={{ scale: 0.97 }}
-        >
-          Cancel
-        </motion.button>
-
-        <div className="flex items-center gap-2">
-          <motion.button
-            className="text-[12px] font-medium px-4 py-2 rounded-lg cursor-pointer"
-            style={{
-              color: isDark ? "rgba(0,212,255,0.75)" : "#0047AB",
-              border: isDark ? "1px solid rgba(0,212,255,0.2)" : "1px solid rgba(0,71,171,0.32)",
-              background: "transparent",
-            }}
-            whileHover={{ background: isDark ? "rgba(0,212,255,0.06)" : "rgba(0,71,171,0.09)" }}
-            whileTap={{ scale: 0.97 }}
-          >
-            Save Draft
-          </motion.button>
-
-          <motion.button
-            onClick={allFilled ? onPreview : undefined}
-            className="text-[12px] font-semibold px-5 py-2 rounded-lg flex items-center gap-2"
-            style={{
-              background: allFilled
-                ? "linear-gradient(135deg, #1E90FF 0%, #00D4FF 100%)"
-                : isDark ? "rgba(0,212,255,0.07)" : "rgba(0,71,171,0.12)",
-              color: allFilled ? "rgba(0,10,20,0.92)" : isDark ? "rgba(0,212,255,0.28)" : "rgba(0,71,171,0.48)",
-              cursor: allFilled ? "pointer" : "not-allowed",
-              transition: "background 0.22s, color 0.22s",
-            }}
-            whileHover={allFilled ? { scale: 1.025 } : {}}
-            whileTap={allFilled ? { scale: 0.97 } : {}}
-          >
-            <Ic n="eye" s={13} />
-            Preview Record
-          </motion.button>
-        </div>
-      </div>
-    </div>
+    <RecordFormShell
+      header={
+        <RecordFormHeader
+          isDark={isDark}
+          icon={<Ic n={obj.icon} s={12} />}
+          color={obj.color}
+          title={`Create ${singularLabel(obj)}`}
+          subtitle={`${form.length} sections · ${requiredFields.length} required fields`}
+          onCancel={onCancel}
+          progress={{ filled: filledRequired, total: requiredFields.length }}
+        />
+      }
+      footer={
+        <RecordFormFooter isDark={isDark} onCancel={onCancel}>
+          <RecordOutlineButton isDark={isDark} label="Save Draft" />
+          <RecordPrimaryButton isDark={isDark} label="Preview Record" icon="eye" disabled={!allFilled} onClick={onPreview} />
+        </RecordFormFooter>
+      }
+    >
+      <RecordFormBody>
+        {aiPrompt && <AiPromptSection isDark={isDark} {...aiPrompt} />}
+        {promptResult && (
+          <PromptResultBanner result={promptResult} isDark={isDark} onPick={(id, r) => onPick(id, r)} onDismiss={() => onDismissPrompt?.()} />
+        )}
+        {form.map((section, si) => (
+          <RecordSection key={section.id} isDark={isDark} index={si} icon={<Ic n={section.icon} s={14} />} label={section.label}>
+            {section.fields.map(field => field.lookup ? (
+              <LookupInput
+                key={field.id} field={field}
+                value={formData[field.id] ?? ""}
+                pickedId={formData[lookupIdKey(field.id)] ?? ""}
+                onType={v => onChange(field.id, v)}
+                onPick={r => onPick(field.id, r)}
+                // A Case's Contact search is scoped to the Case's Account once one is picked; a Category's Parent Category to its Catalog.
+                accountId={obj.id === "cases" && field.lookup === "Contact" ? formData[lookupIdKey("accountName")] || null
+                  : obj.id === "categories" && field.lookup === "ProductCategory" ? formData[lookupIdKey("catalog")] || null : null}
+                isDark={isDark}
+              />
+            ) : (
+              <FieldInput
+                key={field.id} field={field}
+                value={formData[field.id] ?? ""}
+                onChange={v => onChange(field.id, v)}
+                isDark={isDark}
+              />
+            ))}
+          </RecordSection>
+        ))}
+        <JsonPreviewSection
+          isDark={isDark}
+          data={recordRequestJson(obj, formData)}
+          description="What Create Record sends. The server maps each value to the Salesforce field shown under salesforce.fields and validates it against your connected org before saving."
+        />
+      </RecordFormBody>
+    </RecordFormShell>
   );
+}
+
+/** The request the create form sends (Core CRM: POST /api/crm/<object>), plus the Salesforce field each value writes — for the JSON Preview. */
+function recordRequestJson(obj: DataObject, formData: Record<string, string>) {
+  const fields = (obj.form ?? DEFAULT_FORM).flatMap(s => s.fields);
+  // Exactly what Create Record posts: the form values as typed (blank ones included — the server ignores them).
+  const values = { ...formData };
+  const salesforceFields: Record<string, string> = {};
+  for (const f of fields) {
+    const v = formData[f.id]?.trim();
+    if (!v || f.unavailable) continue;
+    const sf = f.sf ?? obj.fieldMap?.[f.id] ?? f.id;
+    salesforceFields[sf] = f.lookup ? (formData[lookupIdKey(f.id)] || `(${f.lookup} named "${v}" — resolved on save)`) : v;
+  }
+  return isCrmObjectId(obj.id)
+    ? { request: `POST /api/crm/${obj.id}`, body: { values }, salesforce: { sobject: obj.sfApiName, fields: salesforceFields } }
+    : { sobject: obj.sfApiName ?? obj.label, fields: salesforceFields };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1564,184 +1340,70 @@ const AI_RECS = [
   { icon: "sparkles", text: "AI suggests linking a Parent Account based on domain pattern.", ok: false },
 ];
 
-function PreviewPanel({ obj, isDark, formData, saving, onBack, onCreate, onCancel }: {
+/** "Categories" → "Category", "Accounts" → "Account" (Core CRM objects use their spec's singular). */
+function singularLabel(obj: { id: string; label: string }): string {
+  return isCrmObjectId(obj.id) ? CRM_OBJECTS[obj.id].singular : obj.label.replace(/ies$/, "y").replace(/s$/, "");
+}
+
+/** The display name of the record being created (Core CRM: the object's own name field). */
+function recordDisplayName(obj: DataObject, formData: Record<string, string>): string {
+  const person = [formData.firstName, formData.lastName].filter(v => v?.trim()).join(" ");
+  if (obj.id === "accounts") return formData.accountName || "New Account";
+  if (obj.id === "contacts" || obj.id === "leads") return person || `New ${obj.id === "leads" ? "Lead" : "Contact"}`;
+  if (obj.id === "opportunities") return formData.opportunityName || "New Opportunity";
+  if (obj.id === "cases") return formData.subject || "New Case";
+  if (obj.id === "catalogs") return formData.catalogName || "New Catalog";
+  if (obj.id === "categories") return formData.categoryName || "New Category";
+  return formData.name || formData.orderName || formData.opportunityName || person || `New ${singularLabel(obj)}`;
+}
+
+/** Real pre-save checks for Core CRM records (replaces the generic recommendations). */
+function crmPreviewChecks(obj: DataObject, formData: Record<string, string>, meta: CrmObjectMeta | null): { icon: string; text: string; ok: boolean }[] {
+  const fields = (obj.form ?? []).flatMap(s => s.fields);
+  const out: { icon: string; text: string; ok: boolean }[] = [];
+  const missing = fields.filter(f => f.required && !formData[f.id]?.trim()).map(f => f.label);
+  out.push(missing.length ? { icon: "alert", text: `Missing required: ${missing.join(", ")}.`, ok: false } : { icon: "check-circle", text: "All required fields present.", ok: true });
+  for (const f of fields.filter(x => x.lookup && formData[x.id]?.trim())) {
+    out.push(formData[lookupIdKey(f.id)]
+      ? { icon: "check-circle", text: `${f.label} linked to the existing ${f.lookup} "${formData[f.id]}".`, ok: true }
+      : { icon: "info", text: `${f.label} "${formData[f.id]}" wasn't picked from the list — it must match exactly one ${f.lookup} by name when saving.`, ok: false });
+  }
+  if (meta?.orgRequiredNotOnForm.length) out.push({ icon: "alert", text: `Your org also requires ${meta.orgRequiredNotOnForm.map(r => r.label).join(", ")} — not on this form, so Salesforce may reject the save.`, ok: false });
+  if (meta?.unavailable.length) out.push({ icon: "info", text: `Not available in this org (not sent): ${meta.unavailable.map(u => u.label).join(", ")}.`, ok: false });
+  out.push({ icon: "info", text: `Saves as a ${obj.sfApiName} record in your connected Salesforce org.`, ok: true });
+  return out;
+}
+
+function PreviewPanel({ obj, isDark, formData, saving, onBack, onCreate, onCancel, meta = null }: {
   obj: DataObject; isDark: boolean;
   formData: Record<string, string>;
   saving: boolean;
   onBack: () => void;
   onCreate: () => void;
   onCancel: () => void;
+  meta?: CrmObjectMeta | null;
 }) {
   const form = obj.form ?? DEFAULT_FORM;
   const allFields = form.flatMap(s => s.fields);
-  const filled = Object.entries(formData).filter(([, v]) => v.trim());
-  const rgb = hexToRgb(obj.color);
-  const contactName = formData.firstName ? `${formData.firstName} ${formData.lastName ?? ""}`.trim() : "";
-  const recordName =
-    formData.name ||
-    formData.orderName ||
-    formData.opportunityName ||
-    contactName ||
-    `New ${obj.label.replace(/s$/, "")}`;
-
+  // Internal lookup Id keys (<field>__id) aren't shown — the lookup's record name is.
+  const filled = Object.entries(formData).filter(([k, v]) => v.trim() && !k.endsWith("__id"));
+  const recordName = recordDisplayName(obj, formData);
+  const recs = isCrmObjectId(obj.id) ? crmPreviewChecks(obj, formData, meta) : AI_RECS;
   return (
-    <div className="flex flex-col h-full">
-      {/* Header */}
-      <div
-        className="px-6 py-3.5 shrink-0 flex items-center gap-3"
-        style={{ borderBottom: isDark ? "1px solid rgba(0,212,255,0.08)" : "1px solid rgba(0,71,171,0.14)" }}
-      >
-        <motion.button
-          onClick={onBack}
-          className="flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-1.5 rounded-lg cursor-pointer"
-          style={{ color: isDark ? "rgba(90,122,154,0.7)" : "rgba(0,31,91,0.70)", border: isDark ? "1px solid rgba(0,212,255,0.1)" : "1px solid rgba(0,71,171,0.18)", background: "transparent" }}
-          whileHover={{ background: isDark ? "rgba(0,212,255,0.06)" : "rgba(0,71,171,0.09)" }}
-          whileTap={{ scale: 0.97 }}
-        >
-          <Ic n="arrow-left" s={12} />
-          Back to Form
-        </motion.button>
-        <div>
-          <span className="text-[14px] font-bold" style={{ color: isDark ? "white" : "#001F5B", letterSpacing: "-0.02em" }}>
-            Preview Record
-          </span>
-          <span className="text-[10px] ml-2 font-mono" style={{ color: "rgba(0,212,255,0.5)" }}>AI REVIEW</span>
-        </div>
-      </div>
-
-      {/* Body */}
-      <div className="flex-1 overflow-y-auto px-6 py-5" style={{ scrollbarWidth: "thin" }}>
-        <div className="max-w-3xl mx-auto flex flex-col gap-5">
-
-          {/* Record card */}
-          <motion.div
-            initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}
-            className="rounded-xl p-5"
-            style={{
-              background: isDark
-                ? `linear-gradient(135deg, rgba(${rgb},0.09) 0%, rgba(8,16,32,0.72) 100%)`
-                : `linear-gradient(135deg, rgba(${rgb},0.07) 0%, rgba(230,242,255,0.88) 100%)`,
-              border: `1px solid rgba(${rgb},0.22)`,
-              backdropFilter: "blur(12px)",
-              WebkitBackdropFilter: "blur(12px)",
-            }}
-          >
-            <div className="flex items-center gap-3 mb-4">
-              <div
-                className="w-10 h-10 rounded-xl flex items-center justify-center"
-                style={{ background: `rgba(${rgb},0.2)`, color: obj.color, border: `1px solid rgba(${rgb},0.3)`, boxShadow: `0 0 16px rgba(${rgb},0.15)` }}
-              >
-                <Ic n={obj.icon} s={20} />
-              </div>
-              <div>
-                <p className="text-[15px] font-bold" style={{ color: isDark ? "white" : "#001F5B", letterSpacing: "-0.02em" }}>{recordName}</p>
-                <p className="text-[11px]" style={{ color: isDark ? "rgba(100,130,170,0.6)" : "rgba(0,15,55,0.70)" }}>
-                  {obj.label.replace(/s$/, "")} · {filled.length} fields populated
-                </p>
-              </div>
-              <div className="ml-auto flex items-center gap-1.5">
-                <motion.span className="w-2 h-2 rounded-full" style={{ background: "#00D4FF" }} animate={{ opacity: [1, 0.3, 1] }} transition={{ duration: 1.6, repeat: Infinity }} />
-                <span className="text-[10px] font-medium" style={{ color: "#00D4FF" }}>Ready</span>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              {filled.slice(0, 8).map(([key, val]) => {
-                const fd = allFields.find(f => f.id === key);
-                return (
-                  <div key={key} className="rounded-lg px-3 py-2" style={{ background: isDark ? "rgba(0,212,255,0.04)" : "rgba(0,71,171,0.08)", border: isDark ? "1px solid rgba(0,212,255,0.07)" : "1px solid rgba(0,71,171,0.12)" }}>
-                    <p className="text-[10px] mb-0.5" style={{ color: isDark ? "rgba(90,120,160,0.6)" : "rgba(0,15,55,0.65)" }}>{fd?.label ?? key}</p>
-                    <p className="text-[12px] font-medium truncate" style={{ color: isDark ? "rgba(200,225,245,0.85)" : "rgba(0,15,45,0.8)" }}>{val}</p>
-                  </div>
-                );
-              })}
-            </div>
-          </motion.div>
-
-          {/* AI Recommendations */}
-          <motion.div
-            initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.1 }}
-            className="rounded-xl p-5"
-            style={{
-              background: isDark ? "rgba(6,14,28,0.6)" : "rgba(225,238,255,0.90)",
-              border: isDark ? "1px solid rgba(0,212,255,0.14)" : "1px solid rgba(0,212,255,0.18)",
-              backdropFilter: "blur(12px)",
-              WebkitBackdropFilter: "blur(12px)",
-            }}
-          >
-            <div className="flex items-center gap-2 mb-3">
-              <span style={{ color: "#1E90FF" }}><Ic n="sparkles" s={14} /></span>
-              <span className="text-[11px] font-semibold tracking-widest" style={{ color: "#1E90FF" }}>AI RECOMMENDATIONS</span>
-            </div>
-            <div className="flex flex-col gap-2.5">
-              {AI_RECS.map((r, i) => (
-                <motion.div
-                  key={i}
-                  initial={{ opacity: 0, x: -8 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.15 + i * 0.05 }}
-                  className="flex items-start gap-2.5 text-[12px] leading-relaxed"
-                  style={{ color: isDark ? "rgba(160,190,220,0.75)" : "rgba(0,15,55,0.84)" }}
-                >
-                  <span className="mt-0.5 shrink-0" style={{ color: r.ok ? "#00C875" : isDark ? "rgba(0,212,255,0.5)" : "rgba(0,71,171,0.72)" }}>
-                    <Ic n={r.icon} s={13} />
-                  </span>
-                  {r.text}
-                </motion.div>
-              ))}
-            </div>
-          </motion.div>
-        </div>
-      </div>
-
-      {/* Footer */}
-      <div
-        className="px-6 py-3.5 shrink-0 flex items-center justify-between gap-3"
-        style={{ borderTop: isDark ? "1px solid rgba(0,212,255,0.08)" : "1px solid rgba(0,71,171,0.14)", background: isDark ? "rgba(1,9,24,0.55)" : "rgba(220,233,255,0.90)" }}
-      >
-        <motion.button
-          onClick={onCancel}
-          className="text-[12px] font-medium px-4 py-2 rounded-lg cursor-pointer"
-          style={{ color: isDark ? "rgba(90,122,154,0.7)" : "rgba(0,31,91,0.70)", border: isDark ? "1px solid rgba(0,212,255,0.1)" : "1px solid rgba(0,71,171,0.18)", background: "transparent" }}
-          whileHover={{ background: isDark ? "rgba(0,212,255,0.05)" : "rgba(0,71,171,0.09)" }}
-          whileTap={{ scale: 0.97 }}
-        >
-          Cancel
-        </motion.button>
-
-        <div className="flex items-center gap-2">
-          <motion.button
-            onClick={onBack}
-            className="text-[12px] font-medium px-4 py-2 rounded-lg cursor-pointer"
-            style={{ color: isDark ? "rgba(0,212,255,0.8)" : "#0047AB", border: isDark ? "1px solid rgba(0,212,255,0.2)" : "1px solid rgba(0,71,171,0.32)", background: "transparent" }}
-            whileHover={{ background: isDark ? "rgba(0,212,255,0.06)" : "rgba(0,71,171,0.09)" }}
-            whileTap={{ scale: 0.97 }}
-          >
-            Back to Edit
-          </motion.button>
-
-          <motion.button
-            onClick={saving ? undefined : onCreate}
-            className="text-[12px] font-semibold px-5 py-2 rounded-lg flex items-center gap-2 cursor-pointer"
-            style={{ background: "linear-gradient(135deg, #1E90FF 0%, #00D4FF 100%)", color: "rgba(0,10,20,0.92)" }}
-            whileHover={saving ? {} : { scale: 1.025 }}
-            whileTap={saving ? {} : { scale: 0.97 }}
-          >
-            {saving ? (
-              <>
-                <motion.span animate={{ rotate: 360 }} transition={{ duration: 0.8, repeat: Infinity, ease: "linear" }}>
-                  <Ic n="refresh" s={13} />
-                </motion.span>
-                Creating…
-              </>
-            ) : (
-              <>
-                <Ic n="check-circle" s={13} />
-                Create Record
-              </>
-            )}
-          </motion.button>
-        </div>
-      </div>
-    </div>
+    <RecordPreviewScreen
+      isDark={isDark}
+      objectLabel={singularLabel(obj)}
+      recordName={recordName}
+      icon={obj.icon}
+      color={obj.color}
+      fields={filled.slice(0, isCrmObjectId(obj.id) ? filled.length : 8).map(([key, val]) => ({ label: allFields.find(f => f.id === key)?.label ?? key, value: val }))}
+      checks={recs.map(r => ({ ok: r.ok, icon: r.icon, text: r.text }))}
+      checksTitle={isCrmObjectId(obj.id) ? "PRE-SAVE CHECKS" : "AI RECOMMENDATIONS"}
+      saving={saving}
+      onBack={onBack}
+      onCreate={onCreate}
+      onCancel={onCancel}
+    />
   );
 }
 
@@ -1752,92 +1414,16 @@ function SuccessPanel({ obj, isDark, recordId, onCreateAnother, onReturn }: {
   obj: DataObject; isDark: boolean; recordId: string | null; onCreateAnother: () => void; onReturn: () => void;
 }) {
   const demoId = useRef(`${obj.label.slice(0, 3).toUpperCase()}-${Math.floor(Math.random() * 90000 + 10000)}`);
-
   return (
-    <div className="flex flex-col items-center justify-center flex-1 px-6 text-center">
-      <motion.div
-        initial={{ scale: 0.4, opacity: 0 }}
-        animate={{ scale: 1, opacity: 1 }}
-        transition={{ type: "spring", stiffness: 240, damping: 18 }}
-        className="relative mb-8"
-      >
-        <motion.div
-          className="absolute inset-0 rounded-full"
-          style={{ border: "1px solid rgba(0,212,255,0.3)" }}
-          animate={{ scale: [1, 1.7, 1.7], opacity: [0.5, 0, 0] }}
-          transition={{ duration: 2, repeat: Infinity }}
-        />
-        <motion.div
-          className="absolute inset-0 rounded-full"
-          style={{ border: "1px solid rgba(30,144,255,0.15)" }}
-          animate={{ scale: [1, 2.2, 2.2], opacity: [0.3, 0, 0] }}
-          transition={{ duration: 2, delay: 0.4, repeat: Infinity }}
-        />
-        <div
-          className="w-24 h-24 rounded-full flex items-center justify-center relative z-10"
-          style={{
-            background: "rgba(30,144,255,0.12)",
-            border: "1.5px solid rgba(30,144,255,0.45)",
-            color: "#1E90FF",
-            boxShadow: "0 0 40px rgba(30,144,255,0.25)",
-          }}
-        >
-          <Ic n="check-circle" s={44} />
-        </div>
-      </motion.div>
-
-      <motion.div initial={{ opacity: 0, y: 18 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.22 }}>
-        <div className="text-[10px] font-mono tracking-widest mb-2" style={{ color: "rgba(0,212,255,0.6)" }}>
-          RECORD CREATED SUCCESSFULLY
-        </div>
-        <h2 className="text-[26px] font-black mb-2" style={{ color: isDark ? "white" : "#001F5B", letterSpacing: "-0.03em" }}>
-          {obj.label.replace(/s$/, "").replace(/ies$/, "y")} Created
-        </h2>
-        <div
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl mb-3"
-          style={{
-            background: isDark ? "rgba(0,212,255,0.08)" : "rgba(0,212,255,0.06)",
-            border: "1px solid rgba(0,212,255,0.22)",
-          }}
-        >
-          <span className="text-[10px] font-mono" style={{ color: "rgba(0,212,255,0.6)" }}>ID</span>
-          <span className="text-[13px] font-mono font-semibold" style={{ color: "#00D4FF" }}>{recordId ?? demoId.current}</span>
-        </div>
-        <p className="text-[12px]" style={{ color: isDark ? "rgba(100,130,170,0.6)" : "rgba(0,15,55,0.70)" }}>
-          {recordId ? "Record created in Salesforce." : "Demo mode — no Salesforce org connected."}
-        </p>
-      </motion.div>
-
-      <motion.div
-        initial={{ opacity: 0, y: 18 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.38 }}
-        className="flex items-center gap-3 mt-9"
-      >
-        <motion.button
-          onClick={onCreateAnother}
-          className="text-[12px] font-medium px-5 py-2.5 rounded-xl cursor-pointer"
-          style={{
-            color: isDark ? "rgba(0,212,255,0.85)" : "#0047AB",
-            border: isDark ? "1px solid rgba(0,212,255,0.22)" : "1px solid rgba(0,71,171,0.32)",
-            background: "transparent",
-          }}
-          whileHover={{ background: isDark ? "rgba(0,212,255,0.07)" : "rgba(0,71,171,0.10)" }}
-          whileTap={{ scale: 0.97 }}
-        >
-          + Create Another
-        </motion.button>
-
-        <motion.button
-          onClick={onReturn}
-          className="text-[12px] font-semibold px-5 py-2.5 rounded-xl cursor-pointer flex items-center gap-2"
-          style={{ background: "linear-gradient(135deg, #1E90FF 0%, #00D4FF 100%)", color: "rgba(0,10,20,0.92)" }}
-          whileHover={{ scale: 1.03 }}
-          whileTap={{ scale: 0.97 }}
-        >
-          <Ic n="arrow-left" s={13} />
-          Back to {obj.label}
-        </motion.button>
-      </motion.div>
-    </div>
+    <RecordSuccessScreen
+      isDark={isDark}
+      objectLabel={singularLabel(obj)}
+      recordId={recordId ?? demoId.current}
+      message={recordId ? "Record created in Salesforce." : "Demo mode — no Salesforce org connected."}
+      onCreateAnother={onCreateAnother}
+      onReturn={onReturn}
+      returnLabel={`Back to ${obj.label}`}
+    />
   );
 }
 
@@ -1904,11 +1490,15 @@ function DataPageContent() {
   const [appDeepLink, setAppDeepLink] = useState<{ module: "orders" | "contracts" | "quotes"; id: string } | null>(null);
 
   // Navigation + workspace state
-  const [selectedId, setSelectedIdState] = useState(() => readUrlParam("module") ?? "accounts");
+  const [selectedId, setSelectedIdState] = useState(() => readUrlParam("module") ?? "leads");
   // RAMP workspace remount token (bumped when a RAMP sidebar item is clicked, so it opens at that item's view).
   const [rampNav, setRampNav] = useState(0);
   // Asset Lifecycle workspace remount token (bumped on a sidebar click so it opens at that item's section).
   const [lifecycleNav, setLifecycleNav] = useState(0);
+  // Usage Management workspace remount token (bumped on a sidebar click so it opens at that item's page).
+  const [usageNav, setUsageNav] = useState(0);
+  // Dynamic Revenue Orchestrator workspace remount token (bumped on a sidebar click so it opens at that item's page).
+  const [droNav, setDroNav] = useState(0);
   const [mode, setMode] = useState<AppMode>("browse");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   // How many module headers currently show "Learn about this module" under their title (see ModuleIntroInline).
@@ -1993,7 +1583,7 @@ function DataPageContent() {
 
   function setSelectedId(id: string) {
     setSelectedIdState(id);
-    updateUrl({ module: id === "accounts" ? null : id });
+    updateUrl({ module: id === "leads" ? null : id });
   }
 
   function setQuotesModuleView(next: { mode: "history" | "create" | "import" } | null) {
@@ -2029,10 +1619,26 @@ function DataPageContent() {
   // Command bar
   const [commandValue, setCommandValue] = useState("");
 
+  // Core CRM (Accounts, Contacts, Leads, Opportunities, Cases): live org metadata, stats, sidebar counts and the last prompt result.
+  const [crmMeta, setCrmMeta] = useState<Partial<Record<CrmObjectId, CrmObjectMeta>>>({});
+  const [crmStats, setCrmStats] = useState<Partial<Record<CrmObjectId, { stats: StatDef[]; recent: RecentOp[] }>>>({});
+  const [liveBadges, setLiveBadges] = useState<Record<string, string>>({});
+  const [crmRefresh, setCrmRefresh] = useState(0);
+  const [promptBusy, setPromptBusy] = useState(false);
+  const [promptResult, setPromptResult] = useState<CrmPromptResult | null>(null);
+  // Core CRM sub-views opened from a dashboard card or a multi-record prompt (null = the object's dashboard).
+  const [crmView, setCrmView] = useState<{ mode: CrmViewMode } | null>(null);
+  // The create form's AI Prompt field, and other new records the prompt described (created together on save).
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [relatedPlan, setRelatedPlan] = useState<RelatedPlan | null>(null);
+  // The server-side Salesforce session (httpOnly cookie) is gone although the header still shows a signed-in user.
+  const [sfDisconnected, setSfDisconnected] = useState(false);
+  const flagIfUnauthenticated = (res: Response) => { if (res.status === 401) setSfDisconnected(true); return res.status === 401; };
+
   // Toasts go through the app-wide notifier (SalesforceSuccessProvider) — one stack, one 10s lifetime, one history.
   const notifier = useNotify();
   const showToast = (msg: string, type: "success" | "info" | "error" = "info") => {
-    notifier[type](type === "error" ? `Couldn't create ${selectedObj.label.replace(/s$/, "")}` : msg, type === "error" ? msg : "", { module: selectedObj.label });
+    notifier[type](type === "error" ? `Couldn't create ${singularLabel(selectedObj)}` : msg, type === "error" ? msg : "", { module: selectedObj.label });
   };
 
   useEffect(() => {
@@ -2048,13 +1654,74 @@ function DataPageContent() {
     () => ALL_OBJECTS.find(o => o.id === selectedId) ?? ALL_OBJECTS[0],
     [selectedId]
   );
+  const crmId: CrmObjectId | null = isCrmObjectId(selectedObj.id) ? selectedObj.id : null;
+
+  // Is the server-side Salesforce session still there? (Cookie check only — never calls Salesforce, never clears anything.)
+  useEffect(() => {
+    if (!session) return;
+    let cancelled = false;
+    fetch("/api/auth/status", { cache: "no-store" }).then(r => r.json()).then(d => { if (!cancelled && d && d.authenticated === false) setSfDisconnected(true); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [session]);
+
+  // Sidebar badges: live record counts for the Core CRM items.
+  useEffect(() => {
+    if (!session) return;
+    let cancelled = false;
+    fetch("/api/crm/counts").then(r => (flagIfUnauthenticated(r), r.ok ? r.json() : null)).then(d => { if (!cancelled && d?.counts) setLiveBadges(d.counts); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [session, crmRefresh]);
+
+  // The org's own picklist values / defaults and unavailable fields for the open CRM object (loaded once per object).
+  useEffect(() => {
+    if (!session || !crmId || crmMeta[crmId]) return;
+    let cancelled = false;
+    fetch("/api/crm/" + crmId + "/meta").then(r => (flagIfUnauthenticated(r), r.ok ? r.json() : null)).then((m: CrmObjectMeta | null) => { if (!cancelled && m?.sobject) setCrmMeta(prev => ({ ...prev, [crmId]: m })); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [session, crmId, crmMeta]);
+
+  // Live stat tiles + recent records for the open CRM object (refreshed after each create).
+  useEffect(() => {
+    if (!session || !crmId) return;
+    let cancelled = false;
+    fetch("/api/crm/" + crmId + "/stats").then(r => (flagIfUnauthenticated(r), r.ok ? r.json() : null)).then(d => {
+      if (cancelled || !d?.stats) return;
+      const ago = (iso: string) => {
+        const mins = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000));
+        return mins < 60 ? mins + " min ago" : mins < 1440 ? Math.round(mins / 60) + " hr ago" : mins < 2880 ? "Yesterday" : Math.round(mins / 1440) + " days ago";
+      };
+      const recent: RecentOp[] = (d.recent ?? []).map((r: { name: string; sub: string | null; createdDate: string }) => ({
+        type: "Created", item: r.name, meta: [CRM_OBJECTS[crmId].singular, r.sub].filter(Boolean).join(" · "), time: r.createdDate ? ago(r.createdDate) : "", color: "#00D4FF",
+      }));
+      setCrmStats(prev => ({ ...prev, [crmId]: { stats: d.stats, recent } }));
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [session, crmId, crmRefresh]);
+
+  // The form/tiles as shown: the org's own picklist values, fields it can't take marked unavailable, live stats.
+  const displayObj = useMemo<DataObject>(() => {
+    if (!crmId) return selectedObj;
+    const meta = crmMeta[crmId];
+    const live = crmStats[crmId];
+    return {
+      ...selectedObj,
+      stats: live?.stats ?? selectedObj.stats.map(st => ({ ...st, value: "…" })),
+      form: meta ? (selectedObj.form ?? []).map(sec => ({
+        ...sec,
+        fields: sec.fields.map(f => {
+          const un = meta.unavailable.find(u => u.id === f.id);
+          return { ...f, options: meta.options[f.id] ?? f.options, unavailable: un?.reason, required: un ? false : f.required };
+        }),
+      })) : selectedObj.form,
+    };
+  }, [selectedObj, crmId, crmMeta, crmStats]);
 
   const handleSelectObject = (id: string) => {
     setSelectedIdState(id);
     // Clicking a dashboard-backed tile in the sidebar always returns to that
     // tile's dashboard, matching standard CRM nav behavior, even if a
     // workspace was open.
-    const patch: Record<string, string | null> = { module: id === "accounts" ? null : id };
+    const patch: Record<string, string | null> = { module: id === "leads" ? null : id };
     if (id === "quotes") { setQuotesModuleViewState(null); patch.qv = null; patch.qid = null; patch.qtab = null; }
     if (id === "orders") { setOrdersModuleViewState(null); patch.ov = null; patch.oid = null; patch.otab = null; }
     if (id === "contracts") { setContractsModuleViewState(null); patch.cv = null; patch.cid = null; patch.ctab = null; }
@@ -2075,11 +1742,17 @@ function DataPageContent() {
     patch.tv = tv; patch.tm = tm; patch.tid = null;
     if (ALL_OBJECTS.some(o => o.id === id && o.groupId === "ramp")) setRampNav(n => n + 1);
     if (ALL_OBJECTS.some(o => o.id === id && o.groupId === "lifecycle")) setLifecycleNav(n => n + 1);
+    if (ALL_OBJECTS.some(o => o.id === id && o.groupId === "usage")) setUsageNav(n => n + 1);
+    if (ALL_OBJECTS.some(o => o.id === id && o.groupId === "dro")) setDroNav(n => n + 1);
     if (mode !== "browse") {
       setMode("browse");
       setSidebarCollapsed(false);
       setFormData({});
     }
+    setPromptResult(null);
+    setCrmView(null);
+    setAiPrompt("");
+    setRelatedPlan(null);
     updateUrl(patch);
   };
 
@@ -2104,6 +1777,18 @@ function DataPageContent() {
   // remounting (its key is lifecycleNav, bumped only by sidebar clicks), so the open form / prefill is kept.
   const handleLifecycleSectionChange = (section: string) => {
     const item = ALL_OBJECTS.find(o => o.groupId === "lifecycle" && o.lifecycleSection === section);
+    if (item && item.id !== selectedId) { setSelectedIdState(item.id); updateUrl({ module: item.id }); }
+  };
+
+  // Usage Management: the workspace moved to another page itself (e.g. a lookup to a grant) → highlight that sidebar item without remounting.
+  const handleUsageSectionChange = (section: UsageSectionId) => {
+    const item = ALL_OBJECTS.find(o => o.groupId === "usage" && o.usageSection === section);
+    if (item && item.id !== selectedId) { setSelectedIdState(item.id); updateUrl({ module: item.id }); }
+  };
+
+  // Dynamic Revenue Orchestrator: the workspace moved to another page itself (e.g. "Track this plan") → highlight that sidebar item without remounting.
+  const handleDroSectionChange = (section: DroSectionId) => {
+    const item = ALL_OBJECTS.find(o => o.groupId === "dro" && o.droSection === section);
     if (item && item.id !== selectedId) { setSelectedIdState(item.id); updateUrl({ module: item.id }); }
   };
 
@@ -2145,20 +1830,179 @@ function DataPageContent() {
     else if (target.tile === "quotes") setQuotesModuleView({ mode: target.view });
   };
 
-  const handleLaunchWorkflow = (_wf: string) => {
+  const handleLaunchWorkflow = (wf: string) => {
+    if (crmId && isCrmViewMode(wf)) { setCrmView({ mode: wf }); return; }
     setMode("workflow");
     setSidebarCollapsed(true);
-    setFormData({});
+    // Core CRM: start from the org's own picklist defaults (e.g. Lead Status), as Salesforce's New page does.
+    setFormData(crmId ? { ...(crmMeta[crmId]?.defaults ?? {}) } : {});
+    setPromptResult(null);
+    setAiPrompt("");
+    setRelatedPlan(null);
   };
 
   const handleCancelWorkflow = () => {
     setMode("browse");
     setSidebarCollapsed(false);
     setFormData({});
+    setPromptResult(null);
+    setAiPrompt("");
+    setRelatedPlan(null);
+  };
+
+  // Lookup fields: typing clears a previously picked record; picking stores the record's name + Id.
+  const handleFieldChange = (id: string, val: string) => {
+    setFormData(prev => {
+      const next = { ...prev, [id]: val };
+      if (lookupIdKey(id) in prev) delete next[lookupIdKey(id)];
+      return next;
+    });
+  };
+  const handleLookupPick = (id: string, r: CrmLookupResult | null) => {
+    setFormData(prev => {
+      const next = { ...prev };
+      if (r) { next[id] = r.name; next[lookupIdKey(id)] = r.id; } else delete next[lookupIdKey(id)];
+      return next;
+    });
+    if (r) setPromptResult(pr => pr ? { ...pr, lookups: pr.lookups.map(l => l.id === id ? { ...l, status: "resolved", candidates: [], message: l.label + ": " + r.name } : l) } : pr);
+  };
+
+  // AI Prompt → the create form's fields (AI with the user's Setup key, else the built-in parser). Nothing is saved here.
+  // Other NEW records the prompt describes (e.g. the account's contacts) are listed under the prompt and created on save.
+  const generateFromPrompt = async (prompt: string) => {
+    if (!prompt.trim() || !crmId) return;
+    setPromptBusy(true);
+    try {
+      const res = await fetch("/api/crm/plan", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt, object: crmId }) });
+      const data = await res.json();
+      if (flagIfUnauthenticated(res)) { notifier.error("Salesforce connection ended", "Click Reconnect Salesforce at the top of the page, then Generate again — your prompt is kept.", { module: selectedObj.label }); setAiPrompt(prompt); return; }
+      if (!res.ok) { notifier.error("Couldn't read the prompt", data.error ?? "Try again or fill the form manually.", { module: selectedObj.label }); return; }
+      const plan = data as CrmPlan;
+      if (!plan.records.length) { notifier.error("Nothing to fill from the prompt", plan.notes.join(" ") || "Describe the record and its details.", { module: selectedObj.label }); return; }
+      // The form's record: the first one of this form's type (else the first record — the form switches to its type).
+      const main = plan.records.find(r => r.object === crmId) ?? plan.records[0];
+      const values: Record<string, string> = { ...main.values };
+      // A lookup to another new record of the prompt shows that record's name; its Id is filled in when it's created first.
+      for (const [fieldId, ref] of Object.entries(main.links)) { const t = plan.records.find(r => r.ref === ref); if (t) values[fieldId] = planRecordName(t); }
+      const switched = main.object !== crmId;
+      if (switched) { setSelectedIdState(main.object); updateUrl({ module: main.object === "accounts" ? null : main.object }); }
+      // Generated values fill the form; anything typed manually that the prompt didn't mention is kept.
+      setFormData(prev => (switched ? values : { ...Object.fromEntries(Object.entries(prev).filter(([k]) => !(k in values) && !(k.endsWith("__id") && k.slice(0, -4) in values))), ...values }));
+      setPromptResult({
+        object: main.object, values, lookups: main.lookups, source: plan.source,
+        notes: [
+          ...(switched ? ["Your prompt describes a " + CRM_OBJECTS[main.object].singular.toLowerCase() + ", so the Create " + CRM_OBJECTS[main.object].singular + " form is shown."] : []),
+          ...plan.notes,
+          ...main.skipped.map(x => x.label + " won't be saved: " + x.reason + "."),
+        ],
+        missingRequired: crmFields(main.object).filter(f => f.required && !values[f.id]?.trim()).map(f => f.label),
+      });
+      const others = plan.records.filter(r => r.ref !== main.ref);
+      setRelatedPlan(others.length ? { mainRef: main.ref, records: plan.records, included: Object.fromEntries(others.map(r => [r.ref, !r.errors.length])), created: {}, failed: {} } : null);
+      setAiPrompt(prompt);
+      setMode("workflow");
+      setSidebarCollapsed(true);
+    } catch {
+      notifier.error("Couldn't read the prompt", "Network error — could not reach the server.", { module: selectedObj.label });
+    } finally {
+      setPromptBusy(false);
+    }
+  };
+
+  // Dashboard prompt bar on a Core CRM object → the same generation, opening the create form.
+  const handleCrmPrompt = async () => {
+    const prompt = commandValue.trim();
+    if (!prompt) return;
+    await generateFromPrompt(prompt);
+    setCommandValue("");
+  };
+
+  /** Create one Core CRM record through the same server mapping/validation as the form. */
+  const postCrmRecord = async (object: CrmObjectId, values: Record<string, string>) => {
+    const res = await fetch("/api/crm/" + object, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ values }) });
+    const data = await res.json();
+    if (flagIfUnauthenticated(res)) return { ok: false as const, error: "Your Salesforce connection ended — click Reconnect Salesforce at the top of the page, then Create Record again (the form is kept)." };
+    // A lead saved with a converted status is converted natively by the server: `conversion.records` = its new Account/Contact/Opportunity.
+    const converted = (data.conversion?.records ?? []) as { sobject: string; id: string; name: string }[];
+    return res.ok ? { ok: true as const, id: data.id as string, skipped: (data.skipped ?? []) as { label: string; reason: string }[], converted } : { ok: false as const, error: (data.error as string) ?? "Failed to create record" };
   };
 
   const handleCreateRecord = async () => {
     setSaving(true);
+
+    // Core CRM: mapped + validated server-side against the org's live describe (lib/crm/server/payload.ts). Related records from the
+    // AI Prompt (ticked) are created in dependency order — records this one links to first, records linking to it after.
+    if (crmId) {
+      const rp = relatedPlan;
+      const mainRef = rp?.mainRef ?? "main";
+      const steps: { ref: string; object: CrmObjectId; links: Record<string, string> }[] = rp
+        ? rp.records.filter(r => r.ref === rp.mainRef || (rp.included[r.ref] && !r.errors.length)).map(r => ({ ref: r.ref, object: r.ref === rp.mainRef ? crmId : r.object, links: r.links }))
+        : [{ ref: mainRef, object: crmId, links: {} }];
+      const created = { ...(rp?.created ?? {}) };
+      const failed: Record<string, string> = {};
+      const skippedNotes: string[] = [];
+      const convertedNotes: string[] = [];
+      const instanceUrl = loadSession()?.instanceUrl;
+      const newRecords: ReturnType<typeof toCreatedSalesforceRecord>[] = [];
+      let mainId: string | null = created[mainRef]?.id ?? null;
+      try {
+        for (const step of steps) {
+          if (created[step.ref]) continue;
+          const isMain = step.ref === mainRef;
+          const rec = rp?.records.find(r => r.ref === step.ref);
+          const values: Record<string, string> = isMain ? { ...formData } : { ...(rec?.values ?? {}) };
+          let blockedBy: string | null = null;
+          for (const [fieldId, ref] of Object.entries(step.links)) {
+            if (created[ref]) {
+              // The form's own lookup keeps whatever the user picked/typed if they changed it after generating.
+              if (isMain && values[lookupIdKey(fieldId)]) continue;
+              values[fieldId] = created[ref].name; values[lookupIdKey(fieldId)] = created[ref].id;
+            } else if (!isMain) blockedBy = ref;
+          }
+          if (blockedBy) { failed[step.ref] = "depends on a record that wasn't created"; continue; }
+          const r = await postCrmRecord(step.object, values);
+          if (!r.ok) {
+            if (isMain) {
+              setRelatedPlan(prev => (prev ? { ...prev, created, failed } : prev));
+              showToast(r.error, "error"); setSaving(false); return;
+            }
+            failed[step.ref] = r.error; continue;
+          }
+          const name = isMain ? recordDisplayName(selectedObj, values) : planRecordName({ object: step.object, values });
+          created[step.ref] = { id: r.id, name };
+          if (isMain) mainId = r.id;
+          if (instanceUrl) newRecords.push(toCreatedSalesforceRecord(instanceUrl, CRM_OBJECTS[step.object].sobject, r.id, name));
+          if (r.converted.length) {
+            convertedNotes.push(name + " was converted → " + r.converted.map(c => c.sobject + " " + c.name).join(", "));
+            if (instanceUrl) for (const c of r.converted) newRecords.push(toCreatedSalesforceRecord(instanceUrl, c.sobject, c.id, c.name));
+          }
+          skippedNotes.push(...r.skipped.map(x => name + " — " + x.label + ": " + x.reason));
+        }
+      } catch {
+        setRelatedPlan(prev => (prev ? { ...prev, created, failed } : prev));
+        showToast("Network error — could not reach Salesforce", "error"); setSaving(false); return;
+      }
+      setCreatedRecordId(mainId);
+      setSaving(false);
+      setMode("success");
+      setPromptResult(null);
+      setRelatedPlan(null);
+      setAiPrompt("");
+      setCrmRefresh(n => n + 1);
+      const mainName = created[mainRef]?.name ?? recordDisplayName(selectedObj, formData);
+      notifySalesforceSuccess({
+        title: convertedNotes.length ? "Lead converted in Salesforce" : newRecords.length > 1 ? newRecords.length + " records created successfully" : CRM_OBJECTS[crmId].singular + " Created Successfully",
+        message: convertedNotes.length
+          ? convertedNotes.join("; ") + " (created in Salesforce)."
+          : newRecords.length > 1 ? newRecords.map(x => x.recordName).join(", ") + " were created in Salesforce." : mainName + " has been successfully created in Salesforce.",
+        records: newRecords,
+        module: selectedObj.label,
+      });
+      const failedList = Object.entries(failed).map(([ref, why]) => { const r = rp?.records.find(x => x.ref === ref); return (r ? CRM_OBJECTS[r.object].singular + " " + planRecordName(r) : ref) + ": " + why; });
+      if (failedList.length) notifier.error("Some related records weren't created", failedList.join("; "), { module: selectedObj.label });
+      if (skippedNotes.length) notifier.info("Some fields weren't saved", skippedNotes.join("; "), { module: selectedObj.label });
+      return;
+    }
 
     if (!selectedObj.sfApiName) {
       await new Promise(r => setTimeout(r, 1200));
@@ -2195,7 +2039,7 @@ function DataPageContent() {
       const nameFieldId = selectedObj.form?.[0]?.fields?.[0]?.id;
       const recordName = (nameFieldId && formData[nameFieldId]) || selectedObj.label;
       notifySalesforceSuccess({
-        title: `${selectedObj.label.replace(/s$/, "")} Created Successfully`,
+        title: `${singularLabel(selectedObj)} Created Successfully`,
         message: `${recordName} has been successfully created in Salesforce.`,
         records: instanceUrl && data.id ? [toCreatedSalesforceRecord(instanceUrl, selectedObj.sfApiName, data.id, recordName)] : [],
         module: selectedObj.label,
@@ -2241,6 +2085,7 @@ function DataPageContent() {
 
   return (
     <ModuleIntroContext.Provider value={introContext}>
+    <LiveBadgeContext.Provider value={liveBadges}>
     <div
       className="flex flex-col overflow-hidden"
       style={{
@@ -2295,6 +2140,27 @@ function DataPageContent() {
               WebkitBackdropFilter: "blur(8px)",
             }}
           >
+            {sfDisconnected && (
+              <div role="alert" className="mx-5 mt-3 shrink-0 rounded-xl px-4 py-3 flex flex-wrap items-center gap-3"
+                style={{ background: isDark ? "rgba(255,64,102,0.08)" : "rgba(255,64,102,0.07)", border: "1px solid rgba(255,64,102,0.45)" }}>
+                <span style={{ color: "#FF4066" }}><Ic n="alert" s={16} /></span>
+                <div className="flex-1 min-w-[240px]">
+                  <p className="text-[12.5px] font-semibold" style={{ color: isDark ? "rgba(255,200,210,0.95)" : "rgba(120,10,30,0.92)" }}>Salesforce connection ended</p>
+                  <p className="text-[11.5px]" style={{ color: isDark ? "rgba(220,190,200,0.8)" : "rgba(90,20,40,0.8)" }}>
+                    The app is no longer signed in to Salesforce on the server (the Salesforce session expired or was revoked), so nothing can be read or created until you reconnect. You&apos;ll come straight back to this page.
+                  </p>
+                </div>
+                <motion.button
+                  type="button"
+                  onClick={() => router.push(beginSalesforceReconnect())}
+                  className="text-[12px] font-semibold px-4 py-2 rounded-lg flex items-center gap-2 cursor-pointer"
+                  style={{ background: "linear-gradient(135deg, #1E90FF 0%, #00D4FF 100%)", color: "rgba(0,10,20,0.92)" }}
+                  whileHover={{ scale: 1.025 }} whileTap={{ scale: 0.97 }}
+                >
+                  <Ic n="refresh" s={13} /> Reconnect Salesforce
+                </motion.button>
+              </div>
+            )}
             <AnimatePresence mode="wait">
               {mode === "browse" && (
                 <motion.div
@@ -2312,6 +2178,10 @@ function DataPageContent() {
                       initialView={selectedObj.rampView ?? "home"}
                       onViewChange={handleRampViewChange}
                     />
+                  ) : selectedObj.groupId === "usage" ? (
+                    <UsageWorkspace key={usageNav} isDark={isDark} initialSection={selectedObj.usageSection ?? "home"} onSectionChange={handleUsageSectionChange} onOpenAppModule={openAppModule} />
+                  ) : selectedObj.groupId === "dro" ? (
+                    <DroWorkspace key={droNav} isDark={isDark} initialSection={selectedObj.droSection ?? "home"} onSectionChange={handleDroSectionChange} onOpenAppModule={openAppModule} />
                   ) : selectedObj.groupId === "lifecycle" ? (
                     <AssetLifecycleWorkspace key={lifecycleNav} isDark={isDark} initialSection={selectedObj.lifecycleSection ?? "assets"} onSectionChange={handleLifecycleSectionChange} />
                   ) : selectedObj.groupId === "taxes" ? (
@@ -2343,9 +2213,9 @@ function DataPageContent() {
                             onChooseMultiple={() => setProductsModuleView({ mode: "create-multi" })}
                           />
                         ) : productsModuleView.mode === "create" ? (
-                          <RCProductWorkspace isDark={isDark} />
+                          <RCProductWorkspace isDark={isDark} onCancel={() => setProductsModuleView(null)} />
                         ) : productsModuleView.mode === "create-multi" ? (
-                          <MultiProductWorkspace isDark={isDark} />
+                          <MultiProductWorkspace isDark={isDark} onCancel={() => setProductsModuleView(null)} />
                         ) : productsModuleView.mode === "history" ? (
                           <ProductHistoryList
                             isDark={isDark}
@@ -2539,20 +2409,41 @@ function DataPageContent() {
                     ) : (
                       <AttributesDashboard isDark={isDark} onNavigate={target => setAttributesModuleView({ mode: target.mode })} />
                     )
+                  ) : crmId && crmView ? (
+                    <DashboardModuleFrame isDark={isDark} backLabel={"Back to " + selectedObj.label + " Dashboard"} onBack={() => setCrmView(null)}>
+                      {crmView.mode === "import" ? (
+                        <CrmImportWizard key={crmId} isDark={isDark} object={crmId} meta={crmMeta[crmId] ?? null} onBack={() => { setCrmView(null); setCrmRefresh(n => n + 1); }} />
+                      ) : crmView.mode === "history" && isHistoryCrmObject(crmId) ? (
+                        <CrmHistory key={crmId} isDark={isDark} object={crmId} meta={crmMeta[crmId] ?? null} onChanged={() => setCrmRefresh(n => n + 1)} />
+                      ) : crmView.mode === "convert" && crmId === "leads" ? (
+                        <CrmLeadConvert isDark={isDark} onChanged={() => setCrmRefresh(n => n + 1)} />
+                      ) : crmView.mode === "relationships" && (crmId === "accounts" || crmId === "contacts") ? (
+                        <CrmRelationshipMap key={crmId} isDark={isDark} object={crmId} />
+                      ) : (crmView.mode === "escalate" || crmView.mode === "assign") && crmId === "cases" ? (
+                        <CrmCaseActions key={crmView.mode} isDark={isDark} mode={crmView.mode} onChanged={() => setCrmRefresh(n => n + 1)} />
+                      ) : null}
+                    </DashboardModuleFrame>
                   ) : (
                     <>
                       <AICommandBar
                         isDark={isDark}
                         value={commandValue}
                         onChange={setCommandValue}
+                        busy={promptBusy}
                         onSubmit={() => {
+                          if (crmId) { void handleCrmPrompt(); return; }
                           if (commandValue.trim()) {
                             showToast("AI command queued — processing asynchronously", "info");
                             setCommandValue("");
                           }
                         }}
                       />
-                      <ObjectWorkspace obj={selectedObj} isDark={isDark} onLaunch={handleLaunchWorkflow} />
+                      <ObjectWorkspace
+                        obj={displayObj}
+                        isDark={isDark}
+                        onLaunch={handleLaunchWorkflow}
+                        {...(crmId && crmStats[crmId] ? { recentActivity: crmStats[crmId]!.recent, recentActivityLabel: "Recently created " + selectedObj.label.toLowerCase() } : {})}
+                      />
                     </>
                   )}
                   </div>
@@ -2570,16 +2461,26 @@ function DataPageContent() {
                   <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
                   {mode === "workflow" ? (
                     <WorkflowForm
-                      obj={selectedObj}
+                      obj={displayObj}
                       isDark={isDark}
                       formData={formData}
-                      onChange={(id, val) => setFormData(prev => ({ ...prev, [id]: val }))}
+                      onChange={handleFieldChange}
+                      onPick={handleLookupPick}
                       onPreview={() => setMode("preview")}
                       onCancel={handleCancelWorkflow}
+                      promptResult={promptResult}
+                      onDismissPrompt={() => setPromptResult(null)}
+                      aiPrompt={crmId ? {
+                        objectId: crmId, prompt: aiPrompt, onPromptChange: setAiPrompt, generating: promptBusy,
+                        onGenerate: () => void generateFromPrompt(aiPrompt),
+                        related: relatedPlan,
+                        onToggleRelated: ref => setRelatedPlan(prev => (prev ? { ...prev, included: { ...prev.included, [ref]: !prev.included[ref] } } : prev)),
+                      } : null}
                     />
                   ) : (
                     <PreviewPanel
-                      obj={selectedObj}
+                      obj={displayObj}
+                      meta={crmId ? crmMeta[crmId] ?? null : null}
                       isDark={isDark}
                       formData={formData}
                       saving={saving}
@@ -2603,7 +2504,7 @@ function DataPageContent() {
                     obj={selectedObj}
                     isDark={isDark}
                     recordId={createdRecordId}
-                    onCreateAnother={() => { setMode("workflow"); setFormData({}); setCreatedRecordId(null); }}
+                    onCreateAnother={() => { setMode("workflow"); setFormData(crmId ? { ...(crmMeta[crmId]?.defaults ?? {}) } : {}); setCreatedRecordId(null); setAiPrompt(""); setRelatedPlan(null); }}
                     onReturn={handleSuccessReturn}
                   />
                 </motion.div>
@@ -2613,6 +2514,7 @@ function DataPageContent() {
         </div>
       </div>
     </div>
+    </LiveBadgeContext.Provider>
     </ModuleIntroContext.Provider>
   );
 }

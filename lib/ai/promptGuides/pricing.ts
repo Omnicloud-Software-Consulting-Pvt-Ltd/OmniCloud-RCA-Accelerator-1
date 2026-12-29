@@ -15,6 +15,11 @@
  *                  quantityCondition/conditions/combinations/sellingModel/currency/dates are extracted, not applied.
  */
 import type { PromptGuideConfig } from "@/lib/ai/promptGuideConfig";
+import { DEMO, DEMO_LABEL, STORY, STORY_LABEL } from "@/lib/ai/promptGuides/storyline";
+
+const S = STORY;
+const story = (step: string) => `${STORY_LABEL} · ${step}`;
+const demo = (what: string) => `${DEMO_LABEL} · ${what}`;
 
 const NO_KEY_NOTE = "Reading this guide needs no AI key — only the Analyze/Generate button calls the AI.";
 
@@ -43,7 +48,12 @@ export const pricingPromptGuides: Record<string, PromptGuideConfig> = {
       "The AI never supplies a Salesforce Id. The product is resolved against real Product2 records after extraction.",
       "The procedure is named \"<Product> Tier-Based Pricing Procedure\" automatically and is activated when it is created.",
     ],
-    example: { prompt: "Create a tier-based pricing procedure for Enterprise Widget. Units 1–50 get no discount, units 51–200 get 10% off, and units above 200 get 20% off. Each band only prices the units inside it." },
+    example: { label: story("accessory slabs"), prompt: `Create a tier-based pricing procedure for ${S.dock}. Units 1–10 get no discount, units 11–50 get 10% off, and units above 50 get 15% off. Each band only prices the units inside it.`, details: [`${S.dock} is the story accessory (Product examples). On the story quote of 25 units, units 11–25 get 10% off.`] },
+    moreExamples: [
+      { label: story("override prices"), prompt: `Create a tier-based pricing procedure for ${S.laptop}. Units 1–9 at list price, units 10–49 at 1150 each, and 50 units and above at 1100 each.` },
+      { label: demo("existing Keyboard"), prompt: "Create a tier-based pricing procedure for Keyboard. Units 1–20 get no discount, units 21–100 get 5% off, and units above 100 get 12% off.", details: ["Keyboard already exists in a Salesforce demo org."] },
+      { label: demo("existing Monitor"), prompt: "Create a tier-based pricing procedure for Monitor. Units 1–5 get no discount and units above 5 get 25 off each." },
+    ],
     multipleNote: "Each run prices one product. To price several products, run the flow once per product.",
     notes: [
       "If every band is an override price, Salesforce uses the Range method instead of Slab, so an override-priced schedule isn't double-counted. Percentage and amount bands always use Slab.",
@@ -76,7 +86,12 @@ export const pricingPromptGuides: Record<string, PromptGuideConfig> = {
       "The product is resolved against real Product2 records, and the AI never supplies an Id.",
       "The procedure is named \"<Product> Volume-Based Pricing Procedure\" automatically and is activated when it is created.",
     ],
-    example: { prompt: "Create a volume-based pricing procedure for Bulk Cable Spool. 1–99 units: no discount. 100–499 units: 10% off. 500 or more units: 20% off every unit." },
+    example: { label: story("volume deal on the main product"), prompt: `Create a volume-based pricing procedure for ${S.laptop}. 1–24 units: no discount. 25–99 units: 8% off. 100 or more units: 12% off every unit.`, details: [`The story quote orders 25 ${S.laptop}, so every unit gets 8% off.`] },
+    moreExamples: [
+      { label: story("service seats"), prompt: `Create a volume-based pricing procedure for ${S.support}. 1–19 units: no discount. 20 or more units: 10% off every unit.` },
+      { label: demo("existing Mouse"), prompt: "Create a volume-based pricing procedure for Mouse. 1–49 units: no discount. 50–199 units: 10% off. 200 or more units: 20% off every unit.", details: ["Mouse already exists in a Salesforce demo org."] },
+      { label: demo("existing Desktop"), prompt: "Create a volume-based pricing procedure for Desktop. 1–9 units: no discount. 10 or more units: 5% off every unit." },
+    ],
     multipleNote: "Each run prices one product. To price several products, run the flow once per product.",
     notes: [
       "If you want only the units inside each band discounted, use Tier-Based (Slab) pricing instead.",
@@ -109,8 +124,12 @@ export const pricingPromptGuides: Record<string, PromptGuideConfig> = {
       "Real attribute values you don't mention get a $0 rule. No adjustment is invented for them.",
       "The procedure is named \"<Product> Attribute-Based Pricing Procedure\" automatically and is activated when it is created.",
     ],
-    example: { prompt: "Create attribute-based pricing for Laptop Pro 15. Add $150 for 16GB RAM and $300 for 32GB RAM, add $100 for 512GB storage, and add 5% when the Processor is Intel Core i7." },
-    multipleExample: { label: "Combination", prompt: "For Laptop Pro 15, add $150 for 32GB RAM and $100 for 1TB storage. When RAM is 32GB and Storage is 1TB together, give an additional $50." },
+    example: { label: story("price the story laptop's options"), prompt: `Create attribute-based pricing for ${S.laptop}. Add 300 for RAM 32GB and add 150 for SSD Hard Drive 1TB.`, details: [`Uses the Memory and Storage values given to ${S.laptop} in the Attribute examples; RAM 16GB and SSD Hard Drive 512GB get a 0 rule.`] },
+    multipleExample: { label: story("combination"), prompt: `For ${S.laptop}, add 300 for RAM 32GB and 150 for SSD Hard Drive 1TB. When Memory is RAM 32GB and Storage is SSD Hard Drive 1TB together, give an additional 50.` },
+    moreExamples: [
+      { label: demo("existing Laptop"), prompt: "Create attribute-based pricing for Laptop. Add 150 for RAM 16GB and 300 for RAM 32GB, add 100 for SSD Hard Drive 512GB, and add 5% when the Processor is i7-CPU 4.7GHz.", details: ["These are Laptop's real attribute values in a Salesforce demo org."] },
+      { label: demo("existing Laptop, display"), prompt: "For Laptop, add 200 for 4k Built-in Display and 80 for 2k Built-in Display." },
+    ],
     multipleNote: "One product per run. Multiple attributes, values and explicit combinations for that product are supported in one prompt.",
     notes: [
       "Conditions such as \"only for orders over $500\", plus currency and effective dates, are shown back to you but are not turned into pricing rules.",
@@ -138,7 +157,11 @@ export const pricingPromptGuides: Record<string, PromptGuideConfig> = {
       "Component names are matched only against the bundle's real components. Names that don't match get suggestions, and you can ignore them.",
       "The procedure is named \"<Bundle> Bundle-Based Pricing Procedure\" automatically and is activated when it is created. Afterwards you can price a test Quote to check the result.",
     ],
-    example: { prompt: "Create bundle-based pricing for the existing bundle Laptop Basic Bundle. If Laptop is included, add $500. If Wireless Mouse is included, add $100. If Keyboard is included, add $150." },
+    example: { label: story("price inside the story bundle"), prompt: `Create bundle-based pricing for the existing bundle ${S.bundle}. If ${S.laptop} is included, add 100. If ${S.dock} is included, add 20. If Mouse is included, add 5.`, details: [`${S.bundle} is the Bundle example; Keyboard (not named) gets a 0 adjustment.`] },
+    moreExamples: [
+      { label: demo("existing Laptop Basic Bundle"), prompt: `Create bundle-based pricing for the existing bundle ${DEMO.bundle}. If Laptop is included, add 500. If Antivirus is included, add 50.`, details: [`Laptop and Antivirus are the real components of ${DEMO.bundle} in a Salesforce demo org.`] },
+      { label: demo("bundle from the Bundle examples"), prompt: "Create bundle-based pricing for the existing bundle Desktop Office Bundle. If Desktop is included, add 100. If Monitor is included, add 40." },
+    ],
     multipleNote: "One bundle per run. To price another bundle, run the flow again.",
     notes: [
       "Quantity thresholds, bundle-level conditions, combination rules, selling model, currency and dates in the prompt are extracted but not applied. Only per-component adjustments are created.",
@@ -146,5 +169,39 @@ export const pricingPromptGuides: Record<string, PromptGuideConfig> = {
       NO_KEY_NOTE,
     ],
     reviewNote: "The AI output is only a suggestion. Analysis is read-only: review every component row. Nothing is written to Salesforce until you confirm the create step.",
+  },
+  /** Traced against app/api/pricing-rules/formula-pricing/interpret → lib/pricing-rules/formula-pricing/{ai,server/interpret}.ts. */
+  formulaBasedPricing: {
+    title: "AI Prompt Guide — Formula-Based Pricing",
+    whatItCreates: "Reads your description and proposes formula rules for the Reusable Formula Based Pricing card: a name, the formula, the products it applies to and what it means. Nothing is saved: you tick the formulas you want, add them to the card, then save and create the procedure as usual.",
+    requiredFields: [
+      { label: "What the price should be", hint: "A markup, a discount, a fixed amount, a floor or cap, rounding, or a quantity condition (\"from 10 units\")." },
+    ],
+    optionalFields: [
+      { label: "Products", hint: "Name existing products. Each name is matched to an active product in your org (exact name or code first, then partial); if several match you pick one. A rule naming no product applies to every product." },
+      { label: "Several rules", hint: "Describe them one after another. They're applied in the order you give them; a rule using Net Unit Price builds on the earlier ones." },
+    ],
+    capabilities: [
+      "Values: List Price, Net Unit Price, Quantity, Unit Cost, Discount Percent, Discount Amount, Subscription Term, Pricing Term Count.",
+      "Functions: IF, MIN, MAX, ROUND, ABS — so floors (\"never below 500\"), caps, rounding and quantity breaks are all one formula.",
+      "Net Unit Price starts from the price after your org's standard discounts (volume, tier, bundle, attribute, line discount); List Price ignores them.",
+    ],
+    interpretationNotes: [
+      "Percentages become multipliers: \"10% off\" → × 0.9, \"18% markup\" → × 1.18.",
+      "Each formula is checked before you can add it; a formula that doesn't parse is shown with the reason.",
+      "Rules the values above can't express (customer, region, dates, other lines, quote totals) are listed as not supported — they're never approximated.",
+    ],
+    example: { label: story("accessory pricing"), prompt: `Add a 12% markup on ${S.dock}, but never below 180. Give ${S.laptop} 5% off from 10 units, and round every ${S.support} price to whole rupees.` },
+    moreExamples: [
+      { label: demo("existing Monitor and Mouse"), prompt: "Monitor gets 8% off from 5 units on top of any volume discount. Mouse is list price plus 2, capped at 12." },
+      { label: demo("all products"), prompt: "For every product, take 3% off when the quantity is 20 or more, and never go below 90% of the list price." },
+      { label: story("guardrail on discounts"), prompt: `Reps may discount ${S.laptop} by at most 15% — if the line discount goes further, keep the price at 85% of list.` },
+    ],
+    notes: [
+      "With your AI key configured in Settings, Claude reads the description. Without it, a simpler reader handles one rule per sentence (markup, % off, % off from N units, cost plus %, add/minus an amount) — anything else is listed so you can write it by hand.",
+      "Adding proposals only changes the formulas on screen. Click Save formulas, then Preview / Create, then rebuild the combined procedure under Use on quotes for quotes to use them.",
+      NO_KEY_NOTE,
+    ],
+    reviewNote: "The AI output is only a suggestion: check each formula, its products and the example value before adding it.",
   },
 };

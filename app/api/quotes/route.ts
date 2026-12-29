@@ -1,3 +1,4 @@
+import { appUsageApiFromClient, describeAppUsage, ensureRlmAppUsage } from "@/lib/salesforce/appUsage";
 import { NextRequest, NextResponse } from "next/server";
 import { soqlEscape } from "@/lib/salesforce/client";
 import { requireSFClient, sfErrorResponse } from "@/lib/salesforce/serverSession";
@@ -91,6 +92,11 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Quote creation was rejected by Salesforce.", details: result.errors, steps }, { status: 422 });
     }
     step(steps, "salesforce-create", "success", `Created Quote ${result.id}.`, result);
+
+    // Revenue Lifecycle usage assignment — some orgs (p15) don't add it, and without it the order is never turned into assets.
+    const usage = await ensureRlmAppUsage(appUsageApiFromClient(client), result.id);
+    step(steps, "app-usage", usage.status === "failed" ? "error" : "success", describeAppUsage(usage, "quote") ?? `Application usage: ${usage.status}.`, usage);
+    if (usage.status === "failed") warnings.push(describeAppUsage(usage, "quote")!);
 
     return NextResponse.json({
       success: true,

@@ -105,8 +105,10 @@ export default function OrdersModule({
           {view.mode === "create" && <CreateOrderFlow isDark={isDark} onContinueBilling={onContinueBilling} onGoToHistory={() => setView({ mode: "history" })} />}
           {view.mode === "workspace" && (
             <OrderWorkspace
+              key={view.orderId}
               isDark={isDark}
               orderId={view.orderId}
+              onOpenOrder={id => setView({ mode: "workspace", orderId: id })}
               initialTab={initialWorkspaceId === view.orderId ? initialTab : undefined}
               onTabChange={tab => onNavigate?.({ ov: "workspace", oid: view.orderId, otab: tab })}
               onBack={() => setView({ mode: "history" })}

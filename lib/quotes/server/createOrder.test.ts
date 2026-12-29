@@ -205,3 +205,27 @@ test("Quotes UI has no Create Order button (removed from quote completion and th
   assert.match(route, /if \(body\.confirmed !== true\) return/);
   assert.match(route, /withQuoteLock\(/);
 });
+
+/* ── New order after the quote changed ── */
+import { orderStatusFrom } from "./createOrder";
+
+test("orderStatusFrom: changed only when lines were edited after the latest order (beyond the slack) (line counts are not compared)", () => {
+  const order = { id: "801A1", orderNumber: "00000009", status: "Draft", totalAmount: 50, itemCount: 2, createdDate: "2026-11-20T10:00:00.000Z" };
+  assert.equal(orderStatusFrom([], { count: 2, lastModified: "2026-11-21T00:00:00.000Z" }).changedSinceOrder, false, "no order: nothing to compare");
+  assert.equal(orderStatusFrom([order], { count: 2, lastModified: "2026-11-20T09:59:00.000Z" }).changedSinceOrder, false, "lines older than the order");
+  assert.equal(orderStatusFrom([order], { count: 2, lastModified: "2026-11-20T10:00:30.000Z" }).changedSinceOrder, false, "same transaction (within slack)");
+  const edited = orderStatusFrom([order], { count: 2, lastModified: "2026-11-21T08:00:00.000Z" });
+  assert.equal(edited.changedSinceOrder, true);
+  assert.match(edited.reason!, /after order 00000009/);
+  assert.equal(orderStatusFrom([order], { count: 5, lastModified: "2026-11-20T09:00:00.000Z" }).changedSinceOrder, false, "amendment quote: more lines than order products is normal");
+});
+
+test("createOrderFromQuote: 'new order' on an UNCHANGED quote is refused (no duplicate order); without it the existing order is returned", async () => {
+  const { api, posts } = fakeApi({ existing: true });
+  const again = await createOrderFromQuote(api, QUOTE, { sleep: async () => {} }, { newOrder: true });
+  assert.equal(again.ok, false);
+  assert.equal(!again.ok && again.code, "QUOTE_UNCHANGED_SINCE_ORDER");
+  assert.equal(posts.length, 0, "nothing was sent to Salesforce");
+  const adopt = await createOrderFromQuote(api, QUOTE, { sleep: async () => {} });
+  assert.equal(adopt.ok && adopt.created, false);
+});

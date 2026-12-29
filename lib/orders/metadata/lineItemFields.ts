@@ -88,6 +88,7 @@ export async function resolveOrderItemAttributeFieldSchema(client: SalesforceCli
       orderItemField: toFieldRef(orderItemField),
       attributeField: toFieldRef(attributeField),
       valueField: toFieldRef(valueField),
+      picklistValueField: toFieldRef(resolveField(describe, "AttributePicklistValueId", /^attribute picklist value$/i, { requireCreateable: true })),
     };
   });
 }

@@ -2,14 +2,14 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  Section, Ic, tokens, inputStyle, Field, PrimaryButton, GhostButton, formatCurrency,
-  PageShell, FooterBar, EmptyState, Spinner, ErrorPanel,
+  Section, Ic, tokens, inputStyle, Field, formatCurrency,
+  EmptyState, Spinner, ErrorPanel,
 } from "@/components/data/quotes/shared";
 import ReferenceLookup, { type ReferenceLookupHandle, type ReferenceLookupValue } from "@/components/data/shared/ReferenceLookup";
 import LineItemsEditor from "@/components/data/orders/LineItemsEditor";
 import OrderPreviewPanel from "@/components/data/orders/OrderPreviewPanel";
 import OrderLineItemFailureView from "@/components/data/orders/OrderLineItemFailureView";
-import PromptGuide from "@/components/ai/PromptGuide";
+import { RecordAiPrompt, RecordFormShell, RecordFormHeader, RecordFormBody, RecordFormFooter, RecordSection, RecordNotice, RecordGhostButton, RecordOutlineButton, RecordPrimaryButton, JsonPreviewSection } from "@/components/forms/RecordForm";
 import { promptGuideConfig } from "@/lib/ai/promptGuideConfig";
 import { callQuoteApi, quoteApiGet, quoteApiPost, toErrorPanelData, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
 import { replayServerSteps } from "@/lib/quotes/client/executionLog";
@@ -26,6 +26,7 @@ import {
   type AddressKind, type BillingFieldErrors,
 } from "@/lib/orders/order/billingDetails";
 import { WarningsDisclosure } from "@/components/ui/Disclosure";
+import { RecordPreviewScreen, RecordSuccessScreen, reviewFields } from "@/components/forms/RecordReview";
 
 type Step = "details" | "lines" | "preview" | "success";
 
@@ -79,38 +80,9 @@ const STEPS: { id: Step; label: string; icon: string }[] = [
   { id: "success", label: "Done", icon: "check-circle" },
 ];
 
-function StepHeader({ step, isDark }: { step: Step; isDark: boolean }) {
-  const t = tokens(isDark);
-  const idx = STEPS.findIndex(s => s.id === step);
-  return (
-    <div style={{ padding: "16px 20px 0", flexShrink: 0 }}>
-      <div style={{ display: "flex", gap: 8 }}>
-        {STEPS.map((s, i) => (
-          <div key={s.id} style={{
-            flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
-            padding: "9px 10px", borderRadius: 9, fontSize: 11.5, fontWeight: 600,
-            background: i <= idx ? `${t.accent}18` : "transparent", color: i <= idx ? t.accent : t.dim,
-            border: `1px solid ${i <= idx ? t.accent + "40" : t.border}`,
-          }}>
-            <Ic n={i < idx ? "check" : s.icon} s={13} />
-            <span>{i + 1}. {s.label}</span>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function FieldGroup({ title, icon, isDark, children }: { title: string; icon: string; isDark: boolean; children: ReactNode }) {
-  const t = tokens(isDark);
-  return (
-    <div>
-      <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, fontWeight: 700, color: t.dim, textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 10 }}>
-        <Ic n={icon} s={12} /> {title}
-      </div>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14 }}>{children}</div>
-    </div>
-  );
+/** One section card of the order form — the shared Record Form section (same as the Core CRM create form). */
+function FieldGroup({ title, icon, isDark, children, columns = 2 }: { title: string; icon: string; isDark: boolean; children: ReactNode; columns?: 1 | 2 }) {
+  return <RecordSection isDark={isDark} icon={icon} label={title} columns={columns}>{children}</RecordSection>;
 }
 
 function AddressFieldGroup({ title, kind, isDark, value, errors, disabled, onChange, headerExtra }: {
@@ -145,11 +117,13 @@ function AddressFieldGroup({ title, kind, isDark, value, errors, disabled, onCha
 
 const ADDRESS_AUTOCOMPLETE: Record<OrderAddressKey, string> = { street: "street-address", city: "address-level2", state: "address-level1", postalCode: "postal-code", country: "country-name" };
 
-export default function CreateOrderFlow({ isDark, onContinueBilling, onGoToHistory }: {
+export default function CreateOrderFlow({ isDark, onContinueBilling, onGoToHistory, onCancel }: {
   isDark: boolean;
   /** Opens "Revenue Cloud Billing — Order Setup" for the order just created. */
   onContinueBilling?: (orderId: string) => void;
   onGoToHistory?: () => void;
+  /** Cancel — leaves the create form (defaults to onGoToHistory). */
+  onCancel?: () => void;
 }) {
   const t = tokens(isDark);
   const notifySalesforceSuccess = useSalesforceSuccess();
@@ -260,7 +234,11 @@ export default function CreateOrderFlow({ isDark, onContinueBilling, onGoToHisto
     if (draft) setRestoreBanner(draft);
   }, []);
 
-  const requestPreview = useMemo(() => ({ orderId: orderResult?.id, pricebookId: pricebookValue?.id, draftRoots: lineRoots }), [orderResult, pricebookValue, lineRoots]);
+  // Exactly what "Create order line items" sends: POST /api/orders/{orderId}/line-items with { pricebookId, draftRoots }.
+  const requestPreview = useMemo(() => ({
+    request: `POST /api/orders/${orderResult?.id ?? "{orderId}"}/line-items`,
+    body: { pricebookId: pricebookValue?.id, draftRoots: lineRoots },
+  }), [orderResult, pricebookValue, lineRoots]);
   const total = useMemo(() => sumDraftTreeTotal(lineRoots), [lineRoots]);
   const flatLines = useMemo(() => flattenDraftTree(lineRoots), [lineRoots]);
   const contractLooksRequired = !!(schema?.contractRequiredForContractedType && /contract/i.test(formData.type ?? ""));
@@ -456,83 +434,183 @@ export default function CreateOrderFlow({ isDark, onContinueBilling, onGoToHisto
     setSameAsBilling(false); setBillingErrors({}); setShowBillingErrors(false); setAiContactHint(null);
   }
 
-  const footer = (
-    <FooterBar isDark={isDark}>
-      <div style={{ display: "flex", gap: 8 }}>
-        {step !== "details" && step !== "success" && (
-          <GhostButton label="Back" icon="arrow-left" isDark={isDark} onClick={() => setStep(step === "lines" ? "details" : step === "preview" ? "lines" : "details")} />
-        )}
-      </div>
-      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-        {draftSavedAt && step !== "success" && <span style={{ fontSize: 10.5, color: t.dim }}>Draft saved {new Date(draftSavedAt).toLocaleTimeString()}</span>}
-        {step !== "success" && <GhostButton label="Save Draft" icon="save" isDark={isDark} onClick={handleSaveDraft} />}
-        {step === "details" && (
-          <PrimaryButton
-            label={creating ? "Creating…" : "Next: Add Order Items"} icon="arrow-right" isDark={isDark}
-            disabled={creating || !accountValue || !pricebookValue?.id}
-            onClick={handleCreateOrder}
-          />
-        )}
-        {step === "lines" && (
-          <PrimaryButton
-            label={linesConfiguring ? "Resolving product configuration…" : "Next: Preview"}
-            icon="arrow-right" isDark={isDark}
-            disabled={!linesValid || lineRoots.length === 0 || linesConfiguring}
-            onClick={() => setStep("preview")}
-          />
-        )}
-        {step === "preview" && (
-          <PrimaryButton label={submittingLines ? "Creating…" : "Create Order"} icon="check" isDark={isDark} disabled={submittingLines} onClick={handleSubmitLines} />
-        )}
-        {step === "success" && (
-          <>
-            <GhostButton label="Create Another Order" icon="plus" isDark={isDark} onClick={handleStartOver} />
-            {onGoToHistory && <GhostButton label="Done / Go to Order History" icon="list" isDark={isDark} onClick={onGoToHistory} />}
-            {onContinueBilling && orderResult && <PrimaryButton label="Continue with Revenue Cloud Billing →" icon="calendar" isDark={isDark} onClick={() => onContinueBilling(orderResult.id)} />}
-          </>
-        )}
-      </div>
-    </FooterBar>
+  // Required to create the order header (step 1): Account + Price Book (+ Bill To Contact when the org has that field).
+  const requiredChecks = [!!accountValue, !!pricebookValue?.id, ...(schema?.billToContactField ? [!!billToContactValue] : [])];
+  const requiredFilled = requiredChecks.filter(Boolean).length;
+  const detailSections = 1 + (schema?.billToContactField ? 1 : 0) + (schema?.billingAddressFields ? 1 : 0) + (schema?.shippingAddressFields ? 1 : 0)
+    + (schema?.effectiveDateField || schema?.statusField || schema?.typeField ? 1 : 0) + (schema?.poNumberField || schema?.poDateField ? 1 : 0) + (schema?.descriptionField ? 1 : 0);
+
+  const header = (
+    <RecordFormHeader
+      isDark={isDark}
+      icon="shopping-cart"
+      color="#1E90FF"
+      title="Create Order"
+      subtitle={step === "details" ? `${detailSections} sections · ${requiredChecks.length} required fields` : STEPS.find(s => s.id === step)?.label}
+      onCancel={onCancel ?? onGoToHistory}
+      progress={step === "details" ? { filled: requiredFilled, total: requiredChecks.length } : null}
+      steps={STEPS}
+      activeStep={step}
+    />
   );
 
-  return (
-    <PageShell header={<StepHeader step={step} isDark={isDark} />} footer={footer}>
-      <div style={{ display: "flex", flexDirection: "column", gap: 16, padding: 20 }}>
-        {restoreBanner && (
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "10px 14px", borderRadius: 10, border: `1px solid ${t.accent}50`, background: `${t.accent}10` }}>
-            <div style={{ fontSize: 12.5, color: t.body, display: "flex", alignItems: "center", gap: 8 }}>
-              <Ic n="save" s={14} /> You have an unsaved draft from {new Date(restoreBanner.savedAt).toLocaleString()}.
-            </div>
-            <div style={{ display: "flex", gap: 8 }}>
-              <GhostButton label="Discard" isDark={isDark} onClick={handleDiscardDraft} />
-              <PrimaryButton label="Restore Draft" icon="refresh" isDark={isDark} onClick={handleRestoreDraft} />
-            </div>
+  const footer = (
+    <RecordFormFooter
+      isDark={isDark}
+      onCancel={step !== "success" ? onCancel ?? onGoToHistory : undefined}
+      left={step !== "details" && step !== "success" ? (
+        <RecordGhostButton isDark={isDark} label="Back" icon="arrow-left" onClick={() => setStep(step === "lines" ? "details" : step === "preview" ? "lines" : "details")} />
+      ) : undefined}
+      note={draftSavedAt && step !== "success" ? `Draft saved ${new Date(draftSavedAt).toLocaleTimeString()}` : undefined}
+    >
+      {step !== "success" && <RecordOutlineButton isDark={isDark} label="Save Draft" icon="save" onClick={handleSaveDraft} />}
+      {step === "details" && (
+        <RecordPrimaryButton
+          isDark={isDark} label="Next: Add Order Items" icon="arrow-right" busy={creating} busyLabel="Creating…"
+          disabled={!accountValue || !pricebookValue?.id}
+          onClick={handleCreateOrder}
+        />
+      )}
+      {step === "lines" && (
+        <RecordPrimaryButton
+          isDark={isDark} label="Next: Preview" icon="arrow-right" busy={linesConfiguring} busyLabel="Resolving product configuration…"
+          disabled={!linesValid || lineRoots.length === 0}
+          onClick={() => setStep("preview")}
+        />
+      )}
+    </RecordFormFooter>
+  );
+
+  if (step === "preview") {
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Order"
+        recordName={orderResult?.orderNumber ? `Order ${orderResult.orderNumber}` : formData.accountName ? `Order for ${formData.accountName}` : "New Order"}
+        icon="shopping-cart"
+        color="#1E90FF"
+        fields={reviewFields([
+          ["Order", orderResult ? `${orderResult.orderNumber ?? ""} (${orderResult.id})`.trim() : undefined],
+          ["Customer", formData.accountName],
+          ["Price Book", formData.pricebookName],
+          ["Contract", formData.contractName],
+          ["Effective Date", formData.effectiveDate],
+          ["Type", formData.type],
+          ["Status", formData.status],
+          ["Bill To Contact", schema?.billToContactField ? effectiveForm.billToContactName : undefined],
+          ["Billing Address", schema?.billingAddressFields ? formatAddress(effectiveForm.billingAddress) : undefined],
+          [sameAsBilling ? "Shipping Address (same as billing)" : "Shipping Address", schema?.shippingAddressFields ? formatAddress(effectiveForm.shippingAddress) : undefined],
+          ["Order Items", flatLines.length],
+          ["Total (pricing & discounts applied)", formatCurrency(total)],
+        ])}
+        checks={[
+          { ok: true, icon: "info", text: "The Order header already exists in Salesforce — Create Record adds the order items below and reprices the order." },
+          { ok: flatLines.length > 0, text: `${flatLines.length} order item${flatLines.length === 1 ? "" : "s"} staged, including bundle components.` },
+        ]}
+        saving={submittingLines}
+        error={lineItemError ? lineItemError.message || lineItemError.title : undefined}
+        onBack={() => setStep("lines")}
+        onCreate={handleSubmitLines}
+        onCancel={onCancel ?? onGoToHistory}
+        createLabel="Create Order"
+        note={draftSavedAt ? `Draft saved ${new Date(draftSavedAt).toLocaleTimeString()}` : undefined}
+      >
+        <Section title={`Order Items & Bundle Hierarchy (${flatLines.length})`} icon="layers" isDark={isDark}>
+          <PreviewLineTree isDark={isDark} roots={lineRoots} />
+          <div style={{ display: "flex", justifyContent: "space-between", marginTop: 12, paddingTop: 10, borderTop: `1px solid ${t.border}`, fontSize: 14, fontWeight: 700, color: t.heading }}>
+            <span>Total (pricing & discounts applied)</span>
+            <span>{formatCurrency(total)}</span>
           </div>
+        </Section>
+
+        {lineItemError && (
+          <Section title="Why did this fail?" icon="alert" isDark={isDark}>
+            {lineItemError.failureDetail ? (
+              <OrderLineItemFailureView isDark={isDark} detail={lineItemError.failureDetail as OrderLineItemFailureDetail} />
+            ) : (
+              <ErrorPanel isDark={isDark} error={lineItemError} onViewLogs={() => setHighlightLogId(lineItemError.logEntryId ?? null)} />
+            )}
+          </Section>
+        )}
+
+        <Section title="JSON Preview — Request, Logs & Response" icon="terminal" isDark={isDark} defaultOpen={!!lineItemError}>
+          <OrderPreviewPanel isDark={isDark} requestJson={requestPreview} highlightLogId={highlightLogId} />
+        </Section>
+      </RecordPreviewScreen>
+    );
+  }
+
+  if (step === "success" && orderResult) {
+    const orderLabel = orderResult.orderNumber ?? orderResult.id;
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Order"
+        recordId={orderResult.id}
+        recordName={orderResult.orderNumber ? `Order ${orderResult.orderNumber}` : null}
+        message={lineItemResult ? `Order ${orderLabel} created with ${lineItemResult.createdCount} line item(s).` : "Order created in Salesforce."}
+        salesforceUrl={salesforceRecordUrl(orderResult.id)}
+        onCreateAnother={handleStartOver}
+        createAnotherLabel="+ Create Another Order"
+        onReturn={onGoToHistory}
+        returnLabel="Done / Go to Order History"
+        extraActions={onContinueBilling ? (
+          <RecordPrimaryButton isDark={isDark} label="Continue with Revenue Cloud Billing →" icon="calendar" onClick={() => onContinueBilling(orderResult.id)} />
+        ) : undefined}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {onContinueBilling && (
+            <div style={{ fontSize: 12.5, color: t.body, padding: "12px 14px", borderRadius: 12, border: `1px solid ${t.accent}45`, background: `${t.accent}0c` }}>
+              <div style={{ fontWeight: 800, color: t.heading }}>Next: Revenue Cloud Billing</div>
+              Validate each Order Product&apos;s billing configuration, set up Order Actions and Billing Treatments, then activate the order and follow it through billing schedules and invoicing.
+            </div>
+          )}
+          {lineItemResult && (
+            <Section title="Refreshed Order Items (authoritative, re-queried from Salesforce)" icon="list" isDark={isDark}>
+              <RefreshedTable isDark={isDark} items={lineItemResult.refreshedLineItems} />
+            </Section>
+          )}
+          <Section title="Full Details — Logs, JSON & Response" icon="terminal" isDark={isDark} defaultOpen={false}>
+            <OrderPreviewPanel isDark={isDark} requestJson={requestPreview} highlightLogId={highlightLogId} />
+          </Section>
+        </div>
+      </RecordSuccessScreen>
+    );
+  }
+
+  return (
+    <RecordFormShell header={header} footer={footer}>
+      <RecordFormBody>
+        {restoreBanner && (
+          <RecordNotice isDark={isDark} action={<>
+            <RecordGhostButton isDark={isDark} small label="Discard" onClick={handleDiscardDraft} />
+            <RecordPrimaryButton isDark={isDark} label="Restore Draft" icon="refresh" onClick={handleRestoreDraft} />
+          </>}>
+            You have an unsaved draft from {new Date(restoreBanner.savedAt).toLocaleString()}.
+          </RecordNotice>
         )}
 
         {step === "details" && (
           <>
-            <Section title="Describe this order (AI)" icon="sparkles" isDark={isDark}>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <textarea
-                  value={aiPrompt}
-                  onChange={e => setAiPrompt(e.target.value)}
-                  placeholder='e.g. "Create an order for Acme Corp using the Standard price book, effective next Monday, type New"'
-                  rows={2}
-                  style={{ ...inputStyle(t), flex: "1 1 320px", resize: "vertical" }}
-                />
-                <PrimaryButton label={aiLoading ? "Generating…" : "Generate"} icon="sparkles" isDark={isDark} disabled={aiLoading} onClick={handleAiGenerate} />
-              </div>
-              {aiLoading && <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: t.dim }}><Spinner isDark={isDark} size={12} /> Parsing with Claude…</div>}
-              <div style={{ marginTop: 10 }}>
-                <PromptGuide isDark={isDark} config={promptGuideConfig.order} onUseExample={setAiPrompt} />
-              </div>
-            </Section>
+            <RecordAiPrompt
+              isDark={isDark}
+              subject="order"
+              prompt={aiPrompt}
+              onPromptChange={setAiPrompt}
+              onGenerate={handleAiGenerate}
+              generating={aiLoading}
+              placeholder='e.g. "Create an order for Acme Corp using the Standard price book, effective next Monday, type New"'
+              guide={promptGuideConfig.order}
+            />
 
-            <Section title="Order Details" icon="file-text" isDark={isDark}>
-              <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+            {!schema && (
+              <RecordNotice isDark={isDark}>
+                <span className="flex items-center gap-2"><Spinner isDark={isDark} size={13} /> Resolving Order field schema from Salesforce…</span>
+              </RecordNotice>
+            )}
+
                 <FieldGroup title="Customer & Commercial" icon="briefcase" isDark={isDark}>
-                  <Field label={schema?.accountField?.label ?? "Account"} isDark={isDark}>
+                  <Field label={`${schema?.accountField?.label ?? "Account"} *`} isDark={isDark}>
                     <ReferenceLookup
                       ref={accountLookupRef}
                       isDark={isDark}
@@ -545,7 +623,7 @@ export default function CreateOrderFlow({ isDark, onContinueBilling, onGoToHisto
                     />
                     {!accountValue && <div style={{ marginTop: 4, fontSize: 11, color: t.error }}>Please select a valid Salesforce Account.</div>}
                   </Field>
-                  <Field label="Price Book" isDark={isDark} hint="Required — used to search the product catalog for order items">
+                  <Field label="Price Book *" isDark={isDark} hint="Used to search the product catalog for order items">
                     <ReferenceLookup
                       ref={pricebookLookupRef}
                       isDark={isDark}
@@ -676,24 +754,20 @@ export default function CreateOrderFlow({ isDark, onContinueBilling, onGoToHisto
                 )}
 
                 {schema?.descriptionField && (
-                  <FieldGroup title="Description" icon="edit" isDark={isDark}>
-                    <div style={{ gridColumn: "1 / -1" }}>
+                  <FieldGroup title="Description" icon="edit" isDark={isDark} columns={1}>
                       <Field label={schema.descriptionField.label} isDark={isDark}>
                         <textarea value={formData.description} onChange={e => setFormData(f => ({ ...f, description: e.target.value }))} rows={3} style={{ ...inputStyle(t), resize: "vertical" }} />
                       </Field>
-                    </div>
                   </FieldGroup>
                 )}
 
-                {!schema && (
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: t.dim }}>
-                    <Spinner isDark={isDark} size={13} /> Resolving Order field schema from Salesforce…
-                  </div>
-                )}
-              </div>
-            </Section>
-
             {createError && <ErrorPanel isDark={isDark} error={createError} onViewLogs={() => setHighlightLogId(createError.logEntryId ?? null)} />}
+
+            <JsonPreviewSection
+              isDark={isDark}
+              data={{ request: "POST /api/orders", body: { formData: effectiveForm, requireBillingDetails: true }, lookups: { account: accountValue, pricebook: pricebookValue, contract: contractValue, sourceQuote: sourceQuoteValue, billToContact: billToContactValue } }}
+              description="What Next: Add Order Items sends to create the Order header in Salesforce. Order items are added in the next step."
+            />
           </>
         )}
 
@@ -704,87 +778,8 @@ export default function CreateOrderFlow({ isDark, onContinueBilling, onGoToHisto
           </>
         )}
 
-        {step === "preview" && (
-          <>
-            <Section title="Order Summary" icon="file-text" isDark={isDark}>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12 }}>
-                <SummaryField t={t} label="Customer" value={formData.accountName || "—"} />
-                <SummaryField t={t} label="Price Book" value={formData.pricebookName || "—"} />
-                <SummaryField t={t} label="Contract" value={formData.contractName || "—"} />
-                <SummaryField t={t} label="Effective Date" value={formData.effectiveDate || "—"} />
-                <SummaryField t={t} label="Type" value={formData.type || "—"} />
-                <SummaryField t={t} label="Status" value={formData.status || "—"} />
-                {schema?.billToContactField && <SummaryField t={t} label="Bill To Contact" value={effectiveForm.billToContactName || "—"} />}
-                {schema?.billingAddressFields && <SummaryField t={t} label="Billing Address" value={formatAddress(effectiveForm.billingAddress) || "—"} />}
-                {schema?.shippingAddressFields && <SummaryField t={t} label={sameAsBilling ? "Shipping Address (same as billing)" : "Shipping Address"} value={formatAddress(effectiveForm.shippingAddress) || "—"} />}
-              </div>
-            </Section>
-
-            <Section title={`Order Items & Bundle Hierarchy (${flatLines.length})`} icon="layers" isDark={isDark}>
-              <PreviewLineTree isDark={isDark} roots={lineRoots} />
-              <div style={{ display: "flex", justifyContent: "space-between", marginTop: 12, paddingTop: 10, borderTop: `1px solid ${t.border}`, fontSize: 14, fontWeight: 700, color: t.heading }}>
-                <span>Total (pricing & discounts applied)</span>
-                <span>{formatCurrency(total)}</span>
-              </div>
-            </Section>
-
-            <Section title="Request, Logs & Response" icon="terminal" isDark={isDark}>
-              <OrderPreviewPanel isDark={isDark} requestJson={requestPreview} highlightLogId={highlightLogId} />
-            </Section>
-
-            {lineItemError && (
-              <Section title="Why did this fail?" icon="alert" isDark={isDark}>
-                {lineItemError.failureDetail ? (
-                  <OrderLineItemFailureView isDark={isDark} detail={lineItemError.failureDetail as OrderLineItemFailureDetail} />
-                ) : (
-                  <ErrorPanel isDark={isDark} error={lineItemError} onViewLogs={() => setHighlightLogId(lineItemError.logEntryId ?? null)} />
-                )}
-              </Section>
-            )}
-          </>
-        )}
-
-        {step === "success" && lineItemResult && orderResult && (
-          <>
-            <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 16, fontWeight: 700, color: t.accent, padding: "6px 0" }}>
-              <Ic n="check-circle" s={20} /> Order {orderResult.orderNumber ?? orderResult.id} created with {lineItemResult.createdCount} line item(s)
-            </div>
-            {salesforceRecordUrl(orderResult.id) && (
-              <a
-                href={salesforceRecordUrl(orderResult.id)!} target="_blank" rel="noopener noreferrer"
-                style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600, color: t.accent, textDecoration: "none", marginTop: -6 }}
-              >
-                <Ic n="external-link" s={13} /> View in Salesforce
-              </a>
-            )}
-            {onContinueBilling && (
-              <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", padding: "12px 14px", borderRadius: 12, border: `1px solid ${t.accent}45`, background: `${t.accent}0c` }}>
-                <div style={{ flex: "1 1 280px", fontSize: 12.5, color: t.body }}>
-                  <div style={{ fontWeight: 800, color: t.heading }}>Next: Revenue Cloud Billing</div>
-                  Validate each Order Product&apos;s billing configuration, set up Order Actions and Billing Treatments, then activate the order and follow it through billing schedules and invoicing.
-                </div>
-                <PrimaryButton label="Continue with Revenue Cloud Billing →" icon="calendar" isDark={isDark} onClick={() => onContinueBilling(orderResult.id)} />
-              </div>
-            )}
-            <Section title="Refreshed Order Items (authoritative, re-queried from Salesforce)" icon="list" isDark={isDark}>
-              <RefreshedTable isDark={isDark} items={lineItemResult.refreshedLineItems} />
-            </Section>
-            <Section title="Full Details — Logs, JSON & Response" icon="terminal" isDark={isDark} defaultOpen={false}>
-              <OrderPreviewPanel isDark={isDark} requestJson={requestPreview} highlightLogId={highlightLogId} />
-            </Section>
-          </>
-        )}
-      </div>
-    </PageShell>
-  );
-}
-
-function SummaryField({ t, label, value }: { t: ReturnType<typeof tokens>; label: string; value: string }) {
-  return (
-    <div>
-      <div style={{ fontSize: 10.5, color: t.dim, textTransform: "uppercase", letterSpacing: 0.3 }}>{label}</div>
-      <div style={{ fontSize: 13, fontWeight: 600, color: t.heading, marginTop: 2 }}>{value}</div>
-    </div>
+      </RecordFormBody>
+    </RecordFormShell>
   );
 }
 

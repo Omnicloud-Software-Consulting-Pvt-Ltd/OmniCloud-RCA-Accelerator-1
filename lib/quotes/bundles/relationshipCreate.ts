@@ -2,6 +2,7 @@ import type { SalesforceClient, DescribeField, DescribeResult } from "@/lib/sale
 import { soqlEscape } from "@/lib/salesforce/client";
 import { describeObjectCached, filterDependentPicklistValues } from "@/lib/salesforce/describe";
 import { resolveRealDefaultForField } from "@/lib/quotes/util/realDefaults";
+import { latestApiVersion } from "@/lib/billing/server/billingDocuments";
 import type {
   BundleHierarchyStep,
   QuoteLineItemDraft,
@@ -85,6 +86,8 @@ export function buildQLIPayload(
   qliSchema: QuoteLineItemFieldSchema,
   parentRealId: string | null,
   rootRealId: string | null,
+  /** Line-level values from the Quote itself — subscription lines start on the quote's start date. */
+  lineDefaults: { startDate?: string | null } = {},
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = {};
   const d = item.draft;
@@ -123,6 +126,17 @@ export function buildQLIPayload(
   if (qliSchema.sellingModelOptionField && d.sellingModelOptionId) payload[qliSchema.sellingModelOptionField.apiName] = d.sellingModelOptionId;
   if (qliSchema.billingFrequencyField && d.billingFrequency) payload[qliSchema.billingFrequencyField.apiName] = d.billingFrequency;
   if (qliSchema.subscriptionTermField && d.subscriptionTerm != null) payload[qliSchema.subscriptionTermField.apiName] = d.subscriptionTerm;
+  // Subscription lines: Salesforce pricing rejects them without a start proration period (INVALID_PERIOD_BOUNDARY) and without a
+  // StartDate ("StartDate and EndDate are required… SubscriptionTerm and SubscriptionTermUnit can be provided instead of EndDate");
+  // SubscriptionTerm is written above and Salesforce derives SubscriptionTermUnit from the selling model (verified p10 2026-11-17).
+  if (d.sellingModelType === "TermDefined" || d.sellingModelType === "Evergreen") {
+    if (qliSchema.periodBoundaryField) payload[qliSchema.periodBoundaryField.apiName] = "Anniversary";
+    if (qliSchema.startDateField && lineDefaults.startDate) payload[qliSchema.startDateField.apiName] = lineDefaults.startDate;
+  } else if (d.sellingModelType === "OneTime" && qliSchema.startDateField && lineDefaults.startDate) {
+    // One-time lines need a start date too: without it the order product has no ServiceDate and DRO assetization fails, so the one-time
+    // purchase never becomes an asset (p15 2026-11-26 order 00000140, DRO T Vitals Peripheral Pack). No PeriodBoundary — not a subscription.
+    payload[qliSchema.startDateField.apiName] = lineDefaults.startDate;
+  }
   if (parentRealId && qliSchema.parentItemField) payload[qliSchema.parentItemField.apiName] = parentRealId;
   if (rootRealId && qliSchema.rootItemField) payload[qliSchema.rootItemField.apiName] = rootRealId;
   return payload;
@@ -245,6 +259,7 @@ export async function createInDependencyOrderedPasses(
   qliSchema: QuoteLineItemFieldSchema,
   onStep: (step: BundleHierarchyStep) => void,
   extraFields: Record<string, unknown> = {},
+  lineDefaults: { startDate?: string | null } = {},
 ): Promise<PassCreationResult> {
   const idByIndex = new Map<number, string>();
   const remaining = new Set(flatItems.map(i => i.index));
@@ -267,6 +282,7 @@ export async function createInDependencyOrderedPasses(
           item, quoteId, qliSchema,
           item.parentIndex != null ? (idByIndex.get(item.parentIndex) ?? null) : null,
           item.rootIndex !== item.index ? (idByIndex.get(item.rootIndex) ?? null) : null,
+          lineDefaults,
         ),
       }));
 
@@ -546,8 +562,28 @@ export async function createNativeBundleRelationships(
   // values can depend on a field (like RelationshipTypeId) that varies
   // per edge, so a single global value would be wrong for some edges.
   const payloads: Record<string, unknown>[] = [];
+  // The TOP bundle line of each component (RootQuoteLineId). Salesforce's line editor groups components under it; when it's
+  // empty the quote shows only the bundle line. Set only when this org's relationship object has a creatable root field.
+  // RootQuoteLineId exists only on newer API versions (v66+; absent on the v62 the quote routes use). When this client's version
+  // doesn't have it, the relationships are created on the org's latest version instead — the field can't be set afterwards (not updateable).
+  let rootField: DescribeField | undefined = describe.fields.find(f => f.name === "RootQuoteLineId" && f.createable);
+  let createVersion: string | null = null;
+  if (!rootField) {
+    try {
+      const latest = await latestApiVersion(client);
+      if (latest !== client.apiVersion) {
+        const d = await client.request<DescribeResult>(`${client.instanceUrl}/services/data/${latest}/sobjects/${qlrSchema.objectName}/describe`);
+        rootField = d.fields.find(f => f.name === "RootQuoteLineId" && f.createable);
+        if (rootField) createVersion = latest;
+      }
+    } catch { /* no root field: relationships are created without it, as before */ }
+  }
+  const parentOf = new Map(edges.map(e => [e.index, e.parentIndex]));
+  const rootIndexOf = (index: number) => { let i = index; for (let n = 0; n < 10 && parentOf.get(i) != null; n++) i = parentOf.get(i)!; return i; };
   for (const edge of edges) {
     const payload: Record<string, unknown> = {};
+    const rootId = rootField ? idByIndex.get(rootIndexOf(edge.index)) : undefined;
+    if (rootField && rootId) payload[rootField.name] = rootId;
     const parentId = idByIndex.get(edge.parentIndex!);
     const childId = idByIndex.get(edge.index);
     if (qlrSchema.mainQuoteLineField && parentId) payload[qlrSchema.mainQuoteLineField.apiName] = parentId;
@@ -613,7 +649,11 @@ export async function createNativeBundleRelationships(
     const chunk = payloads.slice(offset, offset + chunkSize);
     let results;
     try {
-      results = await client.compositeCreate(qlrSchema.objectName, chunk, false);
+      results = createVersion
+        ? await client.request<Awaited<ReturnType<SalesforceClient["compositeCreate"]>>>(`${client.instanceUrl}/services/data/${createVersion}/composite/sobjects`, {
+            method: "POST", body: JSON.stringify({ allOrNone: false, records: chunk.map(r => ({ attributes: { type: qlrSchema.objectName }, ...r })) }),
+          })
+        : await client.compositeCreate(qlrSchema.objectName, chunk, false);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to create bundle relationship records.";
       onStep({ step: "create-relationships", status: "error", message, timestamp: Date.now() });

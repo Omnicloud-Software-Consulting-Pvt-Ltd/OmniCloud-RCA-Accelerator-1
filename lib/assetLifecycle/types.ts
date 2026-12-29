@@ -143,6 +143,8 @@ export interface SalesforceRefs {
   requestIdentifier: string | null; quoteId: string | null; quoteNumber: string | null; orderId: string | null; orderNumber: string | null;
   initiatedAt: string | null; activatedAt: string | null; priceRequestedAt: string | null; orderRequestedAt: string | null;
   initiatedQuantityChange: number | null;
+  /** The unactivated lifecycle quote / Draft order were deleted in Salesforce ("Discard in Salesforce") — the asset is free again. */
+  discardedAt?: string | null;
   /** Line changes sent (Place Sales Transaction) and not yet confirmed by a read-back — never re-sent while Salesforce saves them. */
   changesSentAt?: string | null;
   /** Billing readiness: order re-pricing requested (Place Sales Transaction Force on the Order) and how often in this transaction. */

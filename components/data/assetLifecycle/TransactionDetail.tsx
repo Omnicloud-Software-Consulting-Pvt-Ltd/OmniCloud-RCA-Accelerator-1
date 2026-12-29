@@ -4,18 +4,19 @@ import { useRef, useState } from "react";
 import { Ic } from "@/components/data/dashboardShell";
 import { tokens, PrimaryButton, GhostButton, CodeBlock, ErrorPanel } from "@/components/data/quotes/shared";
 import { LoadingRow, Modal, Panel, ToolbarButton, useBillingData } from "@/components/data/billing/billingUi";
-import { useSalesforceSuccess } from "@/components/notifications/SalesforceSuccessContext";
 import { quoteApiDelete, quoteApiGet, quoteApiPost, toErrorPanelData, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
-import { toCreatedSalesforceRecord } from "@/lib/salesforce/recordUrl";
 import { STEP_ORDER, swapKindOf, swapPath, type PreviewRow } from "@/lib/assetLifecycle/plan";
 import { executeLifecycle, TARGET_LABEL, TARGET_LAST_STEP, type ExecutionResult, type ExecutionTarget } from "@/lib/assetLifecycle/executor";
 import type { LifecycleOrder, LifecycleQuote } from "@/lib/assetLifecycle/server/reads";
 import { ACTION_TYPE, type AuditEvent, type LifecycleKind, type LifecycleStep, type LifecycleTransaction, type StepId, type SwapKind } from "@/lib/assetLifecycle/types";
 import { Badge, KeyValues, Notice, SECTION_META, TableFrame, fmtDate, fmtMoney, fmtNum, td, th } from "./lifecycleUi";
 import BillingNeedsDialog from "./BillingNeedsDialog";
+import { useRecordNotify } from "@/components/notifications/useRecordNotify";
+import DroHandoff from "@/components/data/dro/DroHandoff";
 import { addressText } from "@/lib/assetLifecycle/billing";
 import FieldHelp from "@/components/help/FieldHelp";
 import { LIFECYCLE_SECTION_HELP as SH } from "@/lib/help/lifecycleHelp";
+import { RecordSuccessScreen } from "@/components/forms/RecordReview";
 
 interface DetailResponse {
   instanceUrl: string; transaction: LifecycleTransaction; preview: PreviewRow[]; request: unknown; window: { start: string | null; end: string | null } | null;
@@ -49,6 +50,7 @@ export default function TransactionDetail({ isDark, transactionId, onBack, onEdi
   const t = tokens(isDark);
   const { data, error, loading, reload } = useBillingData<DetailResponse>("Load transaction", `/api/asset-lifecycle/${transactionId}`);
   const [execOpen, setExecOpen] = useState(!!autoExecute);
+  const [discardOpen, setDiscardOpen] = useState(false);
   const [target, setTarget] = useState<ExecutionTarget>("order");
   const [executing, setExecuting] = useState(false);
   const [liveTx, setLiveTx] = useState<LifecycleTransaction | null>(null);
@@ -60,7 +62,20 @@ export default function TransactionDetail({ isDark, transactionId, onBack, onEdi
   /** Billing readiness asked for decisions: the popup is open; resolve with the updated transaction (or null = pause). */
   const [needsPrompt, setNeedsPrompt] = useState<{ tx: LifecycleTransaction; resolve: (tx: LifecycleTransaction | null) => void } | null>(null);
   const stop = useRef(false);
-  const notify = useSalesforceSuccess();
+  const note = useRecordNotify();
+  /** Each Salesforce record is announced ONCE, the moment it first appears in a read-back (Salesforce may return the quote Id one step
+   * after initiate, so this doesn't depend on which step produced it). Seeded with what already existed when the page opened. */
+  const announced = useRef<Set<string> | null>(null);
+  function announce(out: LifecycleTransaction) {
+    const before = data?.transaction.sf;
+    const seen = announced.current ?? (announced.current = new Set([
+      ...(before?.quoteId ? [`q:${before.quoteId}`] : []), ...(before?.orderId ? [`o:${before.orderId}`] : []), ...(before?.orderId && before.activatedAt ? [`a:${before.orderId}`] : []),
+    ]));
+    const sf = out.sf, noun = SECTION_META[out.kind].singular, mod = "Asset Lifecycle";
+    if (sf.quoteId && !seen.has(`q:${sf.quoteId}`)) { seen.add(`q:${sf.quoteId}`); note.success(`${noun} Quote Created`, `Salesforce created ${noun.toLowerCase()} quote ${sf.quoteNumber ?? sf.quoteId} for ${out.name}.`, [{ sobject: "Quote", id: sf.quoteId, name: `Quote ${sf.quoteNumber ?? sf.quoteId}` }], mod); }
+    if (sf.orderId && !seen.has(`o:${sf.orderId}`)) { seen.add(`o:${sf.orderId}`); note.success(`${noun} Order Created`, `Salesforce created order ${sf.orderNumber ?? sf.orderId} from quote ${sf.quoteNumber ?? sf.quoteId ?? ""}.`, [{ sobject: "Order", id: sf.orderId, name: `Order ${sf.orderNumber ?? sf.orderId}` }], mod); }
+    if (sf.orderId && sf.activatedAt && !seen.has(`a:${sf.orderId}`)) { seen.add(`a:${sf.orderId}`); note.success(`${noun} Order Activated`, `Order ${sf.orderNumber ?? sf.orderId} is Activated in Salesforce.`, [{ sobject: "Order", id: sf.orderId, name: `Order ${sf.orderNumber ?? sf.orderId}` }], mod); }
+  }
   const tx = liveTx && liveTx.id === data?.transaction.id && liveTx.updatedAt >= data.transaction.updatedAt ? liveTx : data?.transaction ?? null;
   const meta = tx ? SECTION_META[tx.kind] : SECTION_META.amend;
   const next = tx?.steps.find(s => s.status !== "completed" && s.status !== "skipped") ?? null;
@@ -71,13 +86,7 @@ export default function TransactionDetail({ isDark, transactionId, onBack, onEdi
     const res = await quoteApiPost<{ transaction: LifecycleTransaction }>(`Run ${step}`, `/api/asset-lifecycle/${transactionId}/step`, { step, ...o });
     const out = res.transaction;
     setLiveTx(out);
-    const st = out.steps.find(x => x.id === step);
-    const sf = out.sf;
-    if (st?.status === "completed" && data?.instanceUrl) {
-      if (step === "initiate" && sf.quoteId) notify({ title: `${SECTION_META[out.kind].singular} Quote Created`, message: st.message ?? "", records: [toCreatedSalesforceRecord(data.instanceUrl, "Quote", sf.quoteId, sf.quoteNumber ?? sf.quoteId)] });
-      if (step === "create-order" && sf.orderId) notify({ title: `${SECTION_META[out.kind].singular} Order Created`, message: st.message ?? "", records: [toCreatedSalesforceRecord(data.instanceUrl, "Order", sf.orderId, sf.orderNumber ?? sf.orderId)] });
-      if (step === "activate" && sf.orderId) notify({ title: `${SECTION_META[out.kind].singular} Order Activated`, message: st.message ?? "", records: [toCreatedSalesforceRecord(data.instanceUrl, "Order", sf.orderId, sf.orderNumber ?? sf.orderId)] });
-    }
+    announce(out);
     return out;
   }
 
@@ -101,7 +110,19 @@ export default function TransactionDetail({ isDark, transactionId, onBack, onEdi
       sleep: ms => new Promise(res => setTimeout(res, ms)), pollMs: 5000, cancelled: () => stop.current,
     });
     setResult(r); setExecuting(false); reload();
+    const refs = r.tx.sf.orderId ? [{ sobject: "Order", id: r.tx.sf.orderId, name: `Order ${r.tx.sf.orderNumber ?? r.tx.sf.orderId}` }] : r.tx.sf.quoteId ? [{ sobject: "Quote", id: r.tx.sf.quoteId, name: `Quote ${r.tx.sf.quoteNumber ?? r.tx.sf.quoteId}` }] : [];
+    if (r.status === "completed") note.success(`${meta.singular} Completed`, `${r.tx.name}: ${r.message}`, refs, "Asset Lifecycle");
+    else if (r.status === "failed") note.error(`${meta.singular} Stopped`, `${r.tx.name}: ${r.message}`, refs, "Asset Lifecycle");
+    else if (r.status === "awaiting-activation" || r.status === "needs-input") note.warning(`${meta.singular} Needs Your Input`, `${r.tx.name}: ${r.message}`, refs, "Asset Lifecycle");
   }
+  async function discard() {
+    try {
+      setDiscardOpen(false);
+      await quoteApiPost(`Discard ${meta.singular.toLowerCase()} in Salesforce`, `/api/asset-lifecycle/${transactionId}`, { action: "discard", confirmed: true });
+      reload();
+    } catch (e) { setRunError(toErrorPanelData(e, "Couldn't discard in Salesforce")); }
+  }
+
   async function remove() {
     try { await quoteApiDelete(`Delete ${meta.singular.toLowerCase()}`, `/api/asset-lifecycle/${transactionId}`); onBack(); }
     catch (e) { setRunError(toErrorPanelData(e, "Couldn't delete")); }
@@ -113,6 +134,8 @@ export default function TransactionDetail({ isDark, transactionId, onBack, onEdi
   const editable = !!tx && !tx.sf.orderId && !tx.sf.orderRequestedAt;
   // Bill-To + addresses stay editable until the order is activated (billing readiness re-applies them).
   const billingEditable = !!tx && !tx.sf.activatedAt && !editable;
+  /** Every lifecycle step completed / skipped (nothing left to run). */
+  const lifecycleComplete = !!tx && tx.steps.length > 0 && !next && !executing;
   const billingReady = tx?.billingLog?.filter(l => l.action === "Billing ready").slice(-1)[0] ?? null;
 
   return (
@@ -124,6 +147,7 @@ export default function TransactionDetail({ isDark, transactionId, onBack, onEdi
           {editable && !executing && <ToolbarButton isDark={isDark} label={sent ? "Edit line changes" : "Edit plan"} icon="edit" onClick={() => tx && onEdit(tx)} />}
           {billingEditable && !executing && <ToolbarButton isDark={isDark} label="Edit billing details" icon="edit" onClick={() => tx && onEdit(tx)} />}
           {tx && !sent && <ToolbarButton isDark={isDark} label="Delete draft" icon="trash" onClick={() => void remove()} />}
+          {tx && sent && !tx.sf.activatedAt && !tx.sf.discardedAt && tx.status === "failed" && !executing && <ToolbarButton isDark={isDark} label="Discard in Salesforce" icon="trash" onClick={() => setDiscardOpen(true)} />}
         </div>
       </div>
       {error && <ErrorPanel isDark={isDark} error={error} />}
@@ -131,6 +155,22 @@ export default function TransactionDetail({ isDark, transactionId, onBack, onEdi
       {loading && !data && <LoadingRow isDark={isDark} label="Loading the transaction and reading Salesforce…" />}
       {tx && data && (
         <>
+          {lifecycleComplete && (
+            // Every lifecycle step is complete — the shared Record Created completion (steps, records and audit stay below).
+            <div className="rounded-xl" data-testid="lifecycle-complete" style={{ border: `1px solid ${t.border}` }}>
+              <RecordSuccessScreen
+                isDark={isDark}
+                objectLabel={meta.singular}
+                title={`${meta.singular} Completed`}
+                recordId={tx.sf.orderId ?? tx.sf.quoteId ?? null}
+                recordName={tx.sf.orderNumber ? `Order ${tx.sf.orderNumber}` : tx.sf.orderId ? `Order ${tx.sf.orderId}` : tx.name}
+                message={`${tx.name}: every lifecycle step is complete and verified in Salesforce${tx.sf.activatedAt ? ` — order activated ${fmtDate(tx.sf.activatedAt)}` : ""}.`}
+                salesforceUrl={data.instanceUrl && (tx.sf.orderId ?? tx.sf.quoteId) ? `${data.instanceUrl.replace(/\/+$/, "")}/${tx.sf.orderId ?? tx.sf.quoteId}` : null}
+                onReturn={onBack}
+                returnLabel={`Back to ${meta.label.toLowerCase()}`}
+              />
+            </div>
+          )}
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <span style={{ color: meta.color }}><Ic n={meta.icon} s={18} /></span>
             <div style={{ fontSize: 18, fontWeight: 800, color: t.heading }}>{tx.name}</div>
@@ -166,6 +206,10 @@ export default function TransactionDetail({ isDark, transactionId, onBack, onEdi
               ) : <div style={{ fontSize: 12, color: t.dim }}>Runs automatically after the order is created: Bill-To &amp; addresses → billing policy &amp; treatment → Salesforce re-pricing → readiness check. Progress appears here.</div>}
             </div>
           </Panel>
+
+          {tx.sf.orderId && tx.sf.activatedAt && (
+            <DroHandoff isDark={isDark} orderId={tx.sf.orderId} orderNumber={tx.sf.orderNumber} instanceUrl={data.instanceUrl} actionLabel={meta.singular} />
+          )}
 
           <Panel isDark={isDark} title="Lifecycle in Salesforce" icon="activity" right={
             <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -274,6 +318,13 @@ export default function TransactionDetail({ isDark, transactionId, onBack, onEdi
             ))}
           </Panel>
         </>
+      )}
+
+      {discardOpen && tx && (
+        <Modal isDark={isDark} tone="warn" title={`Discard this ${meta.singular.toLowerCase()} in Salesforce`}
+          actions={<><GhostButton label="Cancel" isDark={isDark} onClick={() => setDiscardOpen(false)} /><PrimaryButton isDark={isDark} label="Delete the Draft order and quote" icon="trash" onClick={() => void discard()} /></>}>
+          <div>Deletes {tx.sf.orderNumber ? `Draft order ${tx.sf.orderNumber} and ` : ""}lifecycle quote {tx.sf.quoteNumber ?? tx.sf.quoteId ?? ""} in Salesforce, so {tx.assets.map(a => a.name).join(", ")} can be amended, renewed or cancelled again. Only a never-activated Draft order is deleted — the app checks first. The transaction stays here as history.</div>
+        </Modal>
       )}
 
       {execOpen && tx && next && (

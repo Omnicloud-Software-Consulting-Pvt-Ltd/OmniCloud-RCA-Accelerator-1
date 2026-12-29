@@ -1,10 +1,15 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Ic, tokens, inputStyle, PageShell, Spinner, ErrorPanel, GhostButton } from "@/components/data/quotes/shared";
+import { Ic, tokens, Spinner, ErrorPanel, GhostButton } from "@/components/data/quotes/shared";
+import {
+  RecordFormShell, RecordFormHeader, RecordFormBody, RecordFormFooter, RecordSection, RecordField, RecordInput, RecordTextarea, RecordToggle,
+  RecordPrimaryButton, RecordOutlineButton, JsonPreviewSection, recordInputStyle,
+} from "@/components/forms/RecordForm";
 import { quoteApiGet, toErrorPanelData, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
 import { loadSession } from "@/lib/auth/session";
-import { toCreatedSalesforceRecord } from "@/lib/salesforce/recordUrl";
+import { toCreatedSalesforceRecord, buildSalesforceRecordUrl } from "@/lib/salesforce/recordUrl";
+import { RecordPreviewScreen, RecordSuccessScreen } from "@/components/forms/RecordReview";
 import { useSalesforceSuccess } from "@/components/notifications/SalesforceSuccessContext";
 import type { BundleDetail } from "@/lib/bundles/server/bundleDetail";
 import type { BundleComponentRow } from "@/lib/bundles/server/relationships";
@@ -61,6 +66,29 @@ function computeChanges(original: BundleDetail, fields: EditFields, components: 
   return { modified, added, removed, requiredChanges };
 }
 
+/** The PATCH /api/bundles/[id] body — only what changed. Used by Save and shown in the JSON Preview. */
+function buildSaveBody(original: BundleDetail, fields: EditFields, components: EditableComponent[]) {
+  const changes = computeChanges(original, fields, components);
+  const patch: Record<string, unknown> = {};
+  if (fields.name !== original.name) patch.name = fields.name;
+  if (fields.productCode !== (original.productCode ?? "")) patch.productCode = fields.productCode;
+  if (fields.description !== (original.description ?? "")) patch.description = fields.description;
+  if (fields.family !== (original.family ?? "")) patch.family = fields.family;
+  if (fields.isActive !== original.isActive) patch.isActive = fields.isActive;
+  if (fields.catalog !== (original.catalog ?? "")) patch.catalog = fields.catalog;
+  if (fields.category !== (original.category ?? "")) patch.category = fields.category;
+  if (fields.sellingModel !== (original.sellingModel ?? "")) patch.sellingModel = fields.sellingModel;
+  if (fields.basePrice !== (original.basePrice ?? "")) { patch.basePrice = fields.basePrice; patch.priceBook = fields.priceBook; }
+
+  const addProductIds = components.filter(c => c.status === "pendingAdd").map(c => c.childProductId);
+  const removeRelationshipIds = components.filter(c => c.status === "pendingRemove").map(c => c.relationshipId);
+  const requiredUpdates = changes.requiredChanges.map(rc => {
+    const comp = components.find(c => c.childName === rc.name && c.status === "existing")!;
+    return { relationshipId: comp.relationshipId, isRequired: rc.isRequired };
+  });
+  return { patch, addProductIds, removeRelationshipIds, requiredUpdates };
+}
+
 function hasAnyChanges(c: Changes): boolean {
   return c.modified.length > 0 || c.added.length > 0 || c.removed.length > 0 || c.requiredChanges.length > 0;
 }
@@ -96,6 +124,9 @@ export default function BundleEditWorkspace({ isDark, bundleId, onCancel, onSave
   const [saveError, setSaveError] = useState<string | null>(null);
   const [showChangesPanel, setShowChangesPanel] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
+  // Core CRM-style flow: form → Preview Record → Save Changes → "Bundle Updated".
+  const [previewing, setPreviewing] = useState(false);
+  const [savedChanges, setSavedChanges] = useState<Changes | null>(null);
 
   const [confirmRemove, setConfirmRemove] = useState<EditableComponent | null>(null);
   const [searchMode, setSearchMode] = useState<"add" | { replacing: EditableComponent } | null>(null);
@@ -197,28 +228,11 @@ export default function BundleEditWorkspace({ isDark, bundleId, onCancel, onSave
     setSaving(true);
     setSaveError(null);
 
-    const patch: Record<string, unknown> = {};
-    if (fields.name !== original.name) patch.name = fields.name;
-    if (fields.productCode !== (original.productCode ?? "")) patch.productCode = fields.productCode;
-    if (fields.description !== (original.description ?? "")) patch.description = fields.description;
-    if (fields.family !== (original.family ?? "")) patch.family = fields.family;
-    if (fields.isActive !== original.isActive) patch.isActive = fields.isActive;
-    if (fields.catalog !== (original.catalog ?? "")) patch.catalog = fields.catalog;
-    if (fields.category !== (original.category ?? "")) patch.category = fields.category;
-    if (fields.sellingModel !== (original.sellingModel ?? "")) patch.sellingModel = fields.sellingModel;
-    if (fields.basePrice !== (original.basePrice ?? "")) { patch.basePrice = fields.basePrice; patch.priceBook = fields.priceBook; }
-
-    const addProductIds = components.filter(c => c.status === "pendingAdd").map(c => c.childProductId);
-    const removeRelationshipIds = components.filter(c => c.status === "pendingRemove").map(c => c.relationshipId);
-    const requiredUpdates = changes.requiredChanges.map(rc => {
-      const comp = components.find(c => c.childName === rc.name && c.status === "existing")!;
-      return { relationshipId: comp.relationshipId, isRequired: rc.isRequired };
-    });
 
     try {
       const res = await fetch(`/api/bundles/${bundleId}`, {
         method: "PATCH", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ patch, addProductIds, removeRelationshipIds, requiredUpdates }),
+        body: JSON.stringify(buildSaveBody(original, fields, components)),
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
@@ -235,7 +249,8 @@ export default function BundleEditWorkspace({ isDark, bundleId, onCancel, onSave
           module: "Bundles",
         });
       }
-      onSaved();
+      // onSaved (back to Bundle History + refresh) now runs from the "Bundle Updated" screen's Back button.
+      setSavedChanges(changes);
     } catch {
       setSaveError("Network error — could not reach Salesforce.");
     } finally {
@@ -263,98 +278,161 @@ export default function BundleEditWorkspace({ isDark, bundleId, onCancel, onSave
   }
 
   const visibleComponents = components; // all statuses shown — pendingRemove rendered struck-through instead of hidden
+  const requestPreview = {
+    request: `PATCH /api/bundles/${bundleId}`,
+    body: buildSaveBody(original, fields, components),
+    salesforce: { sobject: "Product2", id: bundleId, components: "ProductRelatedComponent" },
+  };
 
-  const header = (
-    <div style={{ padding: "20px 24px 0", flexShrink: 0 }}>
-      <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div>
-          <div className="flex items-center gap-2">
-            <Ic n="edit" s={16} />
-            <h2 style={{ fontSize: 18, fontWeight: 800, color: t.heading, letterSpacing: "-0.02em" }}>Edit Bundle</h2>
-            {dirty && <span style={{ fontSize: 9, fontWeight: 700, padding: "2px 8px", borderRadius: 999, color: "#F59E0B", border: "1px solid #F59E0B55" }}>UNSAVED CHANGES</span>}
+  const structureTree = (
+    <div style={{ borderRadius: 12, border: `1px solid ${t.border}`, background: isDark ? "rgba(2,6,18,0.85)" : "rgba(228,238,255,0.95)", padding: 16, fontFamily: "ui-monospace, monospace", fontSize: 13, lineHeight: 2 }}>
+      <div style={{ color: t.accentBlue, fontWeight: 700 }}>{fields.name || original.name}</div>
+      {visibleComponents.length === 0 ? (
+        <div style={{ color: t.dim, marginLeft: 16 }}>(no components)</div>
+      ) : visibleComponents.map((c, i) => {
+        const isLast = i === visibleComponents.length - 1;
+        const removed = c.status === "pendingRemove";
+        return (
+          <div key={c.relationshipId} style={{ marginLeft: 16, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", opacity: removed ? 0.5 : 1 }}>
+            <span style={{ color: t.dim }}>{isLast ? "└── " : "├── "}</span>
+            <span style={{ color: t.body, fontWeight: 600, textDecoration: removed ? "line-through" : "none" }}>{c.childName}</span>
+            {c.status === "pendingAdd" && <span style={{ fontSize: 9, padding: "1px 6px", borderRadius: 999, color: "#22C55E", border: "1px solid #22C55E55" }}>+ NEW</span>}
+            {removed && <span style={{ fontSize: 9, padding: "1px 6px", borderRadius: 999, color: "#FF4066", border: "1px solid #FF406655" }}>− REMOVING</span>}
+            {c.status === "existing" && (
+              <span style={{ fontSize: 9, padding: "1px 6px", borderRadius: 999, color: c.isComponentRequired ? t.accentBlue : t.dim, border: `1px solid ${c.isComponentRequired ? t.accentBlue + "55" : t.border}` }}>
+                {c.isComponentRequired ? "REQUIRED" : "OPTIONAL"}
+              </span>
+            )}
           </div>
-          <p style={{ fontSize: 12, color: t.dim, marginTop: 4 }}>{original.name} — editing the existing Salesforce bundle, not creating a new one.</p>
-        </div>
-        <GhostButton label="Cancel" icon="x" isDark={isDark} onClick={requestLeave} />
-      </div>
+        );
+      })}
     </div>
   );
 
-  return (
-    <PageShell header={header}>
-      <div style={{ padding: 24, display: "flex", flexDirection: "column", gap: 24, maxWidth: 980 }}>
+  /* ── Bundle Updated ── */
+  if (savedChanges) {
+    const instanceUrl = loadSession()?.instanceUrl;
+    const lines = [
+      ...savedChanges.modified.map(m => `Modified: ${m}`),
+      ...savedChanges.added.map(a => `Added component: ${a}`),
+      ...savedChanges.removed.map(r => `Removed component: ${r}`),
+      ...savedChanges.requiredChanges.map(rc => `${rc.name} → ${rc.isRequired ? "Required" : "Optional"}`),
+    ];
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Bundle"
+        title="Bundle Updated"
+        recordId={bundleId}
+        recordName={fields.name}
+        message="The existing bundle was updated in Salesforce — no new bundle was created."
+        salesforceUrl={instanceUrl ? buildSalesforceRecordUrl(instanceUrl, "Product2", bundleId) : null}
+        onReturn={onSaved}
+        returnLabel="Back to Bundle History"
+      >
+        <RecordSection isDark={isDark} icon="activity" label="What was changed" columns={0}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: t.body, marginBottom: 12 }}>
+            {lines.map(l => <div key={l} className="flex items-center gap-1.5"><span style={{ color: "#22C55E" }}><Ic n="check-circle" s={12} /></span>{l}</div>)}
+          </div>
+          {structureTree}
+        </RecordSection>
+      </RecordSuccessScreen>
+    );
+  }
 
+  /* ── Preview Record ── */
+  if (previewing) {
+    const fieldLabels: [keyof EditFields, string][] = [
+      ["name", "Bundle Name"], ["productCode", "Bundle Code"], ["family", "Family"], ["isActive", "Active"], ["catalog", "Catalog"],
+      ["category", "Category"], ["sellingModel", "Selling Model"], ["basePrice", "Price"], ["description", "Description"],
+    ];
+    const show = (v: unknown) => typeof v === "boolean" ? (v ? "Yes" : "No") : (v === "" || v == null ? "—" : String(v));
+    const before: Record<keyof EditFields, unknown> = { ...toFields(original) };
+    const changedFields = fieldLabels
+      .filter(([k]) => before[k] !== fields[k])
+      .map(([k, label]) => ({ label, value: <span>{show(before[k])} → <b>{show(fields[k])}</b></span>, span: (k === "description" ? 2 : 1) as 1 | 2 }));
+    if (changes.modified.includes("Price") && fields.priceBook) changedFields.push({ label: "Price Book", value: <span>{fields.priceBook}</span>, span: 1 });
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Bundle Update"
+        recordName={fields.name || original.name}
+        icon="layers"
+        color="#1E90FF"
+        fields={changedFields}
+        checksTitle="PRE-SAVE CHECKS"
+        checks={[
+          ...changes.added.map(a => ({ ok: true, icon: "plus", text: `Adds component: ${a}` })),
+          ...changes.removed.map(r => ({ ok: false, icon: "trash", text: `Removes component: ${r}` })),
+          ...changes.requiredChanges.map(rc => ({ ok: true, icon: "edit", text: `${rc.name} becomes ${rc.isRequired ? "Required" : "Optional"}` })),
+          { ok: true, icon: "info", text: "Only the changed fields and components are sent — the existing bundle is updated, never duplicated." },
+        ]}
+        saving={saving}
+        savingLabel="Saving…"
+        error={saveError ?? undefined}
+        disabled={!dirty}
+        onBack={() => { setPreviewing(false); setSaveError(null); }}
+        onCancel={requestLeave}
+        onCreate={() => { void handleSave(); }}
+        createLabel="Save Changes"
+      >
+        <RecordSection isDark={isDark} icon="layers" label="Bundle Structure" columns={0}>
+          {structureTree}
+        </RecordSection>
+        <JsonPreviewSection isDark={isDark} data={requestPreview} description="Only the changed fields and components are sent; the existing bundle is updated, never duplicated." />
+      </RecordPreviewScreen>
+    );
+  }
+
+  return (
+    <RecordFormShell
+      header={
+        <RecordFormHeader
+          isDark={isDark} icon="layers" color="#1E90FF" title="Edit Bundle" onCancel={requestLeave}
+          subtitle={`${original.name} — editing the existing Salesforce bundle, not creating a new one.`}
+          badges={<>
+            <span className="text-[9px] font-bold px-2 py-0.5 rounded-full" style={{ color: isDark ? "#00D4FF" : "#0047AB", border: "1px solid rgba(0,212,255,0.3)" }}>EDITING</span>
+            {dirty && <span className="text-[9px] font-bold px-2 py-0.5 rounded-full" style={{ color: "#F59E0B", border: "1px solid #F59E0B55" }}>UNSAVED CHANGES</span>}
+          </>}
+          progress={{ filled: fields.name.trim() ? 1 : 0, total: 1 }}
+        />
+      }
+      footer={
+        <RecordFormFooter isDark={isDark} onCancel={requestLeave} note={!dirty ? "No changes to save yet." : undefined}>
+          <RecordPrimaryButton isDark={isDark} icon="eye" label="Preview Changes" disabled={!dirty} onClick={() => { setSaveError(null); setPreviewing(true); }} />
+        </RecordFormFooter>
+      }
+    >
+      <RecordFormBody>
         {saveError && <ErrorPanel isDark={isDark} error={{ title: "Could not save bundle changes", message: saveError }} />}
 
-        {/* Basic Information */}
-        <section>
-          <p style={{ fontSize: 10, fontWeight: 700, letterSpacing: 1, textTransform: "uppercase", color: t.dim, marginBottom: 12 }}>Basic Information</p>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))", gap: 12 }}>
-            <EditField label="Bundle Name" value={fields.name} onChange={v => setField("name", v)} t={t} />
-            <EditField label="Bundle Code" value={fields.productCode} onChange={v => setField("productCode", v)} t={t} mono />
-            <EditField label="Family" value={fields.family} onChange={v => setField("family", v)} t={t} />
-            <EditField label="Catalog" value={fields.catalog} onChange={v => setField("catalog", v)} t={t} />
-            <EditField label="Category" value={fields.category} onChange={v => setField("category", v)} t={t} />
-            <EditField label="Selling Model" value={fields.sellingModel} onChange={v => setField("sellingModel", v)} t={t} />
-            <EditField label="Price Book" value={fields.priceBook} onChange={v => setField("priceBook", v)} t={t} />
-            <EditField label="Price" value={fields.basePrice} onChange={v => setField("basePrice", v)} t={t} type="number" />
-            <label style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-              <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim }}>Active</span>
-              <div className="flex gap-2">
-                {["Yes", "No"].map(v => (
-                  <button key={v} onClick={() => setField("isActive", v === "Yes")}
-                    style={{
-                      flex: 1, padding: "8px 0", borderRadius: 8, fontSize: 11.5, fontWeight: 600, cursor: "pointer",
-                      background: (fields.isActive ? "Yes" : "No") === v ? `${t.accent}1E` : "transparent",
-                      border: `1px solid ${(fields.isActive ? "Yes" : "No") === v ? t.accent + "60" : t.border}`,
-                      color: (fields.isActive ? "Yes" : "No") === v ? t.accent : t.dim,
-                    }}>{v}</button>
-                ))}
-              </div>
-            </label>
-          </div>
-          <div style={{ marginTop: 12 }}>
-            <label style={{ display: "block", fontSize: 10, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim, marginBottom: 6 }}>Description</label>
-            <textarea value={fields.description} onChange={e => setField("description", e.target.value)} rows={2} style={{ ...inputStyle(t), resize: "vertical" }} />
-          </div>
-        </section>
+        <RecordSection isDark={isDark} icon="cube" label="Basic Information" index={0}>
+          <RecordField isDark={isDark} label="Bundle Name" required apiName="Name"><RecordInput isDark={isDark} value={fields.name} onChange={v => setField("name", v)} /></RecordField>
+          <RecordField isDark={isDark} label="Bundle Code" apiName="ProductCode"><RecordInput isDark={isDark} value={fields.productCode} onChange={v => setField("productCode", v)} mono /></RecordField>
+          <RecordField isDark={isDark} label="Family" apiName="Family"><RecordInput isDark={isDark} value={fields.family} onChange={v => setField("family", v)} /></RecordField>
+          <RecordField isDark={isDark} label="Active" apiName="IsActive">
+            <RecordToggle isDark={isDark} value={fields.isActive} options={[{ label: "Yes", value: true }, { label: "No", value: false }]} onChange={v => setField("isActive", v)} />
+          </RecordField>
+          <RecordField isDark={isDark} label="Description" apiName="Description" span={2}>
+            <RecordTextarea isDark={isDark} value={fields.description} onChange={v => setField("description", v)} rows={2} />
+          </RecordField>
+        </RecordSection>
+
+        <RecordSection isDark={isDark} icon="dollar-sign" label="Catalog & Pricing" index={1}>
+          <RecordField isDark={isDark} label="Catalog"><RecordInput isDark={isDark} value={fields.catalog} onChange={v => setField("catalog", v)} /></RecordField>
+          <RecordField isDark={isDark} label="Category"><RecordInput isDark={isDark} value={fields.category} onChange={v => setField("category", v)} /></RecordField>
+          <RecordField isDark={isDark} label="Selling Model"><RecordInput isDark={isDark} value={fields.sellingModel} onChange={v => setField("sellingModel", v)} /></RecordField>
+          <RecordField isDark={isDark} label="Price Book"><RecordInput isDark={isDark} value={fields.priceBook} onChange={v => setField("priceBook", v)} /></RecordField>
+          <RecordField isDark={isDark} label="Price" apiName="UnitPrice"><RecordInput isDark={isDark} type="number" value={fields.basePrice} onChange={v => setField("basePrice", v)} /></RecordField>
+        </RecordSection>
 
         {/* Structure preview */}
-        <section>
-          <p style={{ fontSize: 10, fontWeight: 700, letterSpacing: 1, textTransform: "uppercase", color: t.dim, marginBottom: 12 }}>Bundle Structure</p>
-          <div style={{ borderRadius: 12, border: `1px solid ${t.border}`, background: isDark ? "rgba(2,6,18,0.85)" : "rgba(228,238,255,0.95)", padding: 16, fontFamily: "ui-monospace, monospace", fontSize: 13, lineHeight: 2 }}>
-            <div style={{ color: t.accentBlue, fontWeight: 700 }}>{fields.name || original.name}</div>
-            {visibleComponents.length === 0 ? (
-              <div style={{ color: t.dim, marginLeft: 16 }}>(no components)</div>
-            ) : visibleComponents.map((c, i) => {
-              const isLast = i === visibleComponents.length - 1;
-              const removed = c.status === "pendingRemove";
-              return (
-                <div key={c.relationshipId} style={{ marginLeft: 16, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", opacity: removed ? 0.5 : 1 }}>
-                  <span style={{ color: t.dim }}>{isLast ? "└── " : "├── "}</span>
-                  <span style={{ color: t.body, fontWeight: 600, textDecoration: removed ? "line-through" : "none" }}>{c.childName}</span>
-                  {c.status === "pendingAdd" && <span style={{ fontSize: 9, padding: "1px 6px", borderRadius: 999, color: "#22C55E", border: "1px solid #22C55E55" }}>+ NEW</span>}
-                  {removed && <span style={{ fontSize: 9, padding: "1px 6px", borderRadius: 999, color: "#FF4066", border: "1px solid #FF406655" }}>− REMOVING</span>}
-                  {c.status === "existing" && (
-                    <span style={{ fontSize: 9, padding: "1px 6px", borderRadius: 999, color: c.isComponentRequired ? t.accentBlue : t.dim, border: `1px solid ${c.isComponentRequired ? t.accentBlue + "55" : t.border}` }}>
-                      {c.isComponentRequired ? "REQUIRED" : "OPTIONAL"}
-                    </span>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </section>
+        <RecordSection isDark={isDark} icon="layers" label="Bundle Structure" index={1} columns={0}>
+          {structureTree}
+        </RecordSection>
 
         {/* Components management */}
-        <section>
-          <div className="flex items-center justify-between mb-3">
-            <p style={{ fontSize: 10, fontWeight: 700, letterSpacing: 1, textTransform: "uppercase", color: t.dim }}>Bundle Components ({components.filter(c => c.status !== "pendingRemove").length})</p>
-            <button onClick={() => setSearchMode("add")}
-              style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "7px 14px", borderRadius: 9, fontSize: 12, fontWeight: 700, cursor: "pointer", color: t.accent, border: `1px solid ${t.accent}55`, background: "transparent" }}>
-              <Ic n="plus" s={13} /> Add Product
-            </button>
-          </div>
+        <RecordSection isDark={isDark} icon="package" index={2} columns={0} label={`Bundle Components (${components.filter(c => c.status !== "pendingRemove").length})`} right={<RecordOutlineButton isDark={isDark} icon="plus" label="Add Product" onClick={() => setSearchMode("add")} />}>
 
           {searchMode && (
             <div style={{ marginBottom: 12, padding: 14, borderRadius: 10, border: `1px solid ${t.borderBright}`, background: t.surface }}>
@@ -364,7 +442,7 @@ export default function BundleEditWorkspace({ isDark, bundleId, onCancel, onSave
                 </span>
                 <button onClick={() => { setSearchMode(null); setSearchTerm(""); }} style={{ color: t.dim, background: "transparent", border: "none", cursor: "pointer" }}><Ic n="x" s={14} /></button>
               </div>
-              <input value={searchTerm} onChange={e => setSearchTerm(e.target.value)} placeholder="Search by product name or code…" autoFocus style={inputStyle(t)} />
+              <input value={searchTerm} onChange={e => setSearchTerm(e.target.value)} placeholder="Search by product name or code…" autoFocus style={recordInputStyle(isDark)} />
               <div style={{ marginTop: 8, maxHeight: 220, overflowY: "auto", display: "flex", flexDirection: "column", gap: 4 }}>
                 {searching && <div className="flex items-center gap-2" style={{ fontSize: 11.5, color: t.dim, padding: 8 }}><Spinner isDark={isDark} /> Searching…</div>}
                 {!searching && searchResults.filter(p => !includedProductIds.has(p.id)).map(p => (
@@ -435,11 +513,11 @@ export default function BundleEditWorkspace({ isDark, bundleId, onCancel, onSave
               );
             })}
           </div>
-        </section>
+        </RecordSection>
 
         {/* Change detection */}
         {dirty && (
-          <section>
+          <RecordSection isDark={isDark} icon="activity" label="Bundle Changes" index={3} columns={0}>
             <button onClick={() => setShowChangesPanel(v => !v)}
               style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, fontWeight: 700, color: t.accent, background: "transparent", border: "none", cursor: "pointer", marginBottom: 10 }}>
               <Ic n={showChangesPanel ? "chevron-down" : "chevron-right"} s={12} /> Bundle Changes
@@ -460,24 +538,11 @@ export default function BundleEditWorkspace({ isDark, bundleId, onCancel, onSave
                 )}
               </div>
             )}
-          </section>
+          </RecordSection>
         )}
 
-        {/* Save */}
-        <div className="flex items-center gap-3">
-          <button
-            onClick={handleSave}
-            disabled={!dirty || saving}
-            style={{
-              display: "inline-flex", alignItems: "center", gap: 8, padding: "10px 20px", borderRadius: 10, border: "none",
-              fontSize: 13, fontWeight: 700, color: "#04101F", cursor: !dirty || saving ? "not-allowed" : "pointer",
-              background: !dirty || saving ? t.dim : `linear-gradient(135deg, ${t.accent}, ${t.accentBlue})`, opacity: !dirty || saving ? 0.5 : 1,
-            }}>
-            {saving ? <><Spinner isDark={isDark} /> Saving…</> : <><Ic n="save" s={14} /> Save Changes</>}
-          </button>
-          {!dirty && <span style={{ fontSize: 11.5, color: t.dim }}>No changes to save yet.</span>}
-        </div>
-      </div>
+        <JsonPreviewSection isDark={isDark} data={requestPreview} description="Only the changed fields and components are sent; the existing bundle is updated, never duplicated." />
+      </RecordFormBody>
 
       {/* Unsaved changes guard */}
       {confirmLeave && (
@@ -494,17 +559,6 @@ export default function BundleEditWorkspace({ isDark, bundleId, onCancel, onSave
           </div>
         </div>
       )}
-    </PageShell>
-  );
-}
-
-function EditField({ label, value, onChange, t, mono, type }: {
-  label: string; value: string; onChange: (v: string) => void; t: ReturnType<typeof tokens>; mono?: boolean; type?: string;
-}) {
-  return (
-    <label style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-      <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim }}>{label}</span>
-      <input value={value} onChange={e => onChange(e.target.value)} type={type ?? "text"} style={{ ...inputStyle(t), fontFamily: mono ? "ui-monospace, monospace" : "inherit" }} />
-    </label>
+    </RecordFormShell>
   );
 }

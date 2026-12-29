@@ -1,15 +1,17 @@
 "use client";
 
-import { useState, useRef, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { loadSession } from "@/lib/auth/session";
-import { toCreatedSalesforceRecord } from "@/lib/salesforce/recordUrl";
+import { toCreatedSalesforceRecord, buildSalesforceRecordUrl } from "@/lib/salesforce/recordUrl";
+import { RecordPreviewScreen, RecordSuccessScreen, reviewFields } from "@/components/forms/RecordReview";
 import { useSalesforceSuccess } from "@/components/notifications/SalesforceSuccessContext";
 import type { CatalogProduct } from "@/lib/quotes/types";
 import type { ProductValidationCandidate } from "@/lib/attributes/types";
-import PromptGuide from "@/components/ai/PromptGuide";
 import { promptGuideConfig } from "@/lib/ai/promptGuideConfig";
+import { sellingModelTypeOf } from "@/lib/attributes/sellingModelFromPrompt";
 import { Z } from "@/lib/ui/overlay";
+import { RecordAiPrompt, RecordNotice } from "@/components/forms/RecordForm";
 
 /* ─────────────────────────────────────────────────────────────────────────────
  * Types
@@ -23,6 +25,8 @@ interface ParsedAttribute {
   description: string;
   values: string[];
   defaultValue: string | null;
+  /** The prompt says this attribute affects the price (saved as IsPriceImpacting). */
+  priceImpacting?: boolean;
 }
 
 interface SkippedField {
@@ -164,8 +168,7 @@ const DT_CONFIG: Record<string, { color: string; bg: string }> = {
  * ─────────────────────────────────────────────────────────────────────────── */
 function generateBatchPayloads(d: ParsedRCAData): unknown[] {
   const catalogName = d.productFamily ? `${d.productFamily} Catalog` : `${d.classificationName} Catalog`;
-  const smType = d.sellingModel.startsWith("Evergreen") ? "Evergreen"
-    : d.sellingModel.startsWith("Term") ? "TermDefined" : "OneTime";
+  const smType = sellingModelTypeOf(d.sellingModel);
   const picklistAttrs = d.attributes.filter(a => a.dataType === "Picklist" || a.values.length > 0);
 
   return [
@@ -305,6 +308,8 @@ function generateBatchPayloads(d: ParsedRCAData): unknown[] {
         { sObjectType: "ProductCategoryProduct", op: "findOrCreate",
           record: { "[Product2FK]": `REF:Product2[ProductCode='${d.productCode}']`,
                     ProductCategoryId: `REF:ProductCategory[Name='${d.categoryName}']` } },
+        // Only the selling model the prompt named; none named → no selling model, option or price book entry.
+        ...(!d.sellingModel ? [] : [
         { sObjectType: "ProductSellingModel", op: "findOrCreate", searchOn: ["Name"],
           record: { Name: d.sellingModel, SellingModelType: smType, Status: "Active" } },
         { sObjectType: "ProductSellingModelOption", op: "findOrCreate",
@@ -316,6 +321,7 @@ function generateBatchPayloads(d: ParsedRCAData): unknown[] {
                     Pricebook2Id: "REF:Pricebook2[IsStandard=true]",
                     UnitPrice: 0, IsActive: d.isActive },
           note: "Standard Pricebook at $0 — required for RCA commercial enablement" },
+        ]),
       ],
     },
   ];
@@ -376,7 +382,7 @@ function ProductContextCard({ data, isDark }: { data: ParsedRCAData; isDark: boo
     { label: "Product Code",    value: data.productCode },
     { label: "Product Family",  value: data.productFamily },
     { label: "Product Type",    value: data.productType },
-    { label: "Selling Model",   value: data.sellingModel },
+    { label: "Selling Model",   value: data.sellingModel || "Not in prompt (none added)" },
     { label: "Classification",  value: data.classificationName },
     { label: "Category",        value: data.categoryName },
     { label: "Unit Of Measure", value: data.unitOfMeasure },
@@ -553,6 +559,12 @@ function AttributeCard({ attr, idx, isDark }: { attr: ParsedAttribute; idx: numb
           <span className="text-[9px] px-1.5 py-0.5 rounded font-medium"
             style={{ background: "rgba(239,68,68,0.1)", color: "#EF4444" }}>
             Required
+          </span>
+        )}
+        {attr.priceImpacting && (
+          <span className="text-[9px] px-1.5 py-0.5 rounded font-medium"
+            style={{ background: "rgba(245,158,11,0.12)", color: isDark ? "#F59E0B" : "#B45309" }}>
+            Affects price
           </span>
         )}
         {attr.defaultValue && (
@@ -1107,10 +1119,12 @@ export default function RCAAttributeStudio({ isDark }: { isDark: boolean }) {
   const [genError, setGenError] = useState<string | null>(null);
   const [showPreview, setShowPreview] = useState(false);
   const [isDeployingAll, setIsDeployingAll] = useState(false);
+  // Core CRM-style flow: studio → Preview Record → Create Record → Record Created.
+  const [view, setView] = useState<"studio" | "preview">("studio");
+  const [deployedCtx, setDeployedCtx] = useState<BatchContext | null>(null);
   const [showGraph, setShowGraph] = useState(false);
   const [attrView, setAttrView]   = useState<"cards" | "table">("cards");
   const [cumulativeHealth, setCumulativeHealth] = useState<StorageHealth>(emptyHealth);
-  const promptRef = useRef<HTMLTextAreaElement>(null);
 
   // Product Existence Validation — gates every batch execution (Section 28).
   const [productValidation, setProductValidation] = useState<ProductValidationState>({ status: "idle" });
@@ -1261,10 +1275,10 @@ export default function RCAAttributeStudio({ isDark }: { isDark: boolean }) {
         });
       }
 
-      // Auto-continue into attribute creation — the user already confirmed
-      // "Yes, Create Product" and should not have to restart the flow.
-      appendLog(`[${new Date().toISOString()}] Continuing — creating attribute for "${product.name}"…`);
-      await handleDeployAll({ productIdOverride: product.id });
+      // Continue straight to the attribute Preview Record — the user confirms "Create Record" there
+      // (the product is now resolved, so the preview's Create runs the same 9-batch deploy).
+      appendLog(`[${new Date().toISOString()}] Continuing — review the attribute for "${product.name}" and click Create Record…`);
+      setView("preview");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Network error creating product";
       setProductValidation({ status: "error", message: msg });
@@ -1334,6 +1348,8 @@ export default function RCAAttributeStudio({ isDark }: { isDark: boolean }) {
     setProductValidation({ status: "idle" });
     setShowProductModal(false);
     setShowProductSearch(false);
+    setDeployedCtx(null);
+    setView("studio");
   };
 
   const handleDeployAll = async (opts?: { productIdOverride?: string }) => {
@@ -1395,6 +1411,7 @@ export default function RCAAttributeStudio({ isDark }: { isDark: boolean }) {
     }
 
     if (allSucceeded) {
+      setDeployedCtx(currentCtx);
       const instanceUrl = loadSession()?.instanceUrl;
       const attributeDefIds = currentCtx.attributeDefIds ?? {};
       const names = Object.keys(attributeDefIds);
@@ -1428,6 +1445,253 @@ export default function RCAAttributeStudio({ isDark }: { isDark: boolean }) {
     { id: "product"    as const, label: "Product",     icon: "package",  count: batchCtx.productId ? 1 : undefined },
     { id: "skipped"    as const, label: "Skipped",     icon: "info",     count: parsedData.skipped?.length ?? 0 },
   ] : [];
+
+  const productSummary = parsedData ? (
+            <>
+              {/* Product Info Card */}
+              <div className="rounded-xl p-3 mb-3"
+                style={{ background: isDark ? "rgba(0,212,255,0.04)" : "rgba(0,212,255,0.03)", border: "1px solid rgba(0,212,255,0.18)", boxShadow: isDark ? "none" : "0 1px 2px rgba(15,35,80,0.06), 0 6px 20px rgba(15,35,80,0.08)" }}>
+                <div className="flex items-center gap-2 mb-2.5">
+                  <span style={{ color: isDark ? ACCENT : "#0098CC" }}><Ic n="package" s={12} /></span>
+                  <span className="text-[10px] font-bold tracking-widest uppercase" style={{ color: isDark ? ACCENT : "#0098CC" }}>Product Details</span>
+                  {batchCtx.productId && (
+                    <span className="ml-auto text-[9px] font-mono px-2 py-0.5 rounded-full"
+                      style={{ background: "rgba(0,212,255,0.1)", color: isDark ? ACCENT : "#0098CC", border: "1px solid rgba(0,212,255,0.22)" }}>
+                      ID: {batchCtx.productId}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-2.5">
+                  {[
+                    { label: "Product Name",     value: parsedData.productName },
+                    { label: "Product Code",     value: parsedData.productCode },
+                    { label: "Family",           value: parsedData.productFamily },
+                    { label: "Type",             value: parsedData.productType },
+                    { label: "Classification",   value: parsedData.classificationName + (batchCtx.classificationId ? ` (${batchCtx.classificationId.slice(-6)})` : "") },
+                    { label: "Category",         value: parsedData.categoryName + (batchCtx.categoryId ? ` (${batchCtx.categoryId.slice(-6)})` : "") },
+                    { label: "Selling Model",    value: parsedData.sellingModel || "Not in prompt (none added)" },
+                    { label: "Unit of Measure",  value: parsedData.unitOfMeasure },
+                    { label: "Status",           value: parsedData.isActive ? "Active" : "Inactive" },
+                  ].map(f => (
+                    <div key={f.label} className="flex flex-col gap-0.5">
+                      <span className="text-[9px] font-medium tracking-wider uppercase"
+                        style={{ color: isDark ? "rgba(0,212,255,0.4)" : "rgba(15,45,100,0.72)" }}>{f.label}</span>
+                      <span className="text-[11px] font-semibold truncate"
+                        style={{ color: isDark ? "rgba(220,240,230,0.88)" : "#001F5B" }}>{f.value || "—"}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Attribute Mapping Summary */}
+              <div className="rounded-xl overflow-hidden mb-3"
+                style={{ border: isDark ? "1px solid rgba(0,212,255,0.12)" : "1px solid rgba(0,71,171,0.20)", boxShadow: isDark ? "none" : "0 1px 2px rgba(15,35,80,0.06), 0 6px 20px rgba(15,35,80,0.08)" }}>
+                <div className="flex items-center gap-2 px-3 py-2"
+                  style={{ background: isDark ? "rgba(0,212,255,0.05)" : "rgba(0,71,171,0.09)", borderBottom: isDark ? "1px solid rgba(0,212,255,0.1)" : "1px solid rgba(0,71,171,0.16)" }}>
+                  <span className="text-[9px] font-bold tracking-widest uppercase flex-1" style={{ color: isDark ? ACCENT_CYAN : "#0098CC" }}>
+                    Attribute Mapping ({Object.keys(batchCtx.padIds ?? {}).length}/{parsedData.attributes.length} PADs deployed)
+                  </span>
+                </div>
+                <div className="divide-y" style={{ borderColor: isDark ? "rgba(0,212,255,0.07)" : "rgba(0,71,171,0.12)" }}>
+                  {parsedData.attributes.map(attr => {
+                    const padId = batchCtx.padIds?.[attr.name];
+                    const pcaId = batchCtx.pcaIds?.[attr.name];
+                    const rvId  = batchCtx.runtimeValueIds?.[attr.name];
+                    const dt    = DT_CONFIG[attr.dataType] ?? DT_CONFIG.Text;
+                    return (
+                      <div key={attr.name} className="flex items-center gap-2 px-3 py-2">
+                        <span className="text-[10px] font-semibold flex-1 truncate"
+                          style={{ color: isDark ? "rgba(220,240,230,0.85)" : "#001F5B" }}>{attr.name}</span>
+                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full shrink-0"
+                          style={{ background: dt.bg, color: dt.color, border: `1px solid ${dt.color}35` }}>
+                          {attr.dataType}
+                        </span>
+                        {padId ? (
+                          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded shrink-0"
+                            style={{ background: "rgba(0,212,255,0.08)", color: isDark ? ACCENT : "#0098CC", border: "1px solid rgba(0,212,255,0.2)" }}>
+                            PAD ✓
+                          </span>
+                        ) : (
+                          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded shrink-0"
+                            style={{ background: "rgba(255,64,102,0.07)", color: "#FF6080", border: "1px solid rgba(255,64,102,0.2)" }}>
+                            PAD —
+                          </span>
+                        )}
+                        {pcaId && (
+                          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded shrink-0"
+                            style={{ background: "rgba(0,212,255,0.08)", color: isDark ? ACCENT_CYAN : "#0098CC", border: "1px solid rgba(0,212,255,0.18)" }}>
+                            PCA ✓
+                          </span>
+                        )}
+                        {rvId && (
+                          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded shrink-0"
+                            style={{ background: "rgba(167,139,250,0.1)", color: "#A78BFA", border: "1px solid rgba(167,139,250,0.25)" }}>
+                            Val ✓
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Runtime Values Viewer */}
+              {Object.keys(batchCtx.runtimeValueIds ?? {}).length > 0 && (
+                <div className="rounded-xl overflow-hidden mb-3"
+                  style={{ border: "1px solid rgba(167,139,250,0.2)" }}>
+                  <div className="flex items-center gap-2 px-3 py-2"
+                    style={{ background: "rgba(167,139,250,0.05)", borderBottom: "1px solid rgba(167,139,250,0.12)" }}>
+                    <span className="text-[9px] font-bold tracking-widest uppercase" style={{ color: "#A78BFA" }}>
+                      Runtime Attribute Values
+                    </span>
+                    <span className="ml-auto text-[8px] px-2 py-0.5 rounded-full font-mono"
+                      style={{ background: "rgba(167,139,250,0.1)", color: "#A78BFA", border: "1px solid rgba(167,139,250,0.25)" }}>
+                      {Object.keys(batchCtx.runtimeValueIds ?? {}).length} persisted
+                    </span>
+                  </div>
+                  {/* Table header */}
+                  <div className="grid text-[9px] font-semibold tracking-widest uppercase px-3 py-2"
+                    style={{
+                      gridTemplateColumns: "1fr 90px 1fr 130px",
+                      background: isDark ? "rgba(0,0,0,0.3)" : "rgba(240,240,255,0.5)",
+                      borderBottom: "1px solid rgba(167,139,250,0.1)",
+                      color: isDark ? "rgba(167,139,250,0.5)" : "rgba(100,80,200,0.5)",
+                    }}>
+                    <span>Attribute</span><span>Type</span><span>Configured Value</span><span>Record ID</span>
+                  </div>
+                  {parsedData.attributes.map((attr, i) => {
+                    const rvId = batchCtx.runtimeValueIds?.[attr.name];
+                    if (!rvId) return null;
+                    const runtimeValue = attr.defaultValue ?? (attr.values.length > 0 ? attr.values[0] : attr.dataType === "Boolean" ? "false" : "0");
+                    const dt = DT_CONFIG[attr.dataType] ?? DT_CONFIG.Text;
+                    return (
+                      <div key={attr.name}
+                        className="grid items-center px-3 py-2 text-[10px]"
+                        style={{
+                          gridTemplateColumns: "1fr 90px 1fr 130px",
+                          background: i % 2 === 0 ? (isDark ? "rgba(4,10,22,0.4)" : "rgba(218,232,255,0.80)") : "transparent",
+                          borderBottom: "1px solid rgba(167,139,250,0.07)",
+                        }}>
+                        <span className="font-semibold truncate pr-2" style={{ color: isDark ? "rgba(220,240,230,0.85)" : "#001F5B" }}>{attr.name}</span>
+                        <span>
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full"
+                            style={{ background: dt.bg, color: dt.color, border: `1px solid ${dt.color}35` }}>
+                            {attr.dataType}
+                          </span>
+                        </span>
+                        <span className="font-mono" style={{ color: "#A78BFA" }}>{runtimeValue}</span>
+                        <span className="font-mono text-[9px] truncate" style={{ color: isDark ? "rgba(167,139,250,0.55)" : "rgba(100,80,200,0.6)" }}>{rvId}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+            </>
+  ) : null;
+
+  /* ── Record Created ── */
+  if (deployedCtx && parsedData) {
+    const instanceUrl = loadSession()?.instanceUrl;
+    const defIds = deployedCtx.attributeDefIds ?? {};
+    const names = Object.keys(defIds);
+    const single = names.length === 1;
+    const productId = deployedCtx.productId ?? null;
+    return (
+      <div className="flex flex-col h-full min-h-0 overflow-hidden">
+        <RecordSuccessScreen
+          isDark={isDark}
+          objectLabel="Attribute"
+          title={single ? "Attribute Created" : `${names.length || parsedData.attributes.length} Attributes Created`}
+          recordId={single ? defIds[names[0]] : productId}
+          recordName={single ? `${names[0]} · ${parsedData.productName}` : parsedData.productName}
+          message={`All 9 batches completed — attributes are mapped to ${parsedData.productName} in Salesforce.`}
+          salesforceUrl={instanceUrl ? (single ? buildSalesforceRecordUrl(instanceUrl, "AttributeDefinition", defIds[names[0]]) : productId ? buildSalesforceRecordUrl(instanceUrl, "Product2", productId) : null) : null}
+          onCreateAnother={() => { handleReset(); setPrompt(""); }}
+          createAnotherLabel="+ Create More Attributes"
+          onReturn={() => { setDeployedCtx(null); setView("studio"); setActiveTab("product"); }}
+          returnLabel="Back to Attribute Studio"
+        >
+          <div className="flex flex-col">
+            {names.length > 0 && (
+              <div className="rounded-xl p-3 mb-3" style={{ border: "1px solid rgba(0,212,255,0.18)" }}>
+                <span className="block text-[10px] font-bold tracking-widest uppercase mb-2" style={{ color: isDark ? ACCENT : "#0098CC" }}>Attribute Definitions</span>
+                {names.map(n => (
+                  <div key={n} className="flex items-center gap-2 text-[11px] py-0.5" style={{ color: isDark ? "rgba(220,240,230,0.85)" : "#001F5B" }}>
+                    <span style={{ color: ACCENT }}><Ic n="check-circle" s={11} /></span>
+                    <span className="flex-1 truncate">{n}</span>
+                    <span className="font-mono text-[10px]" style={{ opacity: 0.7 }}>{defIds[n]}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {productSummary}
+            <StorageHealthPanel health={cumulativeHealth} isDark={isDark} />
+          </div>
+        </RecordSuccessScreen>
+      </div>
+    );
+  }
+
+  /* ── Preview Record ── */
+  if (view === "preview" && parsedData) {
+    const failedIdx = batchStates.findIndex(b => b.status === "failed");
+    const resolved = isProductResolved(productValidation) ? productValidation : null;
+    const fields = reviewFields([
+      ["Product", resolved ? `${resolved.product.name} (${resolved.status === "found" ? "existing" : resolved.status === "selected" ? "selected existing" : "just created"})` : parsedData.productName],
+      ["Product Code", resolved?.product.productCode ?? parsedData.productCode],
+      ["Family", parsedData.productFamily],
+      ["Type", parsedData.productType],
+      ["Classification", parsedData.classificationName],
+      ["Attribute Category", parsedData.categoryName],
+      ["Selling Model", parsedData.sellingModel || "Not in prompt (none added)"],
+      ["Unit of Measure", parsedData.unitOfMeasure],
+      ["Status", parsedData.isActive ? "Active" : "Inactive"],
+      ["Attributes", `${parsedData.attributes.length}`],
+    ]);
+    fields.push({ label: "Attribute Definitions", span: 2, value: parsedData.attributes.map(a => `${a.name} (${a.dataType}${a.values.length ? `: ${a.values.join(" / ")}` : ""})`).join(" · ") || "—" });
+    return (
+      <div className="flex flex-col h-full min-h-0 overflow-hidden">
+        <RecordPreviewScreen
+          isDark={isDark}
+          objectLabel="Attribute"
+          recordName={`${parsedData.attributes.length} attribute${parsedData.attributes.length === 1 ? "" : "s"} · ${parsedData.productName}`}
+          icon="layers"
+          color="#00D4FF"
+          fields={fields}
+          checks={[
+            resolved
+              ? { ok: true, text: `Product resolved in Salesforce: ${resolved.product.name} (${resolved.product.id}).` }
+              : { ok: false, text: "The product has not been resolved yet — go back and resolve Product Validation first." },
+            { ok: true, icon: "info", text: "Runs the 9 dependency-ordered batches: picklists, values, attribute definitions + category, classification, product mapping (PCA + PAD) and commercial enablement — existing records are reused." },
+            ...((parsedData.skipped?.length ?? 0) > 0 ? [{ ok: false, icon: "info", text: `${parsedData.skipped.length} field(s) rejected by the eligibility filter and not created: ${parsedData.skipped.map(f => f.name).join(", ")}` }] : []),
+            ...(cumulativeHealth.storageWarning ? [{ ok: false, text: "This org has exhausted RCA data storage — clean old test records or use a fresh org." }] : []),
+          ]}
+          saving={isDeployingAll}
+          savingLabel={`Creating… ${completedBatches}/9`}
+          disabled={!resolved}
+          error={!isDeployingAll && failedIdx >= 0 ? `Batch ${failedIdx + 1} (${BATCH_DEFS[failedIdx].name}) failed — deployment stopped. Open the batch below for its logs, then retry or go back.` : undefined}
+          onBack={() => setView("studio")}
+          onCancel={() => setView("studio")}
+          onCreate={() => { void handleDeployAll(); }}
+        >
+          <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))" }}>
+            {parsedData.attributes.map((attr, i) => (
+              <AttributeCard key={attr.name} attr={attr} idx={i} isDark={isDark} />
+            ))}
+          </div>
+          {batchStates.some(b => b.status !== "idle") && (
+            <div className="flex flex-col gap-2">
+              {BATCH_DEFS.map((def, i) => (
+                <BatchRow key={def.id} def={def} state={batchStates[i]} payload={batchPayloads[i]}
+                  isDark={isDark} canExecute={canExecuteBatch(i) && !isDeployingAll} onExecute={() => handleExecuteBatch(i)} />
+              ))}
+            </div>
+          )}
+        </RecordPreviewScreen>
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
@@ -1478,63 +1742,18 @@ export default function RCAAttributeStudio({ isDark }: { isDark: boolean }) {
             </p>
           </div>
 
-          {/* Prompt box */}
-          <div className="rounded-2xl overflow-hidden mb-5"
-            style={{ background: isDark ? "rgba(4,10,22,0.82)" : "rgba(228,238,255,0.95)", border: isDark ? "1px solid rgba(0,212,255,0.18)" : "1px solid rgba(0,112,214,0.15)", boxShadow: isDark ? "0 0 40px rgba(0,212,255,0.05)" : "0 8px 32px rgba(0,112,214,0.06)", backdropFilter: "blur(16px)" }}>
-            <div className="px-5 pt-4 pb-1 flex items-center gap-2">
-              <span style={{ color: isDark ? ACCENT : "#0098CC" }}><Ic n="sparkles" s={13} /></span>
-              <span className="text-[11px] font-semibold" style={{ color: isDark ? "rgba(0,212,255,0.8)" : "rgba(0,112,214,0.8)" }}>
-                AI Attribute Requirement Prompt
-              </span>
-            </div>
-            <textarea
-              ref={promptRef}
-              value={prompt}
-              onChange={e => setPrompt(e.target.value)}
-              onKeyDown={e => { if (e.key === "Enter" && e.metaKey) handleGenerate(); }}
-              placeholder={"Describe product attributes and configurable specifications in natural language…\n\nExample: \"Create configurable laptop attributes for RAM 8GB/16GB/32GB, Storage 256GB/512GB, RGB keyboard, WiFi enabled, and weight 1.5kg.\""}
-              rows={8}
-              className="w-full bg-transparent outline-none resize-none text-[13px] px-5 py-3"
-              style={{ color: isDark ? "rgba(200,225,245,0.9)" : "rgba(0,15,45,0.88)", minHeight: 180, scrollbarWidth: "thin" }}
-            />
-            <div className="flex items-center justify-between px-5 py-3"
-              style={{ borderTop: isDark ? "1px solid rgba(0,212,255,0.08)" : "1px solid rgba(0,112,214,0.07)" }}>
-              <span className="text-[10px]" style={{ color: isDark ? "rgba(90,120,160,0.5)" : "rgba(0,31,91,0.58)" }}>
-                ⌘+Enter to generate
-              </span>
-              <motion.button onClick={handleGenerate} disabled={!prompt.trim() || isGenerating}
-                className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-[12px] font-semibold cursor-pointer"
-                style={{
-                  background: prompt.trim() ? `linear-gradient(135deg, ${ACCENT_CYAN} 0%, ${ACCENT} 100%)` : isDark ? "rgba(0,212,255,0.06)" : "rgba(0,112,214,0.05)",
-                  color: prompt.trim() ? "rgba(0,10,20,0.9)" : isDark ? "rgba(0,212,255,0.25)" : "rgba(0,112,214,0.2)",
-                }}
-                whileHover={prompt.trim() ? { scale: 1.04 } : {}}
-                whileTap={prompt.trim() ? { scale: 0.97 } : {}}>
-                {isGenerating ? (
-                  <motion.span animate={{ rotate: 360 }} transition={{ duration: 1, repeat: Infinity, ease: "linear" }}>
-                    <Ic n="loader" s={13} />
-                  </motion.span>
-                ) : (
-                  <Ic n="sparkles" s={13} />
-                )}
-                {isGenerating ? "Analyzing…" : parsedData ? "Regenerate Attributes" : "Generate Attributes"}
-              </motion.button>
-            </div>
-          </div>
-
+          {/* AI Prompt — shared Record Form kit card */}
           <div className="mb-5">
-            <PromptGuide isDark={isDark} config={promptGuideConfig.attribute} onUseExample={setPrompt} />
+            <RecordAiPrompt
+              isDark={isDark} subject="product attributes" rows={8}
+              prompt={prompt} onPromptChange={setPrompt} onGenerate={handleGenerate} generating={isGenerating}
+              generateLabel={parsedData ? "Regenerate Attributes" : "Generate Attributes"}
+              placeholder={"Describe product attributes and configurable specifications in natural language…\n\nExample: \"Create configurable laptop attributes for RAM 8GB/16GB/32GB, Storage 256GB/512GB, RGB keyboard, WiFi enabled, and weight 1.5kg.\""}
+              guide={promptGuideConfig.attribute}
+            >
+              {genError && <RecordNotice isDark={isDark} tone="error">{genError}</RecordNotice>}
+            </RecordAiPrompt>
           </div>
-
-          {/* Error */}
-          {genError && (
-            <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}
-              className="mb-5 px-4 py-3 rounded-xl flex items-start gap-2"
-              style={{ background: "rgba(255,64,102,0.07)", border: "1px solid rgba(255,64,102,0.2)" }}>
-              <span style={{ color: "#FF4066", marginTop: 1 }}><Ic n="alert-circle" s={13} /></span>
-              <span className="text-[12px]" style={{ color: "#FF4066" }}>{genError}</span>
-            </motion.div>
-          )}
 
           {/* Feature badges */}
           {!parsedData && !isGenerating && (
@@ -1621,7 +1840,7 @@ export default function RCAAttributeStudio({ isDark }: { isDark: boolean }) {
             Preview JSON
           </motion.button>
           <motion.button
-            onClick={() => handleDeployAll()}
+            onClick={() => setView("preview")}
             disabled={isDeployingAll || !isProductResolved(productValidation)}
             title={!isProductResolved(productValidation) ? "Resolve Product Validation above before deploying" : undefined}
             className="flex items-center gap-1 text-[10px] font-semibold px-2.5 py-1.5 rounded-lg cursor-pointer"
@@ -1641,9 +1860,9 @@ export default function RCAAttributeStudio({ isDark }: { isDark: boolean }) {
                 <Ic n="loader" s={10} />
               </motion.span>
             ) : (
-              <Ic n="zap" s={10} />
+              <Ic n="eye" s={10} />
             )}
-            {isDeployingAll ? "Deploying…" : "Deploy to Salesforce"}
+            {isDeployingAll ? "Deploying…" : "Preview Record"}
           </motion.button>
           <motion.button onClick={handleReset}
             className="flex items-center gap-1 text-[10px] px-2.5 py-1.5 rounded-lg cursor-pointer"
@@ -1913,144 +2132,7 @@ export default function RCAAttributeStudio({ isDark }: { isDark: boolean }) {
                 Product Preview &amp; Deployment Summary
               </span>
 
-              {/* Product Info Card */}
-              <div className="rounded-xl p-3 mb-3"
-                style={{ background: isDark ? "rgba(0,212,255,0.04)" : "rgba(0,212,255,0.03)", border: "1px solid rgba(0,212,255,0.18)", boxShadow: isDark ? "none" : "0 1px 2px rgba(15,35,80,0.06), 0 6px 20px rgba(15,35,80,0.08)" }}>
-                <div className="flex items-center gap-2 mb-2.5">
-                  <span style={{ color: isDark ? ACCENT : "#0098CC" }}><Ic n="package" s={12} /></span>
-                  <span className="text-[10px] font-bold tracking-widest uppercase" style={{ color: isDark ? ACCENT : "#0098CC" }}>Product Details</span>
-                  {batchCtx.productId && (
-                    <span className="ml-auto text-[9px] font-mono px-2 py-0.5 rounded-full"
-                      style={{ background: "rgba(0,212,255,0.1)", color: isDark ? ACCENT : "#0098CC", border: "1px solid rgba(0,212,255,0.22)" }}>
-                      ID: {batchCtx.productId}
-                    </span>
-                  )}
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-2.5">
-                  {[
-                    { label: "Product Name",     value: parsedData.productName },
-                    { label: "Product Code",     value: parsedData.productCode },
-                    { label: "Family",           value: parsedData.productFamily },
-                    { label: "Type",             value: parsedData.productType },
-                    { label: "Classification",   value: parsedData.classificationName + (batchCtx.classificationId ? ` (${batchCtx.classificationId.slice(-6)})` : "") },
-                    { label: "Category",         value: parsedData.categoryName + (batchCtx.categoryId ? ` (${batchCtx.categoryId.slice(-6)})` : "") },
-                    { label: "Selling Model",    value: parsedData.sellingModel },
-                    { label: "Unit of Measure",  value: parsedData.unitOfMeasure },
-                    { label: "Status",           value: parsedData.isActive ? "Active" : "Inactive" },
-                  ].map(f => (
-                    <div key={f.label} className="flex flex-col gap-0.5">
-                      <span className="text-[9px] font-medium tracking-wider uppercase"
-                        style={{ color: isDark ? "rgba(0,212,255,0.4)" : "rgba(15,45,100,0.72)" }}>{f.label}</span>
-                      <span className="text-[11px] font-semibold truncate"
-                        style={{ color: isDark ? "rgba(220,240,230,0.88)" : "#001F5B" }}>{f.value || "—"}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Attribute Mapping Summary */}
-              <div className="rounded-xl overflow-hidden mb-3"
-                style={{ border: isDark ? "1px solid rgba(0,212,255,0.12)" : "1px solid rgba(0,71,171,0.20)", boxShadow: isDark ? "none" : "0 1px 2px rgba(15,35,80,0.06), 0 6px 20px rgba(15,35,80,0.08)" }}>
-                <div className="flex items-center gap-2 px-3 py-2"
-                  style={{ background: isDark ? "rgba(0,212,255,0.05)" : "rgba(0,71,171,0.09)", borderBottom: isDark ? "1px solid rgba(0,212,255,0.1)" : "1px solid rgba(0,71,171,0.16)" }}>
-                  <span className="text-[9px] font-bold tracking-widest uppercase flex-1" style={{ color: isDark ? ACCENT_CYAN : "#0098CC" }}>
-                    Attribute Mapping ({Object.keys(batchCtx.padIds ?? {}).length}/{parsedData.attributes.length} PADs deployed)
-                  </span>
-                </div>
-                <div className="divide-y" style={{ borderColor: isDark ? "rgba(0,212,255,0.07)" : "rgba(0,71,171,0.12)" }}>
-                  {parsedData.attributes.map(attr => {
-                    const padId = batchCtx.padIds?.[attr.name];
-                    const pcaId = batchCtx.pcaIds?.[attr.name];
-                    const rvId  = batchCtx.runtimeValueIds?.[attr.name];
-                    const dt    = DT_CONFIG[attr.dataType] ?? DT_CONFIG.Text;
-                    return (
-                      <div key={attr.name} className="flex items-center gap-2 px-3 py-2">
-                        <span className="text-[10px] font-semibold flex-1 truncate"
-                          style={{ color: isDark ? "rgba(220,240,230,0.85)" : "#001F5B" }}>{attr.name}</span>
-                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full shrink-0"
-                          style={{ background: dt.bg, color: dt.color, border: `1px solid ${dt.color}35` }}>
-                          {attr.dataType}
-                        </span>
-                        {padId ? (
-                          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded shrink-0"
-                            style={{ background: "rgba(0,212,255,0.08)", color: isDark ? ACCENT : "#0098CC", border: "1px solid rgba(0,212,255,0.2)" }}>
-                            PAD ✓
-                          </span>
-                        ) : (
-                          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded shrink-0"
-                            style={{ background: "rgba(255,64,102,0.07)", color: "#FF6080", border: "1px solid rgba(255,64,102,0.2)" }}>
-                            PAD —
-                          </span>
-                        )}
-                        {pcaId && (
-                          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded shrink-0"
-                            style={{ background: "rgba(0,212,255,0.08)", color: isDark ? ACCENT_CYAN : "#0098CC", border: "1px solid rgba(0,212,255,0.18)" }}>
-                            PCA ✓
-                          </span>
-                        )}
-                        {rvId && (
-                          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded shrink-0"
-                            style={{ background: "rgba(167,139,250,0.1)", color: "#A78BFA", border: "1px solid rgba(167,139,250,0.25)" }}>
-                            Val ✓
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Runtime Values Viewer */}
-              {Object.keys(batchCtx.runtimeValueIds ?? {}).length > 0 && (
-                <div className="rounded-xl overflow-hidden mb-3"
-                  style={{ border: "1px solid rgba(167,139,250,0.2)" }}>
-                  <div className="flex items-center gap-2 px-3 py-2"
-                    style={{ background: "rgba(167,139,250,0.05)", borderBottom: "1px solid rgba(167,139,250,0.12)" }}>
-                    <span className="text-[9px] font-bold tracking-widest uppercase" style={{ color: "#A78BFA" }}>
-                      Runtime Attribute Values
-                    </span>
-                    <span className="ml-auto text-[8px] px-2 py-0.5 rounded-full font-mono"
-                      style={{ background: "rgba(167,139,250,0.1)", color: "#A78BFA", border: "1px solid rgba(167,139,250,0.25)" }}>
-                      {Object.keys(batchCtx.runtimeValueIds ?? {}).length} persisted
-                    </span>
-                  </div>
-                  {/* Table header */}
-                  <div className="grid text-[9px] font-semibold tracking-widest uppercase px-3 py-2"
-                    style={{
-                      gridTemplateColumns: "1fr 90px 1fr 130px",
-                      background: isDark ? "rgba(0,0,0,0.3)" : "rgba(240,240,255,0.5)",
-                      borderBottom: "1px solid rgba(167,139,250,0.1)",
-                      color: isDark ? "rgba(167,139,250,0.5)" : "rgba(100,80,200,0.5)",
-                    }}>
-                    <span>Attribute</span><span>Type</span><span>Configured Value</span><span>Record ID</span>
-                  </div>
-                  {parsedData.attributes.map((attr, i) => {
-                    const rvId = batchCtx.runtimeValueIds?.[attr.name];
-                    if (!rvId) return null;
-                    const runtimeValue = attr.defaultValue ?? (attr.values.length > 0 ? attr.values[0] : attr.dataType === "Boolean" ? "false" : "0");
-                    const dt = DT_CONFIG[attr.dataType] ?? DT_CONFIG.Text;
-                    return (
-                      <div key={attr.name}
-                        className="grid items-center px-3 py-2 text-[10px]"
-                        style={{
-                          gridTemplateColumns: "1fr 90px 1fr 130px",
-                          background: i % 2 === 0 ? (isDark ? "rgba(4,10,22,0.4)" : "rgba(218,232,255,0.80)") : "transparent",
-                          borderBottom: "1px solid rgba(167,139,250,0.07)",
-                        }}>
-                        <span className="font-semibold truncate pr-2" style={{ color: isDark ? "rgba(220,240,230,0.85)" : "#001F5B" }}>{attr.name}</span>
-                        <span>
-                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full"
-                            style={{ background: dt.bg, color: dt.color, border: `1px solid ${dt.color}35` }}>
-                            {attr.dataType}
-                          </span>
-                        </span>
-                        <span className="font-mono" style={{ color: "#A78BFA" }}>{runtimeValue}</span>
-                        <span className="font-mono text-[9px] truncate" style={{ color: isDark ? "rgba(167,139,250,0.55)" : "rgba(100,80,200,0.6)" }}>{rvId}</span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+              {productSummary}
 
               {/* Empty state */}
               {!batchCtx.productId && (
@@ -2249,7 +2331,7 @@ export default function RCAAttributeStudio({ isDark }: { isDark: boolean }) {
               </div>
               <p className="text-[12.5px] mb-5" style={{ color: isDark ? "rgba(170,190,220,0.82)" : "rgba(0,15,45,0.78)" }}>
                 The product &quot;{parsedData.productName}&quot; does not exist in your Salesforce organization.
-                Would you like to create this product and continue creating the attribute?
+                Would you like to create this product and continue to the attribute preview?
               </p>
               <div className="flex flex-col gap-2">
                 <motion.button onClick={handleCreateProduct}

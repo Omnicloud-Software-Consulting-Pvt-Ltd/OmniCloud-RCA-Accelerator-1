@@ -1,15 +1,16 @@
 "use client";
 
 import { useState } from "react";
-import { tokens, GhostButton, PrimaryButton, Spinner, CodeBlock } from "@/components/data/quotes/shared";
-import { Modal } from "@/components/data/billing/billingUi";
+import { tokens, PrimaryButton, Spinner, CodeBlock } from "@/components/data/quotes/shared";
 import { quoteApiPost, toErrorPanelData } from "@/lib/quotes/client/apiClient";
 import { useNotify } from "@/components/notifications/SalesforceSuccessContext";
 import type { RampCapabilities } from "@/lib/ramp/capabilities";
 import type { ProductFacts, Reason, SellingModelFacts } from "@/lib/ramp/eligibility";
 import type { SalesforceCall } from "@/lib/ramp/types";
-import { Field, Notice, Panel, RecordPicker, SelectIn, SfId, TextIn, useRampGet } from "./rampUi";
+import { Field, Notice, Panel, RecordPicker, SelectIn, SfId, TextIn, sfLink, useRampGet } from "./rampUi";
+import { RecordPreviewScreen, RecordSuccessScreen, reviewFields } from "@/components/forms/RecordReview";
 import RampAiAssist, { uiConflicts, type AiApplyOutcome } from "./RampAiAssist";
+import { JsonPreviewSection } from "@/components/forms/RecordForm";
 import { mergeAiPatch } from "@/lib/ramp/aiSchema";
 import { RAMP_FIELD_HELP as H } from "@/lib/ramp/help";
 import type { RampAiFormResult } from "@/lib/ramp/server/aiForms";
@@ -32,6 +33,8 @@ export default function ProductRampSetup({ isDark, caps, instanceUrl }: { isDark
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<CreateResult | null>(null);
+  /** Record Created screen after a successful create (the Preview Record screen is `confirm`). */
+  const [done, setDone] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const prs = caps?.productRampSegment;
   const trial = form.segmentType === "FreeTrial";
@@ -59,15 +62,72 @@ export default function ProductRampSetup({ isDark, caps, instanceUrl }: { isDark
 
   const create = async () => {
     if (!product) return;
-    setConfirm(false); setBusy(true); setErr(null); setResult(null);
+    setBusy(true); setErr(null); setResult(null);
     try {
       const r = await quoteApiPost<CreateResult>("Create Product Ramp Segment", "/api/ramp/product-segments", { confirmed: true, productId: product.id, sellingModelId: form.sellingModelId, segmentType: form.segmentType, trialDuration: trial ? Number(form.trialDuration) : null, durationType: trial ? form.durationType : null });
       setResult(r);
+      if (r.ok) { setConfirm(false); setDone(true); }
       if (r.ok) notify.success(r.reused ? "Existing segment reused" : "Product Ramp Segment created", r.message, { module: "RAMP" });
       detail.reload();
     } catch (e) { setErr(toErrorPanelData(e, "Couldn't create the segment").message); }
     finally { setBusy(false); }
   };
+
+  const requestBody = { confirmed: true, productId: product?.id ?? null, sellingModelId: form.sellingModelId, segmentType: form.segmentType, trialDuration: trial ? Number(form.trialDuration) : null, durationType: trial ? form.durationType : null };
+
+  if (confirm && product) {
+    const model = detail.data?.eligibility.termModels.find(m => m.id === form.sellingModelId);
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Product Ramp Segment"
+        recordName={`${product.name} — ${form.segmentType}`}
+        icon="package"
+        color="#3AABFF"
+        fields={reviewFields([
+          ["Product", product.name],
+          ["Product Id", product.id],
+          ["Selling model (term-defined)", model?.name ?? form.sellingModelId],
+          ["Segment type", form.segmentType],
+          ["Trial duration", trial ? `${form.trialDuration} ${form.durationType}` : undefined],
+          ["Salesforce object", "ProductRampSegment"],
+        ])}
+        checks={[
+          { ok: true, icon: "info", text: <>Inserts one <code>ProductRampSegment</code> for <b>{product.name}</b>. The app re-checks for duplicates right before inserting and reads the record back.</> },
+          { ok: true, text: "Salesforce then reports Product2.CanRamp = true (CanRamp itself isn't writable through the API)." },
+        ]}
+        saving={busy}
+        error={err ?? (result && !result.ok ? result.message : undefined)}
+        onBack={() => setConfirm(false)}
+        onCreate={() => void create()}
+        onCancel={() => setConfirm(false)}
+        createLabel="Create in Salesforce"
+      >
+        {result?.calls.length ? <CodeBlock isDark={isDark} label={`Salesforce requests (${result.calls.length})`} data={result.calls} /> : null}
+        <JsonPreviewSection isDark={isDark} data={{ request: "POST /api/ramp/product-segments", body: requestBody, salesforce: { sobject: "ProductRampSegment" } }} />
+      </RecordPreviewScreen>
+    );
+  }
+
+  if (done && result?.ok) {
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Product Ramp Segment"
+        title={result.reused ? "Existing Segment Reused" : undefined}
+        recordId={result.segmentId}
+        recordName={product?.name ?? null}
+        message={<>{result.message} · CanRamp read back: <b>{String(result.canRamp ?? "unknown")}</b></>}
+        salesforceUrl={sfLink(instanceUrl, result.segmentId)}
+        onCreateAnother={() => { setDone(false); setResult(null); setForm(EMPTY_FORM); }}
+        createAnotherLabel="+ Create Another Segment"
+        onReturn={() => setDone(false)}
+        returnLabel="Back to Product Ramp Setup"
+      >
+        {result.calls.length ? <CodeBlock isDark={isDark} label={`Salesforce requests (${result.calls.length})`} data={result.calls} /> : null}
+      </RecordSuccessScreen>
+    );
+  }
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -112,7 +172,7 @@ export default function ProductRampSetup({ isDark, caps, instanceUrl }: { isDark
                 {trial && <Field isDark={isDark} label="Duration type" width={140}><SelectIn isDark={isDark} ariaLabel="Duration type" value={form.durationType} onChange={v => setForm({ ...form, durationType: v })} options={(prs?.durationTypes ?? []).map(v => ({ value: v, label: v }))} /></Field>}
               </div>
               {formErrors.length > 0 && <div style={{ fontSize: 12, color: t.dim }}>{formErrors.join(" ")}</div>}
-              <div><PrimaryButton isDark={isDark} label={busy ? "Creating…" : "Create in Salesforce…"} icon="plus" disabled={busy || formErrors.length > 0 || !prs?.available} onClick={() => setConfirm(true)} /></div>
+              <div><PrimaryButton isDark={isDark} label={busy ? "Creating…" : "Preview Record"} icon="eye" disabled={busy || formErrors.length > 0 || !prs?.available} onClick={() => { setErr(null); setResult(null); setConfirm(true); }} /></div>
               {err && <Notice isDark={isDark} tone="error">{err}</Notice>}
               {result && <Notice isDark={isDark} tone={result.ok ? "ok" : "error"}>{result.message}{result.segmentId && <> — <SfId isDark={isDark} id={result.segmentId} instanceUrl={instanceUrl} /></>}{result.ok && <> · CanRamp read back: <b>{String(result.canRamp ?? "unknown")}</b></>}</Notice>}
               {result?.calls.length ? <CodeBlock isDark={isDark} label={`Salesforce requests (${result.calls.length})`} data={result.calls} /> : null}
@@ -120,11 +180,7 @@ export default function ProductRampSetup({ isDark, caps, instanceUrl }: { isDark
           </>
         ))}
 
-      {confirm && product && (
-        <Modal isDark={isDark} title="Create this Product Ramp Segment in Salesforce?" tone="warn" actions={<><GhostButton isDark={isDark} label="Cancel" onClick={() => setConfirm(false)} /><PrimaryButton isDark={isDark} label="Yes, create" icon="plus" onClick={() => void create()} /></>}>
-          <div style={{ fontSize: 13 }}>Inserts one <code>ProductRampSegment</code> for <b>{product.name}</b> ({form.segmentType}{trial ? `, ${form.trialDuration} ${form.durationType}` : ""}). The app re-checks for duplicates right before inserting and reads the record back.</div>
-        </Modal>
-      )}
+      <JsonPreviewSection isDark={isDark} data={{ request: "POST /api/ramp/product-segments", body: requestBody, salesforce: { sobject: "ProductRampSegment" } }} />
     </div>
   );
 }

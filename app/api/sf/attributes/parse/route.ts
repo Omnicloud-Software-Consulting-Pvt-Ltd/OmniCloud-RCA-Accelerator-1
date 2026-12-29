@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 import { SESSION_COOKIE, decodeSession } from "@/lib/salesforce/client";
 import { resolveAnthropicKey } from "@/lib/config";
+import { resolvePromptSellingModel } from "@/lib/attributes/sellingModelFromPrompt";
 
 /* ─────────────────────────────────────────────────────────────────────────────
  * RCA Semantic Parsing System Prompt
@@ -60,9 +61,9 @@ CONFIGURABLE attributes (configurable: true, dataType: "Picklist"):
     → configurable = true
     → required = true
     → values = ["option1", "option2", ...] — list ALL selectable options
-    → defaultValue = null
+    → defaultValue = the option the user names as the default (copied exactly as one of values), otherwise null
 
-INFORMATIONAL attributes (configurable: false, dataType: Number/Boolean/Text):
+INFORMATIONAL attributes (configurable: false, dataType: Number/Boolean/Text/Date/Datetime/Currency/Percent):
   Fixed product specifications set by the manufacturer that the customer cannot change.
 
   Number — fixed measurable specifications:
@@ -74,8 +75,11 @@ INFORMATIONAL attributes (configurable: false, dataType: Number/Boolean/Text):
   Text — freeform informational content:
     Product Description → Text; Marketing Notes → Text
 
+  Date — a fixed calendar date the user gives as a date:
+    Release Date: 2026-01-15 → Date; Warranty Start Date: 2026-12-23 → Date
+
   Rules:
-    → dataType = "Number" | "Boolean" | "Text"
+    → dataType = "Number" | "Boolean" | "Text" | "Date" | "Datetime" | "Currency" | "Percent"
     → configurable = false
     → required = false
     → values = []
@@ -86,7 +90,7 @@ DATATYPE RULES
 ==================================================
 
 Picklist: ONLY for customer-configurable selection. Values CAN be numeric (RAM tiers, screen sizes).
-  → configurable: true, values: ["opt1","opt2"], defaultValue: null
+  → configurable: true, values: ["opt1","opt2"], defaultValue: the stated default option or null
 
 Number: ONLY for single fixed measurable specs with NO customer selection.
   → configurable: false, values: [], defaultValue: "1.5"
@@ -98,6 +102,24 @@ Boolean: ONLY for yes/no feature flags.
 
 Text: ONLY for freeform descriptions, notes, or marketing content.
   → configurable: false, values: [], defaultValue: "the actual text"
+
+Date: ONLY for a single calendar date the user states for the product (or explicitly calls a Date attribute).
+  → configurable: false, values: [], defaultValue: the date as YYYY-MM-DD
+  A date the user asks for as a product attribute is product-experience data — keep it (it is NOT audit metadata).
+
+Datetime: a date with a time of day the user gives (or explicitly calls a Datetime/DateTime attribute).
+  → configurable: false, values: [], defaultValue: ISO 8601 (YYYY-MM-DDTHH:MM:SSZ) or null
+
+Currency: ONLY when the user explicitly asks for a Currency attribute (e.g. "Insured Value as Currency").
+  → configurable: false, values: [], defaultValue: the number or null. It describes the product; it is NOT its price.
+
+Percent: ONLY when the user explicitly asks for a Percent attribute.
+  → configurable: false, values: [], defaultValue: the number without % or null
+
+EXPLICIT DATA TYPE — overrides every rule above: when the user names an attribute AND its data type
+("X as a Datetime", "Y as Currency", "Z as a Percent", "W as a Checkbox"), include that attribute with exactly that
+data type (Checkbox = Boolean). Do not skip it for eligibility reasons and do not change its type. Only fields that are a
+product price / cost / discount (Category 1 below) are still omitted.
 
 ==================================================
 FIELDS TO COMPLETELY OMIT
@@ -141,9 +163,13 @@ ATTRIBUTE ELIGIBILITY — final gate:
 - If not specified, infer productCode from name
 - If not specified, infer productFamily from context
 - If not specified, infer productType as "Goods"
-- Default sellingModel to "One Time" unless specified
+- sellingModel — STRICT. Set it ONLY if the prompt itself says how the product is sold (one time, term based, evergreen/subscription) and copy exactly what it says. Give exactly ONE value, never a list.
+  Allowed values: "One Time", "Term Based - Monthly", "Term Based - Quarterly", "Term Based - Semi-Annual", "Term Based - Yearly", "Evergreen - Monthly", "Evergreen - Quarterly", "Evergreen - Semi-Annual", "Evergreen - Yearly".
+  If the prompt does not name a selling model, output null. NEVER default to "One Time" and NEVER add a second selling model.
 - Group all attributes under a single category unless specified
-- Classification name = productFamily by default`;
+- Classification name = productFamily by default
+- priceImpacting — true ONLY when the prompt says the attribute affects / changes / impacts the price (or is "price impacting");
+  otherwise false. Never infer it from the attribute name.`;
 
 /* ─────────────────────────────────────────────────────────────────────────────
  * Types
@@ -157,6 +183,8 @@ interface ParsedAttribute {
   description: string;
   values: string[];
   defaultValue: string | null;
+  /** True only when the prompt says the attribute affects the price (ProductAttributeDefinition.IsPriceImpacting). */
+  priceImpacting?: boolean;
 }
 
 interface SkippedField {
@@ -234,7 +262,7 @@ function inferDataType(name: string, values: string[], aiDataType: string, aiCon
 
   if (vals.length >= 2 && aiConfigurable !== false) return "Picklist";
 
-  const VALID = new Set(["Boolean","Date","Datetime","Number","Picklist","Text"]);
+  const VALID = new Set(["Boolean","Date","Datetime","Number","Picklist","Text","Currency","Percent"]);
   if (aiDataType && VALID.has(aiDataType)) return aiDataType;
   return "Text";
 }
@@ -255,19 +283,6 @@ function inferFamily(productName: string, prompt: string): string {
   if (text.includes("server") || text.includes("cloud")) return "Cloud Services";
   if (text.includes("software") || text.includes("license")) return "Software";
   return "Electronics";
-}
-
-function normalizeSellingModel(raw: string | undefined): string {
-  if (!raw) return "One Time";
-  const lower = raw.toLowerCase().replace(/-/g, " ");
-  if (lower.includes("evergreen") && lower.includes("monthly")) return "Evergreen - Monthly";
-  if (lower.includes("evergreen") && lower.includes("quarterly")) return "Evergreen - Quarterly";
-  if (lower.includes("evergreen") && lower.includes("yearly")) return "Evergreen - Yearly";
-  if (lower.includes("term") && lower.includes("monthly")) return "Term Based - Monthly";
-  if (lower.includes("term") && lower.includes("quarterly")) return "Term Based - Quarterly";
-  if (lower.includes("term") && lower.includes("yearly")) return "Term Based - Yearly";
-  if (lower.includes("recurring") || lower.includes("subscription")) return "Evergreen - Monthly";
-  return "One Time";
 }
 
 function validateAndNormalize(data: RawParseResult, prompt: string) {
@@ -295,7 +310,8 @@ function validateAndNormalize(data: RawParseResult, prompt: string) {
     description: data.description || `${data.productName} product created via RCA Attribute Studio`,
     isActive: data.isActive !== false,
     unitOfMeasure: data.unitOfMeasure || "Each",
-    sellingModel: normalizeSellingModel(data.sellingModel),
+    // Strict: only the selling model the prompt states ("" = none, so nothing is created). Never a default One Time.
+    sellingModel: resolvePromptSellingModel(prompt, data.sellingModel),
     classificationName: data.classificationName || data.productFamily || "General",
     categoryName: data.categoryName || `${data.productName} Specifications`,
     skipped: [...existingSkipped, ...skippedFromBlacklist],
@@ -306,6 +322,10 @@ function validateAndNormalize(data: RawParseResult, prompt: string) {
 
       let defaultValue = attr.defaultValue != null && attr.defaultValue !== "" ? String(attr.defaultValue) : null;
       if (!isPicklist && !defaultValue && rawValues.length > 0) defaultValue = rawValues[0];
+      // A picklist default is kept only when it is one of the attribute's own values (stored with that value's exact text).
+      const picklistDefault = isPicklist && defaultValue
+        ? rawValues.find(v => v.trim().toLowerCase() === defaultValue!.trim().toLowerCase()) ?? null
+        : null;
 
       return {
         name: attr.name,
@@ -315,7 +335,8 @@ function validateAndNormalize(data: RawParseResult, prompt: string) {
         active: attr.active !== false,
         description: attr.description || `${attr.name} attribute`,
         values: isPicklist ? rawValues : [],
-        defaultValue: isPicklist ? null : defaultValue,
+        defaultValue: isPicklist ? picklistDefault : defaultValue,
+        priceImpacting: attr.priceImpacting === true,
       };
     }),
   };
@@ -371,6 +392,7 @@ For every field, run eligibility check FIRST:
 ALWAYS REJECT: Price/MRP/Cost → PricebookEntry; ERP IDs/Tracking IDs → backend;
 Routing/Dispatch Codes → WMS; Batch Numbers → operational; Warehouse/Shelf/Rack → WMS;
 Firmware/Debug/Engineering/Prototype/Calibration → engineering; Audit fields → logs.
+EXCEPTION: an attribute the user names together with an explicit data type is always included with that type (see EXPLICIT DATA TYPE) unless it is a product price/cost/discount.
 
 Product description:
 ${prompt.trim()}
@@ -384,7 +406,7 @@ Return JSON in this exact format (no markdown, no code fences):
   "description": "string",
   "isActive": true,
   "unitOfMeasure": "Each",
-  "sellingModel": "One Time",
+  "sellingModel": null,
   "classificationName": "string",
   "categoryName": "string",
   "skipped": [
@@ -393,13 +415,14 @@ Return JSON in this exact format (no markdown, no code fences):
   "attributes": [
     {
       "name": "string",
-      "dataType": "Picklist|Text|Number|Boolean|Date",
+      "dataType": "Picklist|Text|Number|Boolean|Date|Datetime|Currency|Percent",
       "configurable": true,
       "required": true,
       "active": true,
       "description": "string",
       "values": ["value1", "value2"],
-      "defaultValue": null
+      "defaultValue": null,
+      "priceImpacting": false
     }
   ]
 }`,

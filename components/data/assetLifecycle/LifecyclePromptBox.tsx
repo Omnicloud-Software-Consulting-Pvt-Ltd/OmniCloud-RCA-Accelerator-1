@@ -8,6 +8,7 @@ import type { AiIssue, AiLifecycleResult, ValueSource } from "@/lib/assetLifecyc
 import type { AssetChange, AssetRow, LifecycleKind } from "@/lib/assetLifecycle/types";
 import { Badge, SECTION_META } from "./lifecycleUi";
 import PromptGuide from "@/components/ai/PromptGuide";
+import { recordFormColors } from "@/components/forms/RecordForm";
 import { assetLifecyclePromptGuides, LIFECYCLE_QUICK_EXAMPLES } from "@/lib/ai/promptGuides/assetLifecycle";
 
 export type LifecycleAiResult = AiLifecycleResult<AssetRow, AssetChange> & { aiConfigured?: boolean };
@@ -33,6 +34,7 @@ export default function LifecyclePromptBox({ isDark, kind, onResult, compact }: 
   isDark: boolean; kind: LifecycleKind | null; onResult: (r: LifecycleAiResult) => void; compact?: boolean;
 }) {
   const t = tokens(isDark);
+  const kit = recordFormColors(isDark);
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ErrorPanelDataLike | null>(null);
@@ -43,10 +45,14 @@ export default function LifecyclePromptBox({ isDark, kind, onResult, compact }: 
     finally { setBusy(false); }
   }
   return (
-    <div style={{ border: `1px solid ${t.accent}40`, borderRadius: 12, padding: 12, background: isDark ? `${t.accent}08` : `${t.accent}07`, display: "flex", flexDirection: "column", gap: 8 }} data-testid="lifecycle-prompt">
-      <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 700, color: t.heading }}>
-        <span style={{ color: t.accent }}><Ic n="sparkles" s={15} /></span> Describe the {kind ? SECTION_META[kind].singular.toLowerCase() : "transaction"} <span style={{ fontWeight: 400, fontSize: 11.5, color: t.dim }}>— optional; the fields below stay editable</span>
+    // Record Form kit "AI Prompt" card (components/forms/RecordForm.tsx RecordAiPrompt look).
+    <div className="rounded-xl" style={{ background: kit.cardBg, border: isDark ? "1px solid rgba(0,212,255,0.18)" : "1px solid rgba(0,71,171,0.22)" }} data-testid="lifecycle-prompt">
+      <div className="rounded-t-xl" style={{ display: "flex", alignItems: "center", gap: 8, padding: "12px 20px", borderBottom: kit.stripBorder, background: kit.stripBg, flexWrap: "wrap" }}>
+        <span style={{ color: "#1E90FF", display: "inline-flex" }}><Ic n="sparkles" s={14} /></span>
+        <span style={{ fontSize: 12, fontWeight: 600, color: kit.sectionLabel }}>AI Prompt</span>
+        <span style={{ fontSize: 10.5, color: kit.dim }}>Describe the {kind ? SECTION_META[kind].singular.toLowerCase() : "transaction"} — or fill the fields below manually</span>
       </div>
+      <div style={{ padding: compact ? 14 : 20, display: "flex", flexDirection: "column", gap: 10 }}>
       <textarea aria-label="Lifecycle request prompt" value={prompt} onChange={e => setPrompt(e.target.value)} rows={compact ? 2 : 3} maxLength={4000} placeholder={EXAMPLES[kind ?? "any"]} style={{ ...inputStyle(t), resize: "vertical", fontFamily: "inherit" }} />
       <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
         <PrimaryButton isDark={isDark} label={busy ? "Reading Salesforce…" : "Parse & preview"} icon="sparkles" disabled={busy || !prompt.trim()} onClick={() => void parse()} />
@@ -66,6 +72,7 @@ export default function LifecyclePromptBox({ isDark, kind, onResult, compact }: 
       )}
       {kind && <PromptGuide isDark={isDark} config={assetLifecyclePromptGuides[kind]} onUseExample={setPrompt} />}
       {error && <ErrorPanel isDark={isDark} error={error} />}
+      </div>
     </div>
   );
 }
@@ -79,7 +86,7 @@ export function PromptResultPanel({ isDark, result, onCandidate, onSwitchKind, o
   const t = tokens(isDark);
   const blocking = result.issues.filter(i => i.status !== "warning");
   return (
-    <div style={{ border: `1px solid ${t.border}`, borderRadius: 12, padding: 12, background: t.surface, display: "flex", flexDirection: "column", gap: 10 }} data-testid="prompt-result">
+    <div style={{ border: recordFormColors(isDark).cardBorder, borderRadius: 12, padding: 16, background: recordFormColors(isDark).cardBg, display: "flex", flexDirection: "column", gap: 10 }} data-testid="prompt-result">
       <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
         <div style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13, fontWeight: 700, color: t.heading }}>
           Extracted from your request

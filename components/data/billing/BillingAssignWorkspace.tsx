@@ -1,9 +1,13 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import { AnimatePresence } from "framer-motion";
 import { Ic } from "@/components/data/dashboardShell";
-import { tokens, inputStyle, PrimaryButton, GhostButton, PageShell, FooterBar, Spinner, ErrorPanel, CodeBlock } from "@/components/data/quotes/shared";
+import { tokens, PrimaryButton, GhostButton, Spinner, ErrorPanel, CodeBlock } from "@/components/data/quotes/shared";
+import {
+  RecordFormShell, RecordFormHeader, RecordFormBody, RecordFormFooter, RecordAiPrompt, RecordNotice, JsonPreviewSection,
+  RecordGhostButton, RecordOutlineButton, RecordPrimaryButton,
+} from "@/components/forms/RecordForm";
 import ReferenceLookup from "@/components/data/shared/ReferenceLookup";
 import { BILLING_SEARCH_ENDPOINT } from "@/components/data/billing/BillingFieldInput";
 import { Panel, StatusPill, Modal, Row } from "@/components/data/billing/billingUi";
@@ -12,8 +16,8 @@ import { quoteApiPost, type ErrorPanelDataLike } from "@/lib/quotes/client/apiCl
 import { toBillingErrorPanel } from "@/lib/billing/client";
 import type { AssignmentAiResult, AssignmentCheck, AssignmentPolicyChain, AssignmentProduct } from "@/lib/billing/server/assignment";
 import { Disclosure, DISCLOSURE_LABELS, WarningsDisclosure } from "@/components/ui/Disclosure";
-import PromptGuide from "@/components/ai/PromptGuide";
 import { billingPromptGuides } from "@/lib/ai/promptGuides/billing";
+import { RecordPreviewScreen, RecordSuccessScreen } from "@/components/forms/RecordReview";
 
 type Ref = { id: string; name: string };
 interface AssignResult { success: true; product: AssignmentProduct; policy: AssignmentPolicyChain; previousPolicy: { id: string; name: string } | null; productUrl: string; policyUrl: string }
@@ -57,6 +61,7 @@ export default function BillingAssignWorkspace({ isDark, initialProductId, initi
   const [notice, setNotice] = useState<string | null>(null);
   const [result, setResult] = useState<AssignResult | null>(null);
   const [showTechnical, setShowTechnical] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
 
   const replacing = !!replace && replace.key === keyOf(product, policy, false);
   const currentKey = keyOf(product, policy, replacing);
@@ -147,7 +152,7 @@ export default function BillingAssignWorkspace({ isDark, initialProductId, initi
       const panel = toBillingErrorPanel(err, "Salesforce didn't assign the Billing Policy");
       setError(panel);
       const raw = panel.raw as { check?: AssignmentCheck } | undefined;
-      if (raw?.check) { setCheck({ key: currentKey, data: raw.check }); if (raw.check.status === "conflict") setModal("conflict"); }
+      if (raw?.check) { setCheck({ key: currentKey, data: raw.check }); if (raw.check.status === "conflict") { setModal("conflict"); setPreviewing(false); } }
     } finally {
       setBusy(null);
     }
@@ -156,15 +161,22 @@ export default function BillingAssignWorkspace({ isDark, initialProductId, initi
   /* ── Success ── */
   if (result) {
     return (
-      <PageShell>
-        <motion.div initial={{ opacity: 0, scale: 0.98 }} animate={{ opacity: 1, scale: 1 }} style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
-          <div style={{ borderRadius: 16, padding: 20, border: "1px solid rgba(0,200,117,0.35)", background: isDark ? "rgba(0,200,117,0.07)" : "rgba(0,200,117,0.06)", display: "flex", alignItems: "center", gap: 10 }}>
-            <span style={{ width: 36, height: 36, borderRadius: 12, display: "flex", alignItems: "center", justifyContent: "center", color: "#00C875", background: "rgba(0,200,117,0.14)", border: "1px solid rgba(0,200,117,0.35)" }}><Ic n="check-circle" s={18} /></span>
-            <div>
-              <div style={{ fontSize: 16, fontWeight: 800, color: t.heading }}>✓ Billing Policy Assigned</div>
-              <div style={{ fontSize: 12, color: t.dim }}>Confirmed by re-reading the product from Salesforce{result.previousPolicy ? ` — replaced "${result.previousPolicy.name}"` : ""}.</div>
-            </div>
-          </div>
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Billing Policy Assignment"
+        title="Billing Policy Assigned"
+        recordId={result.product.id}
+        recordName={`${result.product.name} → ${result.policy.name}`}
+        salesforceUrl={result.productUrl}
+        message={`Confirmed by re-reading the product from Salesforce${result.previousPolicy ? ` — replaced "${result.previousPolicy.name}"` : ""}.`}
+        onCreateAnother={() => { setResult(null); setPreviewing(false); setProduct(null); setPolicy(null); setCheck(null); setReplace(null); setAi(null); setPrompt(""); }}
+        createAnotherLabel="+ Assign Another"
+        onReturn={onCancel}
+        extraActions={<>
+          <GhostButton label="View Product" icon="package" isDark={isDark} onClick={() => onViewProduct(result.product.id)} />
+          <GhostButton label="View Billing Policy" icon="eye" isDark={isDark} onClick={() => onViewPolicy(result.policy.id)} />
+        </>}
+      >
           <Panel isDark={isDark} title="Salesforce relationship" icon="link">
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <Row isDark={isDark} label="Product">{result.product.name}{result.product.code ? ` (${result.product.code})` : ""}</Row>
@@ -175,13 +187,7 @@ export default function BillingAssignWorkspace({ isDark, initialProductId, initi
               <Row isDark={isDark} label="Billing Policy ID"><code>{result.policy.id}</code></Row>
             </div>
           </Panel>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <PrimaryButton label="View Product" icon="package" isDark={isDark} onClick={() => onViewProduct(result.product.id)} />
-            <GhostButton label="View Billing Policy" icon="eye" isDark={isDark} onClick={() => onViewPolicy(result.policy.id)} />
-            <GhostButton label="Assign another" icon="plus" isDark={isDark} onClick={() => { setResult(null); setProduct(null); setPolicy(null); setCheck(null); setReplace(null); setAi(null); setPrompt(""); }} />
-          </div>
-        </motion.div>
-      </PageShell>
+      </RecordSuccessScreen>
     );
   }
 
@@ -190,43 +196,88 @@ export default function BillingAssignWorkspace({ isDark, initialProductId, initi
   const canAssign = !!c && c.status === "ready" && !!product && !!policy && !busy && !checking && (!c.replace || replacing);
   const checkColor = (s: string) => (s === "passed" ? "#00C875" : s === "warning" ? t.warn : t.error);
 
+  /* ── Preview Record ── */
+  if (previewing && c && product && policy && c.status !== "conflict") {
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Billing Policy Assignment"
+        recordName={`${c.product?.name ?? product.name} → ${c.policy?.name ?? policy.name}`}
+        icon="link"
+        fields={[
+          { label: "Product", value: `${c.product?.name ?? product.name}${c.product?.code ? ` (${c.product.code})` : ""}` },
+          { label: "Current Billing Policy", value: current?.name ?? "None" },
+          { label: "New Billing Policy", value: c.policy?.name ?? policy.name },
+          { label: "Default Treatment", value: c.policy?.defaultTreatment?.name ?? "—" },
+          { label: "Treatment Item", value: c.policy?.items.map(i => i.name).join(", ") || "—", span: 2 },
+          ...(c.field ? [{ label: "Salesforce field", value: `Product2.${c.field.name}`, span: 2 as const }] : []),
+        ]}
+        checks={[
+          ...c.checks.map(ch => ({ ok: ch.status === "passed", text: <>{ch.label}{ch.detail ? <span style={{ opacity: 0.75 }}> — {ch.detail}</span> : null}</> })),
+          ...c.blockers.map(b => ({ ok: false, icon: "x", text: b })),
+          ...(c.replace && replacing ? [{ ok: false, icon: "alert", text: `Replaces "${current?.name ?? "—"}" on ${c.product?.name}.` }] : []),
+        ]}
+        checksTitle="VALIDATION CHECKS"
+        saving={busy === "assign"}
+        savingLabel="Assigning…"
+        createLabel={replacing ? "Change Billing Policy" : "Assign Billing Policy"}
+        disabled={!canAssign && busy !== "assign"}
+        error={error ? <><strong>{error.title}:</strong> {error.message}</> : undefined}
+        onBack={() => { setPreviewing(false); setError(null); }}
+        onCancel={onCancel}
+        onCreate={() => { void assign(); }}
+      >
+        {error && <ErrorPanel isDark={isDark} error={error} />}
+        <WarningsDisclosure isDark={isDark} warnings={c.warnings} />
+      </RecordPreviewScreen>
+    );
+  }
+
   const footer = (
-    <FooterBar isDark={isDark}>
-      <GhostButton label="Cancel" icon="x" isDark={isDark} onClick={onCancel} />
-      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-        {checking && <span style={{ fontSize: 12, color: t.accent, display: "inline-flex", gap: 6, alignItems: "center" }}><Spinner isDark={isDark} size={12} /> Checking Salesforce…</span>}
-        <GhostButton label="Edit" icon="edit" isDark={isDark} onClick={() => selectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })} />
-        <GhostButton label="Validate" icon="check-circle" isDark={isDark} disabled={!product || !policy || checking || !!busy} onClick={() => void runCheck(product, policy, replacing)} />
-        <PrimaryButton label={busy === "assign" ? "Assigning…" : replacing ? "Change Billing Policy" : "Assign Billing Policy"} icon="link" isDark={isDark} disabled={!canAssign} onClick={assign} />
-      </div>
-    </FooterBar>
+    <RecordFormFooter
+      isDark={isDark}
+      onCancel={onCancel}
+      note={checking ? <span style={{ color: t.accent, display: "inline-flex", gap: 6, alignItems: "center" }}><Spinner isDark={isDark} size={12} /> Checking Salesforce…</span> : undefined}
+    >
+      <RecordGhostButton isDark={isDark} label="Edit" icon="edit" onClick={() => selectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })} />
+      <RecordOutlineButton isDark={isDark} label="Validate" icon="check-circle" disabled={!product || !policy || checking || !!busy} onClick={() => void runCheck(product, policy, replacing)} />
+      <RecordPrimaryButton isDark={isDark} label={replacing ? "Change Billing Policy" : "Assign Billing Policy"} icon="link" disabled={!canAssign} onClick={() => { setError(null); setPreviewing(true); }} />
+    </RecordFormFooter>
+  );
+
+  const header = (
+    <RecordFormHeader
+      isDark={isDark}
+      icon="link"
+      title="Assign Billing Policy to Product"
+      subtitle={<>Links an existing Product to an existing Billing Policy {c?.field ? <>via <code>Product2.{c.field.name}</code></> : "using the relationship discovered from Salesforce metadata"}. Only the Product&apos;s Billing Policy is updated.</>}
+      onCancel={onCancel}
+      progress={{ filled: (product ? 1 : 0) + (policy ? 1 : 0), total: 2 }}
+    />
   );
 
   return (
-    <PageShell footer={footer}>
-      <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
-        <div>
-          <div style={{ fontSize: 16, fontWeight: 800, color: t.heading, letterSpacing: "-0.02em" }}>Assign Billing Policy to Product</div>
-          <div style={{ fontSize: 11.5, color: t.dim }}>
-            Links an existing Product to an existing Billing Policy {c?.field ? <>via <code>Product2.{c.field.name}</code> (discovered from Salesforce metadata)</> : "using the relationship discovered from Salesforce metadata"}. Nothing is created — only the Product&apos;s Billing Policy is updated.
-          </div>
-        </div>
+    <RecordFormShell header={header} footer={footer}>
+      <RecordFormBody>
 
         {/* ── AI (optional) ── */}
-        <div style={{ borderRadius: 16, padding: 16, border: `1px solid ${t.accent}45`, background: isDark ? "linear-gradient(135deg, rgba(0,212,255,0.08), rgba(30,144,255,0.04))" : "linear-gradient(135deg, rgba(0,152,204,0.07), rgba(9,104,211,0.03))" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, fontWeight: 800, color: t.heading }}>
-            <span style={{ color: t.accent, display: "inline-flex" }}><Ic n="sparkles" s={15} /></span> Assign Billing Policy with AI
-            <span style={{ fontSize: 10.5, fontWeight: 700, color: t.dim, border: `1px solid ${t.border}`, borderRadius: 999, padding: "1px 8px" }}>OPTIONAL</span>
-          </div>
-          <div style={{ fontSize: 12, color: t.dim, margin: "4px 0 10px" }}>Describe what you want to assign. Both records are looked up in Salesforce and the product&apos;s existing Billing Policy is checked — the AI never overwrites an assignment.</div>
-          <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
-            <textarea value={prompt} onChange={e => setPrompt(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void analyze(); }} rows={2}
-              placeholder='e.g. "Assign the Keyboard Monthly Billing Policy to the Keyboard product."' style={{ ...inputStyle(t), flex: "1 1 380px", resize: "vertical", fontSize: 13.5 }} />
-            <PrimaryButton label={busy === "ai" ? "Analyzing…" : "Analyze & Verify"} icon="sparkles" isDark={isDark} disabled={!prompt.trim() || !!busy} onClick={analyze} />
-          </div>
-          {busy === "ai" && <div style={{ marginTop: 10, display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: t.dim }}><Spinner isDark={isDark} size={13} /> Extracting the product and policy, looking both up in Salesforce, checking the existing assignment…</div>}
+        <RecordAiPrompt
+          isDark={isDark}
+          subject="assignment"
+          prompt={prompt}
+          onPromptChange={setPrompt}
+          onGenerate={() => { if (!busy) void analyze(); }}
+          generating={busy === "ai"}
+          generateLabel="Analyze & Verify"
+          rows={2}
+          placeholder='e.g. "Assign the Keyboard Monthly Billing Policy to the Keyboard product."'
+          guide={billingPromptGuides.assignPolicy}
+          status={busy === "ai"
+            ? <span style={{ fontSize: 11, color: t.dim }}>Extracting the product and policy, looking both up in Salesforce, checking the existing assignment…</span>
+            : <span style={{ fontSize: 10.5, color: t.dim }}>Both records are looked up in Salesforce — the AI never overwrites an assignment.</span>}
+        >
           {ai && (
-            <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               {/* Actionable: a product/policy that wasn't found must be fixed before assigning — always visible. */}
               {[ai.product.message, ai.policy.message].filter(Boolean).map((m, i) => (
                 <div key={i} style={{ fontSize: 12, color: t.error, fontWeight: 600 }}>✗ {m}</div>
@@ -246,14 +297,13 @@ export default function BillingAssignWorkspace({ isDark, initialProductId, initi
               <WarningsDisclosure isDark={isDark} warnings={ai.warnings.filter(Boolean)} />
             </div>
           )}
-          <div style={{ marginTop: 10 }}><PromptGuide isDark={isDark} config={billingPromptGuides.assignPolicy} onUseExample={setPrompt} /></div>
-        </div>
+        </RecordAiPrompt>
 
         {error && <ErrorPanel isDark={isDark} error={error} />}
-        {notice && <div style={{ fontSize: 12.5, color: t.body, padding: "8px 12px", borderRadius: 10, border: `1px solid ${t.accent}40`, background: `${t.accent}0c` }}>{notice}</div>}
+        {notice && <RecordNotice isDark={isDark}>{notice}</RecordNotice>}
 
         {/* ── Manual selection (the same request the AI produces) ── */}
-        <div ref={selectionRef} style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 12, scrollMarginTop: 12 }}>
+        <div ref={selectionRef} style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 16, scrollMarginTop: 12 }}>
           <Panel isDark={isDark} title="Product" icon="package">
             <ReferenceLookup isDark={isDark} objectType="Product2" searchEndpoint={BILLING_SEARCH_ENDPOINT} value={product}
               onChange={v => { setProduct(v); setNotice(null); }} placeholder="Search Products by name or product code…" noMatchHint="No matching Product found in Salesforce." />
@@ -327,12 +377,22 @@ export default function BillingAssignWorkspace({ isDark, initialProductId, initi
             {c.blockers.map((b, i) => <div key={i} style={{ marginTop: 8, fontSize: 12.5, color: t.error, fontWeight: 600 }}>✗ {b}</div>)}
             {c.warnings.length > 0 && <div style={{ marginTop: 8 }}><WarningsDisclosure isDark={isDark} warnings={c.warnings} /></div>}
             <div style={{ marginTop: 12 }}>
-              <GhostButton label={showTechnical ? "Hide technical details" : "Show technical details"} icon="terminal" isDark={isDark} onClick={() => setShowTechnical(v => !v)} />
+              <GhostButton label={showTechnical ? "Hide validation details" : "Show validation details"} icon="terminal" isDark={isDark} onClick={() => setShowTechnical(v => !v)} />
               {showTechnical && <div style={{ marginTop: 8 }}><CodeBlock open isDark={isDark} data={{ check: c, ai: ai?.rawAi ?? null }} /></div>}
             </div>
           </Panel>
         )}
-      </div>
+
+        {/* ── JSON Preview — the exact request Assign sends (hidden by default) ── */}
+        <JsonPreviewSection
+          isDark={isDark}
+          data={{
+            request: "POST /api/billing/assignments",
+            body: { productId: product?.id ?? null, policyId: policy?.id ?? null, confirmReplace: replacing, expectedCurrentPolicyId: c?.product?.currentPolicy?.id ?? null },
+          }}
+          description={<>The body Assign Billing Policy sends. Only the Product&apos;s Billing Policy lookup is updated.</>}
+        />
+      </RecordFormBody>
 
       <AnimatePresence>
         {modal === "conflict" && c?.conflict && (
@@ -367,6 +427,6 @@ export default function BillingAssignWorkspace({ isDark, initialProductId, initi
           </Modal>
         )}
       </AnimatePresence>
-    </PageShell>
+    </RecordFormShell>
   );
 }

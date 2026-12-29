@@ -5,6 +5,7 @@ import { BILLING_MODULES, applicableDefaults, getBillingModule } from "@/lib/bil
 import { billingDescribe, getModuleSchema, resolveAllModules } from "@/lib/billing/server/discovery";
 import { resolveReferenceByName, SALESFORCE_ID } from "@/lib/billing/server/lookup";
 import { coerceFieldValue } from "@/lib/billing/server/values";
+import { salesforceTimeZone } from "@/lib/billing/server/timeZone";
 import { parentFlagFor, prepareAndValidate } from "@/lib/billing/server/validate";
 import { loadEditContext, prepareUpdate } from "@/lib/billing/server/edit";
 import type {
@@ -43,7 +44,9 @@ function describeField(f: BillingModuleSchema["fields"][number]): string {
 }
 
 function describeSchema(schema: BillingModuleSchema, heading: string, parentField: string | null): string {
-  const fields = schema.fields.filter(f => f.createable && !f.system && f.name !== parentField);
+  // Modules with a curated form (e.g. Usage Products on Product2) show the AI the same fields the form shows, plus required ones.
+  const allow = getBillingModule(schema.moduleKey)?.formFields;
+  const fields = schema.fields.filter(f => f.createable && !f.system && f.name !== parentField && (!allow || f.required || allow.includes(f.name)));
   return [`${heading} ${schema.sobject} (${schema.label})`, ...fields.map(describeField)].join("\n");
 }
 
@@ -62,6 +65,15 @@ async function collectChildSchemas(client: SalesforceClient, schema: BillingModu
   return out;
 }
 
+/** Module-specific rules (registry `aiHints`) for the root object and every inline child object. */
+function moduleHints(schema: BillingModuleSchema, children: { schema: BillingModuleSchema }[]): string {
+  const hints = [schema, ...children.map(c => c.schema)]
+    .map(sc => ({ sc, h: getBillingModule(sc.moduleKey)?.aiHints }))
+    .filter((x): x is { sc: BillingModuleSchema; h: string } => !!x.h)
+    .map(x => `${x.sc.sobject} (${x.sc.label}):\n${x.h}`);
+  return hints.length ? `MODULE-SPECIFIC RULES:\n${hints.join("\n")}\n\n` : "";
+}
+
 function systemPrompt(schema: BillingModuleSchema, children: Awaited<ReturnType<typeof collectChildSchemas>>, otherModules: string[], todayISO: string): string {
   const childText = children.map(c => describeSchema(c.schema, `CHILD OBJECT (of ${c.parentSobject}; ${c.parentField} is filled automatically — never output it)`, c.parentField)).join("\n\n");
   const linkText = schema.inboundLinks.length
@@ -74,7 +86,7 @@ Today's date is ${todayISO}. Resolve relative dates ("today", "next month") to a
 
 ${DOMAIN_KNOWLEDGE}
 
-THE CONNECTED ORG'S REAL SCHEMA (discovered live from Salesforce Describe — use ONLY these API names):
+${moduleHints(schema, children)}THE CONNECTED ORG'S REAL SCHEMA (discovered live from Salesforce Describe — use ONLY these API names):
 ${describeSchema(schema, "ROOT OBJECT", null)}
 
 ${childText || "(no child objects can be created inline)"}
@@ -154,7 +166,15 @@ type AiRecord = { objectType?: unknown; fields?: unknown; relationships?: unknow
 let keyCounter = 0;
 const newKey = () => `k${Date.now().toString(36)}${(keyCounter++).toString(36)}`;
 
-interface NormalizeStats { fieldsExtracted: number; fieldsDropped: number; refsResolved: number; refsUnresolved: number; idsRejected: number }
+interface NormalizeStats { fieldsExtracted: number; fieldsDropped: number; refsResolved: number; refsUnresolved: number; idsRejected: number; timeZone?: string | null }
+
+export { salesforceTimeZone };
+
+/** Today's date (YYYY-MM-DD) in a time zone; UTC when unknown. */
+export function todayIn(timeZone: string | null): string {
+  if (timeZone) { try { return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); } catch { /* fall through */ } }
+  return new Date().toISOString().slice(0, 10);
+}
 
 async function normalizeRecord(
   client: SalesforceClient, schema: BillingModuleSchema, ai: AiRecord, depth: number,
@@ -162,6 +182,10 @@ async function normalizeRecord(
 ): Promise<BillingDraftRecord> {
   const draft: BillingDraftRecord = { key: newKey(), moduleKey: schema.moduleKey, fields: {}, references: {}, unresolved: {}, children: [] };
   const byName = new Map(schema.fields.map(f => [f.name.toLowerCase(), f]));
+  // The AI sometimes uses the relationship name ("FulfillmentStepDefinition") instead of the lookup field ("FulfillmentStepDefinitionId").
+  for (const f of schema.fields) {
+    if (f.type === "reference" && f.relationshipName && !byName.has(f.relationshipName.toLowerCase())) byName.set(f.relationshipName.toLowerCase(), f);
+  }
   const rawFields = (ai.fields && typeof ai.fields === "object" ? ai.fields : {}) as Record<string, unknown>;
   const rawRels = { ...((ai.relationships && typeof ai.relationships === "object" ? ai.relationships : {}) as Record<string, unknown>) };
 
@@ -170,7 +194,7 @@ async function normalizeRecord(
     if (!field) { warnings.push(`Ignored "${name}" — no such field on ${schema.label} in this org.`); stats.fieldsDropped++; continue; }
     if (field.type === "reference") { rawRels[field.name] = value; continue; }
     if (!field.createable || field.system) { warnings.push(`Ignored ${field.label} — it's read-only in this org.`); stats.fieldsDropped++; continue; }
-    const coerced = coerceFieldValue(field, value);
+    const coerced = coerceFieldValue(field, value, { timeZone: stats.timeZone });
     if (!coerced.ok) { warnings.push(`${schema.label}: ${coerced.reason}`); stats.fieldsDropped++; continue; }
     if (coerced.value !== null) { draft.fields[field.name] = coerced.value; stats.fieldsExtracted++; }
   }
@@ -381,6 +405,42 @@ async function collectUnresolved(client: SalesforceClient, draft: BillingDraftRe
   for (let i = 0; i < draft.children.length; i++) await collectUnresolved(client, draft.children[i], path ? `${path}.${i}` : String(i), out);
 }
 
+/** A record of `sobject` nested (depth-first) under an AI root of another object, or null when the root already is that object. */
+export function liftNestedRoot(ai: AiRecord, sobject: string): AiRecord | null {
+  const isTarget = (r: AiRecord) => typeof r.objectType === "string" && r.objectType.toLowerCase() === sobject.toLowerCase();
+  if (typeof ai.objectType !== "string" || isTarget(ai)) return null;
+  const visit = (records: unknown, depth: number): AiRecord | null => {
+    if (!Array.isArray(records) || depth > 3) return null;
+    for (const r of records as AiRecord[]) {
+      if (!r || typeof r !== "object") continue;
+      if (isTarget(r)) return r;
+      const deeper = visit(r.childRecords, depth + 1);
+      if (deeper) return deeper;
+    }
+    return null;
+  };
+  return visit(ai.childRecords, 0);
+}
+
+/** Registry `aiNameTemplate`: fill an empty Name from resolved lookups (e.g. "P1_Install_Panels_after_P1_Ship_Panel_Kit"). */
+export function applyNameTemplate(schema: BillingModuleSchema, draft: BillingDraftRecord, template: string | undefined, assumptions: string[]): void {
+  if (!template) return;
+  const nameField = schema.fields.find(f => f.isNameField && f.createable) ?? schema.fields.find(f => f.name === "Name" && f.createable);
+  if (!nameField) return;
+  const current = draft.fields[nameField.name];
+  if (typeof current === "string" && current.trim()) return;
+  let missing = false;
+  let name = template.replace(/\{(\w+)\}/g, (_, field: string) => {
+    const ref = draft.references[field];
+    if (!ref?.name) { missing = true; return ""; }
+    return ref.name.trim().replace(/\s+/g, "_");
+  });
+  if (missing) return;
+  if (nameField.length) name = name.slice(0, nameField.length);
+  draft.fields[nameField.name] = name;
+  assumptions.push(`${nameField.label} set to ${name} — no name was given.`);
+}
+
 /**
  * Full analysis pipeline: Intent → Object identification → Field extraction →
  * Relationship resolution (live SOQL, incl. the product's billing chain) → Salesforce-required
@@ -394,13 +454,22 @@ export async function analyzeBillingPrompt(client: SalesforceClient, anthropic: 
   const resolved = await resolveAllModules(client);
   const others = BILLING_MODULES.filter(m => m.key !== moduleKey && resolved.get(m.key)?.createable).map(m => `${resolved.get(m.key)!.sobject} (${m.singular})`);
 
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const timeZone = await salesforceTimeZone(client);
+  const todayISO = todayIn(timeZone);
   const ai = await callClaude(anthropic, systemPrompt(schema, children, others, todayISO), prompt, 4096);
 
   const strings = (v: unknown) => (Array.isArray(v) ? v : []).filter((x): x is string => typeof x === "string");
   const warnings = strings(ai.warnings);
   const assumptions = strings(ai.assumptions);
   const intent = ai.intent === "unsupported" ? "unsupported" as const : "create" as const;
+
+  // The AI occasionally wraps THIS page's record inside another one (e.g. a dependency nested under its step definition).
+  // When the root isn't this object but a nested record is, use that nested record — otherwise the form comes back empty.
+  const lifted = liftNestedRoot(ai as AiRecord, schema.sobject);
+  if (lifted) {
+    Object.assign(ai, { objectType: schema.sobject, fields: lifted.fields, relationships: lifted.relationships, childRecords: lifted.childRecords });
+    assumptions.push(`The AI nested the ${def.singular} inside another record — it was moved back to the top level.`);
+  }
   const objectType = typeof ai.objectType === "string" ? ai.objectType : schema.sobject;
   const confidence = Math.max(0, Math.min(1, typeof ai.confidence === "number" ? ai.confidence : 0.5));
 
@@ -410,7 +479,7 @@ export async function analyzeBillingPrompt(client: SalesforceClient, anthropic: 
     if (match && match.key !== moduleKey) suggestedModuleKey = match.key;
   }
 
-  const stats: NormalizeStats = { fieldsExtracted: 0, fieldsDropped: 0, refsResolved: 0, refsUnresolved: 0, idsRejected: 0 };
+  const stats: NormalizeStats = { fieldsExtracted: 0, fieldsDropped: 0, refsResolved: 0, refsUnresolved: 0, idsRejected: 0, timeZone };
   const draft = await normalizeRecord(client, schema, ai as AiRecord, 0, warnings, stats);
   const links = await normalizeLinks(client, schema, ai.links, warnings);
 
@@ -426,6 +495,7 @@ export async function analyzeBillingPrompt(client: SalesforceClient, anthropic: 
     if (typeof u?.name === "string" && u.name.trim()) warnings.push(`"${u.name}" was mentioned but doesn't map to a ${def.singular} field in this org${typeof u.object === "string" ? ` (${u.object})` : ""}.`);
   }
 
+  applyNameTemplate(schema, draft, def.aiNameTemplate, assumptions);
   await applyDefaultsTree(client, draft, null, assumptions);
   await collectUnresolved(client, draft, "", unresolvedReferences);
   const { result: validation } = await prepareAndValidate(client, draft, links);
@@ -510,7 +580,8 @@ export async function analyzeBillingEdit(client: SalesforceClient, anthropic: An
   const schema = await getModuleSchema(client, moduleKey);
   const def = getBillingModule(moduleKey)!;
   const ctx = await loadEditContext(client, moduleKey, recordId);
-  const ai = await callClaude(anthropic, editSystemPrompt(schema, ctx, new Date().toISOString().slice(0, 10)), prompt, 2048);
+  const timeZone = await salesforceTimeZone(client);
+  const ai = await callClaude(anthropic, editSystemPrompt(schema, ctx, todayIn(timeZone)), prompt, 2048);
 
   const strings = (v: unknown) => (Array.isArray(v) ? v : []).filter((x): x is string => typeof x === "string");
   const warnings = strings(ai.warnings);
@@ -529,7 +600,7 @@ export async function analyzeBillingEdit(client: SalesforceClient, anthropic: An
     if (!f) { warnings.push(`Ignored "${name}": no such field on ${schema.label} in this org.`); dropped++; continue; }
     if (f.type === "reference") { rawRels[f.name] = typeof value === "string" ? { searchName: value } : value; continue; }
     if (ctx.locks[f.name] || !f.updateable) { warnings.push(`${f.label} can't be changed: ${ctx.locks[f.name] ?? "Salesforce doesn't allow updating it."}`); dropped++; continue; }
-    const c = coerceFieldValue(f, value);
+    const c = coerceFieldValue(f, value, { timeZone });
     if (!c.ok) { warnings.push(`${schema.label}: ${c.reason}`); dropped++; continue; }
     draft.fields[f.name] = c.value;
     extracted++;

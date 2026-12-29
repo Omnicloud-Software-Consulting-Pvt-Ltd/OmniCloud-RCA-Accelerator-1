@@ -17,6 +17,7 @@ const WELL_KNOWN_RELATIONSHIP = "ProductRelatedComponent";
 const WELL_KNOWN_GROUP = "ProductComponentGroup";
 
 const bundleDiscoveryCache = createTTLCache<BundleObjectDiscovery>();
+const DESCRIBE_WIDTH = 8;
 
 /**
  * Discover the org's bundle component-relationship / group / group-override
@@ -78,20 +79,30 @@ async function computeBundleObjectDiscovery(client: SalesforceClient): Promise<B
 
   const candidatesDescribed: string[] = [];
   const candidatesFailed: string[] = [];
-  const candidateDescribes = await Promise.all(
-    candidateNames.map(async name => {
-      try {
-        const d = await describeObjectCached(client, name);
-        candidatesDescribed.push(name);
-        return d;
-      } catch (err) {
-        candidatesFailed.push(name);
-        console.error(`[resolveBundleObjectDiscovery] Describe failed for candidate "${name}" (has a field referencing Product2 per Product2.childRelationships):`, err instanceof Error ? err.message : err);
-        return null;
-      }
-    }),
-  );
-  const valid = candidateDescribes.filter((d): d is DescribeResult => d !== null);
+  // A few describes at a time: hundreds of parallel requests make some fail at the network level ("fetch failed"), and a
+  // failed describe of the standard bundle object must never let a different object be chosen in its place.
+  const byName = new Map<string, DescribeResult>();
+  const describeAll = async (names: string[], width: number) => {
+    const failed: string[] = [];
+    for (let i = 0; i < names.length; i += width) {
+      await Promise.all(names.slice(i, i + width).map(async name => {
+        try { byName.set(name, await describeObjectCached(client, name)); } catch { failed.push(name); }
+      }));
+    }
+    return failed;
+  };
+  const firstFailures = await describeAll(candidateNames, DESCRIBE_WIDTH);
+  // One retry, one at a time, for anything that failed.
+  for (const name of await describeAll(firstFailures, 1)) {
+    candidatesFailed.push(name);
+    console.error(`[resolveBundleObjectDiscovery] Describe failed for candidate "${name}" (has a field referencing Product2 per Product2.childRelationships), after a retry.`);
+  }
+  candidatesDescribed.push(...candidateNames.filter(n => byName.has(n)));
+  const valid = candidateNames.map(n => byName.get(n)).filter((d): d is DescribeResult => !!d);
+  // The org has the standard bundle objects but they couldn't be read: stop rather than treat another object as the bundle
+  // structure (e.g. BundleBasedAdjustment, which only holds bundle PRICES) or bundles as plain products.
+  const unreadable = [WELL_KNOWN_RELATIONSHIP, WELL_KNOWN_GROUP].filter(n => candidatesFailed.includes(n));
+  if (unreadable.length) throw new Error(`Salesforce didn't return the description of ${unreadable.join(" and ")} (used for bundle structure). Try again in a moment.`);
 
   // Reference counts come directly from Product2's own relationship
   // metadata (how many DIFFERENT fields on this object point at Product2),
@@ -129,8 +140,8 @@ async function computeBundleObjectDiscovery(client: SalesforceClient): Promise<B
   const groupFields = groupObject
     ? {
         parentProductField: toFieldRef(findReferenceFieldByTargetObject(groupObject, "Product2")),
-        minField: toFieldRef(resolveField(groupObject, "MinValue", /^min(imum)?( components)?$/i) ?? resolveField(groupObject, "MinimumComponents", /^minimum$/i)),
-        maxField: toFieldRef(resolveField(groupObject, "MaxValue", /^max(imum)?( components)?$/i) ?? resolveField(groupObject, "MaximumComponents", /^maximum$/i)),
+        minField: toFieldRef(resolveField(groupObject, "MinValue", /^min(imum)?( number of)?( components)?$/i) ?? resolveField(groupObject, "MinBundleComponents", /^minimum$/i) ?? resolveField(groupObject, "MinimumComponents", /^minimum$/i)),
+        maxField: toFieldRef(resolveField(groupObject, "MaxValue", /^max(imum)?( number of)?( components)?$/i) ?? resolveField(groupObject, "MaxBundleComponents", /^maximum$/i) ?? resolveField(groupObject, "MaximumComponents", /^maximum$/i)),
         nameField: toFieldRef(resolveField(groupObject, "Name", /^(group )?name$/i)),
       }
     : null;
@@ -234,7 +245,11 @@ async function resolveRelationshipFieldMapping(
   const groupField = groupObject ? findReferenceFieldByTargetObject(relationshipObject, groupObject.name) : null;
   const relationshipTypeField =
     resolveField(relationshipObject, "ProductRelationshipTypeId", /^relationship type$/i) ?? null;
+  // ProductRelatedComponent's real flag is DoesBundlePriceIncludeChild ("Bundle Price Includes Child"). Without it every
+  // component read as "included", so the quote line was written IncludedInBundlePrice and priced at 0 even when the
+  // catalog says the component is priced separately.
   const pricingInclusionField =
+    resolveField(relationshipObject, "DoesBundlePriceIncludeChild", /bundle price includes? child/i) ??
     resolveField(relationshipObject, "IsComponentPriceIncluded", /^(is )?(component )?price included/i) ??
     resolveField(relationshipObject, "AssociatedQuoteLinePricing", /associated.*pricing|pricing.*inclusion/i) ??
     null;

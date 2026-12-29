@@ -4,6 +4,7 @@ import type { BrandingConfig, MergeFieldValues } from "@/lib/contracts/types";
 import { substituteMergeFields } from "@/lib/contracts/documents/mergeFields";
 import { parseHtmlToPdfBlocks, type PdfBlock, type PdfTextRun } from "@/lib/contracts/documents/pdfTagConverter";
 import { companyDetailLines, renderFooterElements } from "@/lib/contracts/documents/render";
+import { fontOptionFor, styleFlags } from "@/lib/contracts/documents/fonts";
 
 /**
  * PDF generation via @react-pdf/renderer (§4.3) — NOT an HTML renderer.
@@ -18,18 +19,27 @@ const PAGE_SIZE_MAP: Record<BrandingConfig["pageSize"], "A4" | "LETTER" | "LEGAL
 
 function styles(branding: BrandingConfig) {
   const m = branding.pageMargins;
+  // Heading / paragraph fonts map to the closest built-in PDF font; the chosen style sets weight and slant.
+  const hf = fontOptionFor(branding.headingFont || branding.fontFamily).pdf;
+  const pf = fontOptionFor(branding.paragraphFont || branding.fontFamily).pdf;
+  const hs = styleFlags(branding.headingFontStyle, true);
+  const ps = styleFlags(branding.paragraphFontStyle, false);
+  const heading = { fontFamily: hf, fontWeight: hs.bold ? 700 : 400, fontStyle: hs.italic ? "italic" : "normal", color: branding.primaryColor } as const;
+  const pSp = branding.paragraphSpacing ?? 8;
+  const secSp = branding.sectionSpacing ?? 18;
+  const pad = branding.tableCellPadding ?? 7;
   return StyleSheet.create({
-    page: { paddingTop: m.top, paddingRight: m.right, paddingBottom: m.bottom, paddingLeft: m.left, fontSize: branding.fontSize, lineHeight: branding.lineHeight, color: branding.textColor, backgroundColor: branding.pageBackground },
-    h1: { fontSize: branding.fontSize + 9, fontWeight: 700, marginBottom: 10 },
-    h2: { fontSize: branding.fontSize + 3, fontWeight: 700, marginTop: 14, marginBottom: 6 },
-    h3: { fontSize: branding.fontSize + 1, fontWeight: 700, marginTop: 10, marginBottom: 4 },
-    p: { marginBottom: 8 },
+    page: { paddingTop: m.top, paddingRight: m.right, paddingBottom: m.bottom, paddingLeft: m.left, fontSize: branding.fontSize, lineHeight: branding.lineHeight, color: branding.textColor, backgroundColor: branding.pageBackground, fontFamily: pf, fontWeight: ps.bold ? 700 : 400, fontStyle: ps.italic ? "italic" : "normal" },
+    h1: { ...heading, fontSize: branding.fontSize + 9, marginBottom: pSp + 2 },
+    h2: { ...heading, fontSize: branding.fontSize + 3, marginTop: secSp, marginBottom: pSp, paddingBottom: 3, borderBottomWidth: 0.75, borderBottomColor: "#e3e7ee" },
+    h3: { ...heading, fontSize: branding.fontSize + 1, marginTop: Math.round(secSp * 0.7), marginBottom: Math.round(pSp * 0.75) },
+    p: { marginBottom: pSp },
     listItem: { flexDirection: "row", marginBottom: 4 },
     bullet: { width: 14 },
-    table: { marginBottom: 10, borderWidth: 1, borderColor: "#ccc" },
+    table: { marginTop: 2, marginBottom: pSp + 6, borderWidth: 0.75, borderColor: "#c9d0db" },
     tableRow: { flexDirection: "row" },
-    tableCell: { flex: 1, padding: 5, borderWidth: 0.5, borderColor: "#ccc", fontSize: branding.fontSize - 1 },
-    tableHeaderCell: { flex: 1, padding: 5, borderWidth: 0.5, borderColor: "#ccc", fontSize: branding.fontSize - 1, fontWeight: 700, backgroundColor: "#f2f2f2" },
+    tableCell: { paddingVertical: pad * 0.7, paddingHorizontal: pad, borderWidth: 0.5, borderColor: "#c9d0db", fontSize: branding.fontSize - 1, fontWeight: 400, fontStyle: "normal" },
+    tableHeaderCell: { paddingVertical: pad * 0.7, paddingHorizontal: pad, borderWidth: 0.5, borderColor: "#c9d0db", fontSize: branding.fontSize - 1, fontFamily: hf, fontWeight: 700, fontStyle: "normal", backgroundColor: "#eef1f5" },
     image: { marginBottom: 10, maxWidth: "100%" },
     headerBar: { borderBottomWidth: 2, marginBottom: 16, paddingBottom: 10, flexDirection: "row", alignItems: "center" },
     headerText: { fontSize: 14, fontWeight: 700 },
@@ -76,9 +86,13 @@ function renderBlock(block: PdfBlock, index: number, s: ReturnType<typeof styles
       return React.createElement(
         View, { key, style: s.table },
         block.rows.map((row, ri) => React.createElement(
-          View, { key: `${key}-row-${ri}`, style: s.tableRow },
+          View, { key: `${key}-row-${ri}`, style: s.tableRow, wrap: false },
           row.cells.map((cell, ci) => React.createElement(
-            Text, { key: `${key}-cell-${ri}-${ci}`, style: row.header ? s.tableHeaderCell : s.tableCell }, runsText(cell, `${key}-${ri}-${ci}`),
+            Text, {
+              key: `${key}-cell-${ri}-${ci}`,
+              // Relative column widths (data-w) so long names get room; amounts right-aligned (class="num").
+              style: [row.header ? s.tableHeaderCell : s.tableCell, { flex: block.widths?.[ci] ?? 1, textAlign: row.align?.[ci] === "right" ? "right" : "left" }],
+            }, runsText(cell, `${key}-${ri}-${ci}`),
           )),
         )),
       );
@@ -91,8 +105,21 @@ function renderBlock(block: PdfBlock, index: number, s: ReturnType<typeof styles
   }
 }
 
+/**
+ * The PDF uses the built-in Helvetica/Times/Courier fonts, which only cover the Windows-1252 character set: ₹, ↳ and other
+ * symbols would print as blanks or garbage. Replace them with readable equivalents (PDF only — HTML and DOCX keep them).
+ */
+export function pdfSafeText(html: string): string {
+  return html
+    .replace(/₹\s?/g, "INR ")
+    .replace(/↳\s?/g, "- ")
+    .replace(/[≥]/g, ">=").replace(/[≤]/g, "<=")
+    .replace(/[←-⇿]/g, "->")
+    .replace(/[ ]/g, " ");
+}
+
 export async function renderContractPdf(bodyHtml: string, branding: BrandingConfig, values: MergeFieldValues): Promise<Buffer> {
-  const merged = substituteMergeFields(bodyHtml, values);
+  const merged = pdfSafeText(substituteMergeFields(bodyHtml, values));
   const blocks = parseHtmlToPdfBlocks(merged);
   const s = styles(branding);
   const footerLabels = renderFooterElements(branding);
@@ -110,7 +137,7 @@ export async function renderContractPdf(bodyHtml: string, branding: BrandingConf
     null,
     React.createElement(
       Page,
-      { size: PAGE_SIZE_MAP[branding.pageSize], orientation: branding.orientation, style: [s.page, { fontFamily: branding.font }] },
+      { size: PAGE_SIZE_MAP[branding.pageSize], orientation: branding.orientation, style: s.page },
       React.createElement(View, { style: [s.headerBar, { borderBottomColor: branding.primaryColor, justifyContent: branding.logoPosition === "center" ? "center" : branding.logoPosition === "right" ? "flex-end" : "flex-start" }] }, headerChildren),
       ...blocks.map((b, i) => renderBlock(b, i, s)),
       React.createElement(

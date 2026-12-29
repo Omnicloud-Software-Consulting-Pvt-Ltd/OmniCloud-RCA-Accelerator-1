@@ -2,8 +2,13 @@
 
 import { useState } from "react";
 import { Ic, tokens, inputStyle, formatCurrency, Pill, Spinner, CodeBlock } from "@/components/data/quotes/shared";
-import { displayLineTotal, netUnitPrice } from "@/lib/quotes/pricing/calc";
+import { displayLineTotal, displayUnitPrice, netUnitPrice } from "@/lib/quotes/pricing/calc";
 import type { BundleExpansionDiagnostics, PricingModel, QuoteLineItemDraft } from "@/lib/quotes/types";
+import type { PricingRuleTag } from "@/lib/quotes/server/linePricingInsight";
+
+/** Pricing rules set up per product (15-character Id), and rules that apply to every product. */
+export interface ProductPricingRules { byProduct: Record<string, PricingRuleTag[]>; everyProduct: PricingRuleTag[] }
+const RULE_KIND: Record<PricingRuleTag["kind"], string> = { formula: "Formula", tier: "Tier", volume: "Volume", attribute: "Attribute", bundle: "Bundle" };
 
 interface LineItemTreeProps {
   isDark: boolean;
@@ -15,6 +20,10 @@ interface LineItemTreeProps {
   pendingProductIds?: Set<string>;
   /** Root productId -> the FULL bundle-expansion diagnostics from its /products/configure call — including this org's actual classification (BUNDLE_WITH_COMPONENTS/NOT_A_BUNDLE/QUERY_FAILED/SCHEMA_UNRESOLVED/RELATIONSHIP_MAPPING_FAILED), never just the boolean isBundle. Shown per-row via an expandable disclosure so a genuine bundle that resolved to 0 components is never indistinguishable from a real standalone product. */
   bundleDiagnosticsByProductId?: Map<string, BundleExpansionDiagnostics>;
+  /** Currency to show prices in (the quote/org currency). Defaults to USD. */
+  currency?: string | null;
+  /** Pricing rules for the products on the lines (shown under each line as soon as it's added). */
+  pricingRules?: ProductPricingRules | null;
 }
 
 const CLASSIFICATION_COLOR: Record<BundleExpansionDiagnostics["classification"], "ok" | "warn" | "error"> = {
@@ -56,11 +65,12 @@ function BundleDiagnosticsDisclosure({ isDark, diagnostics }: { isDark: boolean;
   );
 }
 
-function LineItemRow({ isDark, node, depth, pricingModel, onUpdate, onRemove, pending, bundleDiagnostics }: {
+function LineItemRow({ isDark, node, depth, pricingModel, onUpdate, onRemove, pending, bundleDiagnostics, currency, pricingRules }: {
   isDark: boolean; node: QuoteLineItemDraft; depth: number; pricingModel: PricingModel;
   onUpdate: LineItemTreeProps["onUpdate"]; onRemove: LineItemTreeProps["onRemove"]; pending?: boolean;
-  bundleDiagnostics?: BundleExpansionDiagnostics;
+  bundleDiagnostics?: BundleExpansionDiagnostics; currency?: string | null; pricingRules?: ProductPricingRules | null;
 }) {
+  const rules = node.pricingInclusion || !pricingRules ? [] : [...(pricingRules.byProduct[node.productId.slice(0, 15)] ?? []), ...pricingRules.everyProduct];
   const t = tokens(isDark);
   const total = displayLineTotal(node);
   const manualPricing = pricingModel === "ManualPricing";
@@ -114,7 +124,7 @@ function LineItemRow({ isDark, node, depth, pricingModel, onUpdate, onRemove, pe
         )}
 
         <div style={{ minWidth: 90, textAlign: "right", fontSize: 13, fontWeight: 700, color: node.pricingInclusion ? t.dim : t.heading }}>
-          {node.pricingInclusion ? "—" : formatCurrency(total)}
+          {node.pricingInclusion ? "—" : formatCurrency(total, currency)}
         </div>
 
         <button
@@ -126,14 +136,33 @@ function LineItemRow({ isDark, node, depth, pricingModel, onUpdate, onRemove, pe
         </button>
       </div>
 
+      {node.attributePrice && (
+        <div style={{ marginLeft: depth * 20 + 34, marginTop: -2, marginBottom: 6, fontSize: 11.5, color: t.body, display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+          <Ic n="sliders" s={11} />
+          <span>Attribute-based price: list {formatCurrency(node.attributePrice.listPrice, currency)}</span>
+          {node.attributePrice.adjustments.map((a, i) => <span key={i} style={{ color: t.dim }}>· {a}</span>)}
+          <span style={{ fontWeight: 700, color: t.heading }}>= {formatCurrency(node.attributePrice.unitPrice, currency)} per unit</span>
+          <span style={{ color: t.dim }}>({node.attributePrice.source})</span>
+        </div>
+      )}
+
       {!manualPricing && (
         <div style={{ marginLeft: depth * 20 + 34, marginTop: -4, marginBottom: 6, fontSize: 10.5, color: t.dim }}>
-          Net unit price: {formatCurrency(netUnitPrice(node.unitPrice, node.discountPercent))} (computed by Salesforce repricing after save)
+          Net unit price: {formatCurrency(netUnitPrice(displayUnitPrice(node), node.discountPercent), currency)} ({node.attributePrice ? "attribute-based price; saved by the pricing procedure when the quote is created" : rules.length ? "before the pricing rules below" : "computed by Salesforce repricing after save"})
+        </div>
+      )}
+
+      {rules.length > 0 && (
+        <div style={{ marginLeft: depth * 20 + 34, marginTop: -2, marginBottom: 6, fontSize: 11, color: t.body, display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+          <Ic n="dollar-sign" s={11} />
+          <span>Pricing rules for this product:</span>
+          {rules.map(r => <Pill key={r.kind + r.label} label={`${RULE_KIND[r.kind]}: ${r.label}`} color={r.kind === "formula" ? "#1E90FF" : t.accentCyan} isDark={isDark} />)}
+          <span style={{ color: t.dim }}>Salesforce applies them when you save; the saved price shows under the line on the quote.</span>
         </div>
       )}
 
       {node.children.map(child => (
-        <LineItemRow key={child.draftId} isDark={isDark} node={child} depth={depth + 1} pricingModel={pricingModel} onUpdate={onUpdate} onRemove={onRemove} />
+        <LineItemRow key={child.draftId} isDark={isDark} node={child} depth={depth + 1} pricingModel={pricingModel} onUpdate={onUpdate} onRemove={onRemove} currency={currency} pricingRules={pricingRules} />
       ))}
     </div>
   );
@@ -153,7 +182,7 @@ function NumberField({ label, value, width, onChange, t }: { label: string; valu
   );
 }
 
-export default function LineItemTree({ isDark, roots, pricingModel, onUpdate, onRemove, pendingProductIds, bundleDiagnosticsByProductId }: LineItemTreeProps) {
+export default function LineItemTree({ isDark, roots, pricingModel, onUpdate, onRemove, pendingProductIds, bundleDiagnosticsByProductId, currency, pricingRules }: LineItemTreeProps) {
   const t = tokens(isDark);
   if (roots.length === 0) {
     return <div style={{ fontSize: 12.5, color: t.dim, padding: "16px 4px" }}>No line items yet — add a product from the catalog above.</div>;
@@ -164,7 +193,7 @@ export default function LineItemTree({ isDark, roots, pricingModel, onUpdate, on
         <LineItemRow
           key={node.draftId} isDark={isDark} node={node} depth={0} pricingModel={pricingModel}
           onUpdate={onUpdate} onRemove={onRemove} pending={pendingProductIds?.has(node.productId)}
-          bundleDiagnostics={bundleDiagnosticsByProductId?.get(node.productId)}
+          bundleDiagnostics={bundleDiagnosticsByProductId?.get(node.productId)} currency={currency} pricingRules={pricingRules}
         />
       ))}
     </div>

@@ -11,6 +11,7 @@ import type { LineFacts, Reason } from "@/lib/ramp/eligibility";
 import type { DealKind, RampDealDraft, RampExecution, RampSchedule } from "@/lib/ramp/types";
 import { SCHEDULE_LABELS, ScheduleEditor, schedulePatchOf, scheduleTouched } from "./RampSchedules";
 import RampAiAssist, { RampHelpPanel, uiConflicts, type AiApplyOutcome } from "./RampAiAssist";
+import { JsonPreviewSection, RecordFormFooter, RecordFormHeader } from "@/components/forms/RecordForm";
 import { mergeAiPatch } from "@/lib/ramp/aiSchema";
 import { RAMP_FIELD_HELP as H } from "@/lib/ramp/help";
 import type { RampAiFormResult } from "@/lib/ramp/server/aiForms";
@@ -18,6 +19,8 @@ import { QuoteOption, quoteLabel } from "./RampQuoteOption";
 import type { QuoteSearchRow } from "@/lib/ramp/server/reads";
 import GroupRampBuilder, { type GroupDiag, type QuoteLinesData } from "./GroupRampBuilder";
 import { ExecutionPanel, Field, Notice, Panel, RecordPicker, SegmentTable, SelectIn, SfId, TextIn, useRampGet } from "./rampUi";
+import { RecordPreviewScreen, reviewFields } from "@/components/forms/RecordReview";
+import { RampBackBar, RampCards, RampViewModal } from "./RampCards";
 
 type Draft = Partial<RampDealDraft> & { kind: DealKind; schedule: RampDealDraft["schedule"] };
 type LineRow = LineFacts & { productName: string | null; segmentName: string | null; eligible: boolean; reasons: Reason[] };
@@ -50,6 +53,7 @@ function DealEditor({ isDark, caps, instanceUrl, initial, onClose }: { isDark: b
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [confirmRun, setConfirmRun] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [execId, setExecId] = useState<string | null>(initial.executionId ?? null);
   const schedules = useRampGet<{ rows: RampSchedule[] }>("Load ramp schedules", "/api/ramp/schedules");
   const qLines = useRampGet<{ rows: LineRow[] } & QuoteLinesData>("Read quote lines", raw.quoteId ? `/api/ramp/lookup?type=quote-lines&quoteId=${encodeURIComponent(raw.quoteId)}` : null);
@@ -104,19 +108,79 @@ function DealEditor({ isDark, caps, instanceUrl, initial, onClose }: { isDark: b
     finally { setBusy(false); }
   };
   const execute = async () => {
-    setConfirmRun(false);
-    const saved = d.id && locked ? d as RampDealDraft : await save();
-    if (!saved) return;
-    try { const r = await quoteApiPost<{ execution: RampExecution }>("Start ramp execution", "/api/ramp/executions", { action: "start", dealId: saved.id, confirmed: true }); setExecId(r.execution.id); }
-    catch (e) { setErr(toErrorPanelData(e, "Couldn't start the execution").message); }
+    setStarting(true); setErr(null);
+    try {
+      const saved = d.id && locked ? d as RampDealDraft : await save();
+      if (!saved) return;
+      try { const r = await quoteApiPost<{ execution: RampExecution }>("Start ramp execution", "/api/ramp/executions", { action: "start", dealId: saved.id, confirmed: true }); setExecId(r.execution.id); setConfirmRun(false); }
+      catch (e) { setErr(toErrorPanelData(e, "Couldn't start the execution").message); }
+    } finally { setStarting(false); }
   };
 
+  // Preview Record → "Execute in Salesforce" starts the checkpointed execution; the Execution panel then shows the
+  // Record Created screen once every step is completed and verified.
+  if (confirmRun) {
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel={d.kind === "group" ? "Group Ramp" : "Ramp Deal"}
+        recordName={d.name || (d.kind === "group" ? "New group ramp deal" : "New ramp deal")}
+        icon={d.kind === "group" ? "layers" : "activity"}
+        color={d.kind === "group" ? "#7C83FF" : "#60B8FF"}
+        fields={reviewFields([
+          ["Deal name", d.name],
+          ["Account", d.accountName],
+          ["Quote", d.quoteName ? `${d.quoteName} (${d.quoteId})` : d.quoteId],
+          [d.kind === "group" ? "Quote line group" : "Quote line", d.kind === "group" ? d.groupName ?? d.groupId : line?.productName ? `${line.productName} (${d.lineId})` : d.lineId],
+          ["Contract start", d.contractStart],
+          ["Contract end", d.contractEnd],
+          ["Period", d.schedule.period],
+          ["Segments", pv.segments.length],
+          ["Uplift method", d.schedule.upliftMethod],
+          ["Period boundary", d.kind === "line" ? d.periodBoundary : undefined],
+        ])}
+        checks={[
+          ...(d.kind === "line"
+            ? [
+                { ok: true, icon: "info", text: `Ramp Deal API splits line ${d.lineId} into ${pv.segments.length} segment lines (Place Sales Transaction commits them).` },
+                { ok: true, icon: "info", text: "Segment quantity / discount / uplift are updated where they differ." },
+              ]
+            : [
+                { ok: true, icon: "info", text: `Group ${d.groupName ?? d.groupId} becomes ramp segment 1 (groupRampAction EditGroup — used only for this conversion).` },
+                { ok: true, icon: "info", text: `Salesforce clones it ${pv.segments.length - 1} time(s) for the next segments, then dates and uplifts (${d.schedule.upliftMethod}) are set per segment.` },
+              ]),
+          { ok: true, text: "The quote is re-priced (pricingPref Force) and every value is read back and verified." },
+          { ok: true, text: "Each step is checkpointed — if anything stops, Resume continues without repeating completed writes." },
+          ...blocked.map(b => ({ ok: false, text: b })),
+        ]}
+        checksTitle={`THIS MODIFIES QUOTE ${d.quoteName ?? d.quoteId ?? ""} IN SALESFORCE`}
+        saving={starting || busy}
+        savingLabel="Starting…"
+        error={err ?? undefined}
+        onBack={() => setConfirmRun(false)}
+        onCreate={() => void execute()}
+        onCancel={() => setConfirmRun(false)}
+        createLabel="Execute in Salesforce"
+        disabled={blocked.length > 0}
+      >
+        <Panel isDark={isDark} title="Segments" icon="calendar"><SegmentTable isDark={isDark} segments={pv.segments} total={pv.previewTotal} groupRamp={d.kind === "group"} /></Panel>
+        <JsonPreviewSection isDark={isDark} data={{
+          save: { request: "POST /api/ramp/deals", body: { deal: { ...d, schedule: { ...d.schedule, name: d.schedule.name || d.name } } } },
+          execute: { request: "POST /api/ramp/executions", body: { action: "start", dealId: d.id ?? "(saved deal id)", confirmed: true } },
+        }} />
+      </RecordPreviewScreen>
+    );
+  }
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <div className="max-w-3xl w-full mx-auto" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <RecordFormHeader isDark={isDark} icon={d.kind === "group" ? "layers" : "activity"} color={d.kind === "group" ? "#7C83FF" : "#60B8FF"}
+        title={d.id ? `${d.kind === "group" ? "Group ramp" : "Ramp deal"} — ${d.name}` : d.kind === "group" ? "New group ramp deal" : "New ramp deal"}
+        subtitle="Saved as an app draft — nothing is written to Salesforce until you confirm Execute" onCancel={() => onClose(!!d.id)} cancelLabel="Back to list"
+        progress={{ filled: [d.name, d.quoteId, d.kind === "group" ? d.groupId : d.lineId, d.contractStart, d.contractEnd].filter(Boolean).length, total: 5 }} />
       {!locked && <RampAiAssist isDark={isDark} form={raw.kind === "group" ? "group-deal" : "deal"} helpKey={raw.kind === "group" ? "groupDeal" : "deal"} title={raw.kind === "group" ? "Configure a Group Ramp Deal" : "Configure a Ramp Deal"}
         context={{ name: raw.name || null, accountId: raw.accountId ?? null, accountName: raw.accountName ?? null, quoteId: raw.quoteId ?? null, quoteName: raw.quoteName ?? null, lineId: raw.lineId ?? null, groupId: raw.groupId ?? null, groupName: raw.groupName ?? null, productName: line?.productName ?? null, scheduleSet: scheduleTouched(raw.schedule) }} onResult={onAi} />}
-      <Panel isDark={isDark} title={d.id ? `${d.kind === "group" ? "Group ramp" : "Ramp deal"} — ${d.name}` : d.kind === "group" ? "New group ramp deal" : "New ramp deal"} icon={d.kind === "group" ? "layers" : "trending-up"}
-        right={<div style={{ display: "flex", gap: 6 }}><GhostButton isDark={isDark} label="Back to list" onClick={() => onClose(!!d.id)} />{!locked && <GhostButton isDark={isDark} label={busy ? "Saving…" : "Save draft"} icon="check" disabled={busy} onClick={() => void save()} />}{!locked && <PrimaryButton isDark={isDark} label="Execute in Salesforce…" icon="zap" disabled={busy || blocked.length > 0} onClick={() => setConfirmRun(true)} />}</div>}>
+      <Panel isDark={isDark} title={d.kind === "group" ? "Deal & Quote Line Group" : "Deal & Quote Line"} icon={d.kind === "group" ? "layers" : "trending-up"}>
         {err && <Notice isDark={isDark} tone="error">{err}</Notice>}
         {locked && <Notice isDark={isDark} tone="info">This deal has an execution — its Salesforce inputs are locked. Resume or retry it below.</Notice>}
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
@@ -165,17 +229,17 @@ function DealEditor({ isDark, caps, instanceUrl, initial, onClose }: { isDark: b
 
       {execId && <Panel isDark={isDark} title="Execution" icon="activity"><ExecutionPanel isDark={isDark} executionId={execId} instanceUrl={instanceUrl} /></Panel>}
 
-      {confirmRun && (
-        <Modal isDark={isDark} title="Write this ramp to Salesforce?" tone="warn" actions={<><GhostButton isDark={isDark} label="Cancel" onClick={() => setConfirmRun(false)} /><PrimaryButton isDark={isDark} label="Yes, execute" icon="zap" onClick={() => void execute()} /></>}>
-          <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13 }}>
-            <div>This modifies quote <b>{d.quoteName}</b> ({d.quoteId}) in Salesforce:</div>
-            {d.kind === "line"
-              ? <ul style={{ margin: 0, paddingLeft: 18 }}><li>Ramp Deal API splits line {d.lineId} into {pv.segments.length} segment lines (Place Sales Transaction commits them).</li><li>Segment quantity / discount / uplift are updated where they differ.</li><li>The quote is re-priced (pricingPref Force) and every value is read back and verified.</li></ul>
-              : <ul style={{ margin: 0, paddingLeft: 18 }}><li>Group {d.groupName} becomes ramp segment 1 (groupRampAction EditGroup — used only for this conversion).</li><li>Salesforce clones it {pv.segments.length - 1} time(s) for the next segments, then dates and uplifts ({d.schedule.upliftMethod}) are set per segment.</li><li>The quote is re-priced (Force) and every value is read back and verified.</li></ul>}
-            <div style={{ color: t.dim }}>Each step is checkpointed — if anything stops, Resume continues without repeating completed writes.</div>
-          </div>
-        </Modal>
-      )}
+      <JsonPreviewSection isDark={isDark} data={{
+        save: { request: "POST /api/ramp/deals", body: { deal: { ...d, schedule: { ...d.schedule, name: d.schedule.name || d.name } } } },
+        execute: { request: "POST /api/ramp/executions", body: { action: "start", dealId: d.id ?? "(saved deal id)", confirmed: true } },
+      }} />
+      <div className="rounded-xl" style={{ overflow: "hidden" }}>
+        <RecordFormFooter isDark={isDark} onCancel={() => onClose(!!d.id)} cancelLabel="Back to list">
+          {!locked && <GhostButton isDark={isDark} label={busy ? "Saving…" : "Save draft"} icon="check" disabled={busy} onClick={() => void save()} />}
+          {!locked && <PrimaryButton isDark={isDark} label="Preview Record" icon="eye" disabled={busy || blocked.length > 0} onClick={() => { setErr(null); setConfirmRun(true); }} />}
+        </RecordFormFooter>
+      </div>
+
     </div>
   );
 }
@@ -190,6 +254,9 @@ export default function RampDeals({ isDark, kind, caps, instanceUrl, draft, onDr
   const [page, setPage] = useState(1);
   const [confirmDelete, setConfirmDelete] = useState<DealRow | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  /** The page opens on its cards (Create / History); History lists every deal with View / Edit / Delete. */
+  const [screen, setScreen] = useState<"cards" | "history">("cards");
+  const [viewing, setViewing] = useState<DealRow | null>(null);
 
   // An AI Builder draft opens straight in the editor (the workspace remounts this page per view, so the initializer sees it).
   const [edit, setEdit] = useState<Draft | null>(() => { if (!draft) return null; const base = blankDeal(kind); return { ...base, ...draft, kind, schedule: { ...base.schedule, ...(draft.schedule ?? {}) } } as Draft; });
@@ -206,23 +273,41 @@ export default function RampDeals({ isDark, kind, caps, instanceUrl, draft, onDr
   if (edit) return <DealEditor key={edit.id ?? "new"} isDark={isDark} caps={caps} instanceUrl={instanceUrl} initial={edit} onClose={() => { setEdit(null); list.reload(); }} />;
 
   const unsupported = kind === "group" ? caps && !caps.groupRamp.available ? caps.groupRamp.reason : null : caps && !caps.lineRamp.available ? caps.lineRamp.reason : null;
+  const noun = kind === "group" ? "Group Ramp Deal" : "Ramp Deal";
+
+  if (screen === "cards") {
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <RampCards isDark={isDark} title={kind === "group" ? "Group Ramp Deals" : "Ramp Deals"}
+          subtitle={kind === "group" ? "Ramp a whole quote line group with Salesforce group ramp segments." : "Split a quote line into yearly ramp segments with Salesforce's Ramp Deal API."}
+          cards={[
+            { id: "create", title: `Create ${noun}`, desc: "AI prompt or form → pick the quote, apply a schedule, preview, save the draft, then execute in Salesforce.", icon: "plus", accent: kind === "group" ? "#7C83FF" : "#60B8FF", workflow: "create" },
+            { id: "history", title: `${noun} History`, desc: "Every saved deal with its execution status — view, edit / open, or delete a draft.", icon: "clock", accent: "#3AABFF", workflow: "history", badge: list.data ? String(list.data.rows.length) : undefined },
+          ]}
+          onLaunch={id => { if (id === "create") setEdit(blankDeal(kind)); else setScreen("history"); }} />
+        {unsupported && <Notice isDark={isDark} tone="warn"><b>Not supported in this org:</b> {unsupported}</Notice>}
+        <RampHelpPanel isDark={isDark} helpKey={kind === "group" ? "groupDeal" : "deal"} />
+      </div>
+    );
+  }
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      <RampHelpPanel isDark={isDark} helpKey={kind === "group" ? "groupDeal" : "deal"} />
+      <RampBackBar isDark={isDark} label={`Back to ${kind === "group" ? "Group Ramp Deals" : "Ramp Deals"}`} onBack={() => setScreen("cards")} />
       {kind === "group"
         ? <Notice isDark={isDark} tone="info">A <b>Group Ramp</b> ramps every line of a quote line group together using Salesforce&apos;s group ramp APIs: the group becomes ramp segment 1 (ramped QuoteLineGroup), and Salesforce clones it for each next segment. Supports monthly / quarterly / yearly / custom segments and Standard or Compound uplift.</Notice>
         : <Notice isDark={isDark} tone="info">A <b>Ramp Deal</b> splits one quote line into yearly segment lines with Salesforce&apos;s Ramp Deal API, then sets each segment&apos;s quantity, discount and uplift and re-prices the quote.</Notice>}
       {unsupported && <Notice isDark={isDark} tone="warn"><b>Not supported in this org:</b> {unsupported}</Notice>}
       {err && <Notice isDark={isDark} tone="error">{err}</Notice>}
-      <Panel isDark={isDark} title={`${kind === "group" ? "Group ramp deals" : "Ramp deals"}${list.data ? ` (${rows.length})` : ""}`} icon={kind === "group" ? "layers" : "trending-up"}
+      <Panel isDark={isDark} title={`${kind === "group" ? "Group ramp deal history" : "Ramp deal history"}${list.data ? ` (${rows.length})` : ""}`} icon={kind === "group" ? "layers" : "trending-up"}
         right={<div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           <input aria-label="Search deals" placeholder="Search…" value={q} onChange={e => { setQ(e.target.value); setPage(1); }} style={{ padding: "6px 10px", borderRadius: 8, border: `1px solid ${t.border}`, background: t.inputBg, color: t.heading, fontSize: 12 }} />
           <SelectIn isDark={isDark} ariaLabel="Filter by status" value={status} placeholder="All statuses" onChange={v => { setStatus(v); setPage(1); }} options={["draft", "pending", "in-progress", "waiting", "completed", "failed", "interrupted"].map(v => ({ value: v, label: v }))} />
-          <PrimaryButton isDark={isDark} label={kind === "group" ? "New group ramp" : "New ramp deal"} icon="plus" onClick={() => setEdit(blankDeal(kind))} />
+          <GhostButton isDark={isDark} label="Refresh" icon="refresh" onClick={list.reload} />
         </div>}>
         {list.loading ? <div style={{ display: "flex", gap: 6, fontSize: 12, color: t.dim }}><Spinner isDark={isDark} size={12} /> Loading…</div>
           : list.error ? <Notice isDark={isDark} tone="error">{list.error}</Notice>
-          : !rows.length ? <EmptyState isDark={isDark} icon={kind === "group" ? "layers" : "trending-up"} title={q || status ? "No deals match" : "No deals yet"} hint={q || status ? "Clear the search or filter." : "Create one, or describe it to the AI Ramp Builder."} />
+          : !rows.length ? <EmptyState isDark={isDark} icon={kind === "group" ? "layers" : "trending-up"} title={q || status ? "No deals match" : "No deals yet"} hint={q || status ? "Clear the search or filter." : "Create one with New ramp deal — its AI prompt can fill the form for you."} />
           : (
             <div style={{ overflowX: "auto" }}>
               <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5, minWidth: 760 }}>
@@ -236,6 +321,7 @@ export default function RampDeals({ isDark, kind, caps, instanceUrl, draft, onDr
                     <td style={{ padding: 6 }}>{r.contractStart} → {r.contractEnd}</td>
                     <td style={{ padding: 6 }}>{r.execution ? <><StatusPill status={r.execution.status} isDark={isDark} />{r.execution.step && r.execution.status !== "completed" && <div style={{ fontSize: 10.5, color: t.dim }}>at: {r.execution.step}</div>}</> : <span style={{ color: t.dim }}>draft</span>}</td>
                     <td style={{ padding: 6, whiteSpace: "nowrap" }}>
+                      <GhostButton isDark={isDark} label="View" icon="eye" onClick={() => setViewing(r)} />{" "}
                       <GhostButton isDark={isDark} label={r.execution ? "Open" : "Edit"} icon="edit" onClick={() => setEdit({ ...r })} />{" "}
                       {!r.execution && <GhostButton isDark={isDark} label="Delete" icon="trash" danger onClick={() => setConfirmDelete(r)} />}
                     </td>
@@ -245,6 +331,18 @@ export default function RampDeals({ isDark, kind, caps, instanceUrl, draft, onDr
             </div>
           )}
       </Panel>
+      {viewing && (
+        <RampViewModal isDark={isDark} title={`${noun} — ${viewing.name}`} onClose={() => setViewing(null)}
+          actions={<GhostButton isDark={isDark} label={viewing.execution ? "Open" : "Edit"} icon="edit" onClick={() => { setEdit({ ...viewing }); setViewing(null); }} />}
+          rows={[
+            ["Account", viewing.accountName], ["Quote", viewing.quoteId ? <SfId isDark={isDark} id={viewing.quoteId} instanceUrl={instanceUrl} /> : null],
+            [kind === "group" ? "Quote line group" : "Product", kind === "group" ? viewing.groupName ?? viewing.groupId : viewing.productName],
+            ["Schedule", `${viewing.schedule.segments} × ${viewing.schedule.period} · ${viewing.schedule.upliftMethod}`],
+            ["Contract", `${viewing.contractStart} → ${viewing.contractEnd}`], ["Base price", viewing.basePrice], ["Base quantity", viewing.baseQuantity],
+            ["Period boundary", kind === "line" ? viewing.periodBoundary : null],
+            ["Status", viewing.execution ? `${viewing.execution.status}${viewing.execution.step && viewing.execution.status !== "completed" ? ` (at: ${viewing.execution.step})` : ""}` : "draft — nothing written to Salesforce yet"],
+          ]} />
+      )}
       {confirmDelete && <Modal isDark={isDark} title="Delete this ramp deal?" tone="warn" actions={<><GhostButton isDark={isDark} label="Cancel" onClick={() => setConfirmDelete(null)} /><PrimaryButton isDark={isDark} label="Delete" icon="trash" onClick={() => void remove(confirmDelete)} /></>}><div>{confirmDelete.name} — the app draft is removed (and recorded in history). Nothing in Salesforce changes.</div></Modal>}
     </div>
   );

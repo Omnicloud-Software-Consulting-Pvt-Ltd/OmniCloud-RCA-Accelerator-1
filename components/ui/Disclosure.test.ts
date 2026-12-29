@@ -123,8 +123,8 @@ test("Billing/Tax record create (Policy, Treatment, Treatment Item, Tax Rate…)
   assert.match(code, /formBlockers\.map/, "form blockers still shown");
   // Analyze & Verify never opens it: no defaultOpen / forced-open state on the disclosure
   assert.doesNotMatch(code, /<Disclosure[^>]*defaultOpen/);
-  // the existing payload toggle is preserved
-  assert.match(code, /Show payload & technical details/);
+  // the request payload lives in the form's JSON Preview (hidden by default, one click to open)
+  assert.match(code, /<JsonPreviewSection[\s\S]*body: \{ draft, links \}/);
 });
 
 test("Billing Edit / Assign, Payments, Credit & Debit Memos, Tax assistant + create: warnings and AI detail behind disclosures, ✗ errors untouched", () => {
@@ -171,7 +171,7 @@ test("no component maps warnings/assumptions straight onto the screen (everythin
 
 test("payloads already behind an explicit toggle open without a second click", () => {
   const gated = src("components/data/billing/BillingCreateWorkspace.tsx");
-  assert.match(gated, /\{showTechnical && \([\s\S]*<CodeBlock open isDark=\{isDark\} data=\{\{ draft/);
+  assert.match(gated, /\{showTechnical\s*\?\s*<CodeBlock open isDark=\{isDark\}/);
   for (const f of ["components/data/billing/BillingOrderSetup.tsx", "components/data/billing/BillingRecordDetail.tsx", "components/data/billing/BillingEditWorkspace.tsx"]) {
     assert.match(src(f), /<CodeBlock open /, f);
   }

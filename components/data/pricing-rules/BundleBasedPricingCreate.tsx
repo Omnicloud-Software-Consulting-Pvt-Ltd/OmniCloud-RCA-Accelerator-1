@@ -9,6 +9,7 @@
  */
 import { useState, type CSSProperties, type ReactNode } from "react";
 import { Ic, tokens, Section, Pill, PrimaryButton, GhostButton, EmptyState, Spinner, formatCurrency } from "./shared";
+import { RecordAiPrompt, RecordSection, RecordGhostButton, JsonPreviewSection } from "@/components/forms/RecordForm";
 import BundleMappingConfigurator, { type BundleAdjustmentOverridesPayload } from "./BundleMappingConfigurator";
 import { ExecutionLogPanel } from "./CreationAuditPanels";
 import { useNotify } from "@/components/notifications/SalesforceSuccessContext";
@@ -20,8 +21,9 @@ import type {
   DiscoveredBundle, ExtractedBundlePricingRequirement, ProcedureStepLite,
 } from "@/lib/pricing-rules/bundle-based/types";
 import type { CreateBundlePricingResult, CreateStreamEvent } from "@/lib/pricing-rules/bundle-based/create/types";
-import type { QuotePricingTestResult } from "@/lib/pricing-rules/bundle-based/create/quotePricingTest";
 import { WarningsDisclosure } from "@/components/ui/Disclosure";
+import { RecordPreviewScreen, RecordSuccessScreen, reviewFields } from "@/components/forms/RecordReview";
+import { salesforceRecordUrl } from "@/lib/salesforce/client/recordLink";
 
 const PIPELINE_STEPS = ["Prompt", "Identify Bundle", "Verify Bundle exists in Salesforce", "Discover Bundle Components", "Validate Prompt Components", "Validate Component Adjustments", "Build Pricing Rules"];
 
@@ -51,10 +53,6 @@ const EXAMPLE_PROMPTS: { label: string; prompt: string }[] = [
 ];
 
 const PROMPT_PLACEHOLDER = "Describe the bundle and bundle-based pricing logic you need in plain English...";
-
-function textareaStyle(t: ReturnType<typeof tokens>): CSSProperties {
-  return { width: "100%", minHeight: 150, padding: "10px 12px", borderRadius: 12, border: `1px solid ${t.inputBorder}`, background: t.inputBg, color: t.heading, fontSize: 13.5, fontFamily: "inherit", resize: "vertical" };
-}
 
 /** Salesforce applies Percentage and Amount bundle adjustments as reductions (confirmed in its Pricing Waterfall). */
 function formatAdjustment(type: "fixed" | "percentage" | "override", amount: number): string {
@@ -253,95 +251,6 @@ function CreationFailurePanel({ isDark, result }: { isDark: boolean; result: Cre
   );
 }
 
-function QuotePricingTest({ isDark, procedureApiName, bundle, expected }: {
-  isDark: boolean; procedureApiName: string; bundle: { id: string; name: string }; expected: NonNullable<CreateBundlePricingResult["adjustmentDecisions"]>;
-}) {
-  const t = tokens(isDark);
-  const [quoteId, setQuoteId] = useState("");
-  const [running, setRunning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [test, setTest] = useState<(QuotePricingTestResult & { createdQuote?: boolean }) | null>(null);
-  const [openLine, setOpenLine] = useState<string | null>(null);
-  const componentIds = [...new Set(expected.map(d => d.componentProductId))];
-
-  async function run(body: Record<string, unknown>) {
-    setRunning(true); setError(null); setTest(null);
-    try {
-      const res = await fetch("/api/pricing-rules/bundle-based/test-quote", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ procedureApiName, ...body }) });
-      const json = await res.json().catch(() => null);
-      if (json && "lines" in json) setTest(json);
-      if (!res.ok) setError(json?.error ?? `Request failed (HTTP ${res.status})`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Network error — could not reach the server.");
-    } finally {
-      setRunning(false);
-    }
-  }
-
-  const cell: CSSProperties = { padding: "6px 10px", fontSize: 12, color: t.body, borderTop: `1px solid ${t.border}`, verticalAlign: "top" };
-  const head: CSSProperties = { textAlign: "left", padding: "6px 10px", fontSize: 10.5, textTransform: "uppercase", color: t.dim };
-  const money = (v: number | null) => (v === null ? "not returned" : formatCurrency(v));
-  return (
-    <Section title="Test on a Quote" icon="zap" isDark={isDark} defaultOpen>
-      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <div style={{ fontSize: 12, color: t.dim }}>
-          Prices a Quote through <strong style={{ color: t.heading }}>{procedureApiName}</strong> and shows Salesforce&apos;s own results and Pricing Waterfall. The Quote&apos;s saved prices aren&apos;t changed.
-        </div>
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-          <PrimaryButton label={running ? "Pricing…" : `Create test Quote for ${bundle.name} & price it`} icon="zap" isDark={isDark} disabled={running || componentIds.length === 0}
-            onClick={() => run({ createTestQuote: { bundleId: bundle.id, bundleName: bundle.name, componentProductIds: componentIds } })} />
-          <input value={quoteId} onChange={e => setQuoteId(e.target.value)} placeholder="…or an existing Quote Id (0Q0…)"
-            style={{ padding: "7px 10px", borderRadius: 10, border: `1px solid ${t.inputBorder}`, background: t.inputBg, color: t.heading, fontSize: 12.5, minWidth: 220 }} />
-          <GhostButton label="Price this Quote" isDark={isDark} disabled={running || !quoteId.trim()} onClick={() => run({ quoteId: quoteId.trim() })} />
-          {running && <Spinner isDark={isDark} />}
-        </div>
-        {error && <div style={{ fontSize: 12.5, color: t.warn }}>{error}</div>}
-        {test && test.lines.length > 0 && (
-          <>
-            <div style={{ overflowX: "auto", border: `1px solid ${t.border}`, borderRadius: 10 }}>
-              <table style={{ width: "100%", borderCollapse: "collapse" }}>
-                <thead><tr style={{ background: t.surfaceAlt }}><th style={head}>Quote line</th><th style={head}>List price</th><th style={head}>Bundle-Based Adjustment</th><th style={head}>Net unit price</th><th style={head} /></tr></thead>
-                <tbody>
-                  {test.lines.map(l => (
-                    <tr key={l.quoteLineId}>
-                      <td style={cell}>{l.productName}<div style={{ color: t.dim, fontSize: 11 }}>{l.role === "bundle" ? "Bundle" : l.role === "component" ? `Component${l.includedInBundlePrice ? " · included in bundle price" : ""}` : "Standalone"}</div></td>
-                      <td style={cell}>{money(l.listPrice)}</td>
-                      <td style={cell}>
-                        {!l.bundleDiscount ? "Step not in waterfall"
-                          : l.bundleDiscount.matched ? l.bundleDiscount.adjustments.map(a => formatEntryAdjustment(String(a.AdjustmentType), Number(a.AdjustmentValue))).join(", ")
-                          : l.role === "bundle" ? "Not applicable to the bundle line" : "No matching entry"}
-                        {l.bundleDiscount?.matched && l.includedInBundlePrice && <div style={{ color: t.dim, fontSize: 11 }}>Matched, but this component&apos;s price is included in the bundle price.</div>}
-                      </td>
-                      <td style={cell}>{money(l.netUnitPrice)}</td>
-                      <td style={cell}><GhostButton label={openLine === l.quoteLineId ? "Hide waterfall" : "Waterfall"} isDark={isDark} disabled={l.waterfall.length === 0} onClick={() => setOpenLine(openLine === l.quoteLineId ? null : l.quoteLineId)} /></td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            {openLine && (() => {
-              const line = test.lines.find(l => l.quoteLineId === openLine)!;
-              return (
-                <div style={{ background: t.surfaceAlt, borderRadius: 10, padding: 12, fontSize: 12, color: t.body }}>
-                  <div style={{ fontWeight: 600, color: t.heading, marginBottom: 6 }}>Pricing Waterfall — {line.productName}</div>
-                  {line.waterfall.map((s, i) => (
-                    <div key={i} style={{ padding: "4px 0", borderTop: i === 0 ? "none" : `1px solid ${t.border}` }}>
-                      <strong>{s.name ?? s.elementType}</strong> ({s.elementType}) → {Object.entries(s.outputs).map(([k, v]) => `${k}: ${v}`).join(", ") || "no outputs"}
-                      {s.adjustments.length > 0 && <div style={{ color: t.dim }}>Adjustment: {s.adjustments.map(a => formatEntryAdjustment(String(a.AdjustmentType), Number(a.AdjustmentValue))).join(", ")}</div>}
-                    </div>
-                  ))}
-                  {line.missing.length > 0 && <div style={{ color: t.warn, marginTop: 4 }}>Salesforce did not return: {line.missing.join(", ")}</div>}
-                </div>
-              );
-            })()}
-            <div style={{ fontSize: 11, color: t.dim }}>{test.note} Quote: {test.quoteId}{test.createdQuote ? " (created for this test)" : ""} · Execution: {test.executionId ?? "—"}</div>
-          </>
-        )}
-      </div>
-    </Section>
-  );
-}
-
 const DECISION_LABEL: Record<string, string> ={ CREATE: "Created", UPDATE: "Updated", REUSE: "Reused (unchanged)" };
 
 function formatEntryAdjustment(type: string, value: number): string {
@@ -440,10 +349,6 @@ function CreationSummary({ isDark, result }: { isDark: boolean; result: CreateBu
   const lc = result.lifecycleStatus;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 6, color: result.status === "success" ? "#22c55e" : t.warn }}>
-        <Ic n={result.status === "success" ? "check-circle" : "alert"} s={18} />
-        <span style={{ fontWeight: 700, fontSize: 14.5 }}>{result.status === "success" ? "Bundle-Based Pricing Created" : "Bundle-Based Pricing Created (with Verification Warning)"}</span>
-      </div>
       {result.verificationWarning && <div style={{ fontSize: 12.5, color: t.warn }}>{result.verificationWarning}</div>}
       <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5, color: t.body }}>
         <div>Bundle: {result.bundle?.name}</div>
@@ -457,9 +362,6 @@ function CreationSummary({ isDark, result }: { isDark: boolean; result: CreateBu
       </div>
       <GeneratedConfiguration isDark={isDark} result={result} />
       <WarningsDisclosure isDark={isDark} warnings={result.warnings ?? []} />
-      {result.expressionSetApiName && result.bundle && (
-        <QuotePricingTest isDark={isDark} procedureApiName={result.expressionSetApiName} bundle={result.bundle} expected={result.adjustmentDecisions ?? []} />
-      )}
       <Section title="Details (Salesforce Ids)" icon="info" isDark={isDark} defaultOpen={false}>
         <div style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5, color: t.dim, fontFamily: "monospace" }}>
           <div>ExpressionSet: {result.expressionSetId ?? "—"}</div>
@@ -530,14 +432,11 @@ function CreationProgress({ isDark, createEvents, createResult, createRequestErr
 }
 
 function ResultStage({
-  isDark, result, creating, createEvents, createResult, createRequestError, ...callbacks
+  isDark, result, ...callbacks
 }: {
   isDark: boolean; result: BundleBasedAnalysisResult;
-  creating: boolean; createEvents: { step: string; status: string; detail?: string }[];
-  createResult: CreateBundlePricingResult | null; createRequestError: string | null;
 } & AnalysisCallbacks) {
   const t = tokens(isDark);
-  const [reviewed, setReviewed] = useState(false);
 
   switch (result.stage) {
     case "ai-parse-failed":
@@ -631,9 +530,6 @@ function ResultStage({
 
     case "ready-for-review": {
       const currency = result.extracted.currency ?? "USD";
-      const existingToReuse = result.rules.filter(r => r.stated);
-      const componentNames = [...new Set(result.rules.map(r => r.componentName))];
-      const confirmed = creating || !!createResult;
       return (
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, color: "#22c55e" }}>
@@ -666,20 +562,10 @@ function ResultStage({
             </table>
           </div>
           <WarningsDisclosure isDark={isDark} warnings={result.warnings ?? []} />
-          {!reviewed && !confirmed && <PrimaryButton label="Next" icon="arrow-right" isDark={isDark} onClick={() => setReviewed(true)} />}
-          {(reviewed || confirmed) && (
-            <div style={{ background: t.surfaceAlt, borderRadius: 10, padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
-              <SummaryRow label="Components" items={componentNames} icon="package" color={t.accent} t={t} />
-              <SummaryRow label="Priced components" items={existingToReuse.map(r => `${r.componentName} ${formatAdjustment(r.adjustmentType, r.adjustment)}`)} icon="check-circle" color="#22c55e" t={t} />
-              <SummaryRow label="Excluded" items={result.ignoredComponents} icon="x" color={t.dim} t={t} />
-              <div style={{ fontSize: 12.5, color: t.body }}>Pricing Rules: {result.rules.length} row(s) ({existingToReuse.length} priced)</div>
-              {!confirmed && (
-                <PrimaryButton label="Create in Salesforce" icon="zap" isDark={isDark} onClick={() => callbacks.onConfirmCreate(result.bundle, result.rules, result.ignoredComponents)} />
-              )}
-              {confirmed && <CreationProgress isDark={isDark} createEvents={createEvents} createResult={createResult} createRequestError={createRequestError} />}
-              {!confirmed && <div style={{ fontSize: 11, color: t.dim }}>Nothing has been created in Salesforce yet.</div>}
-            </div>
-          )}
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <PrimaryButton label="Preview Record" icon="arrow-right" isDark={isDark} onClick={() => callbacks.onConfirmCreate(result.bundle, result.rules, result.ignoredComponents)} />
+            <span style={{ fontSize: 11, color: t.dim }}>Nothing is created in Salesforce until you confirm on the preview.</span>
+          </div>
         </div>
       );
     }
@@ -709,8 +595,6 @@ function AnalysisResultArea({
   isDark, loading, result, requestError, ...rest
 }: {
   isDark: boolean; loading: boolean; result: BundleBasedAnalysisResult | null; requestError: string | null;
-  creating: boolean; createEvents: { step: string; status: string; detail?: string }[];
-  createResult: CreateBundlePricingResult | null; createRequestError: string | null;
 } & AnalysisCallbacks) {
   if (loading) {
     return (
@@ -729,8 +613,46 @@ function AnalysisResultArea({
   );
 }
 
-export default function BundleBasedPricingCreate({ isDark }: { isDark: boolean }) {
+/** Read-only component pricing summary for the Preview Record screen. */
+function BundleRulesReview({ isDark, rules, ignoredComponents }: { isDark: boolean; rules: BundleComponentPlanRow[]; ignoredComponents: string[] }) {
   const t = tokens(isDark);
+  const priced = rules.filter(r => r.stated);
+  const th: CSSProperties = { textAlign: "left", padding: "8px 12px", fontSize: 10.5, textTransform: "uppercase", color: t.dim };
+  return (
+    <Section title={`Component Pricing Rules (${rules.length})`} icon="cube" isDark={isDark} defaultOpen>
+      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <SummaryRow label="Components" items={[...new Set(rules.map(r => r.componentName))]} icon="package" color={t.accent} t={t} />
+        <SummaryRow label="Priced components" items={priced.map(r => `${r.componentName} ${formatAdjustment(r.adjustmentType, r.adjustment)}`)} icon="check-circle" color="#22c55e" t={t} />
+        <SummaryRow label="Excluded" items={ignoredComponents} icon="x" color={t.dim} t={t} />
+        <div style={{ overflowX: "auto", border: `1px solid ${t.border}`, borderRadius: 10 }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+            <thead><tr style={{ background: t.surfaceAlt }}><th style={th}>Component</th><th style={th}>Adjustment Type</th><th style={th}>Adjustment</th></tr></thead>
+            <tbody>
+              {rules.map(r => (
+                <tr key={r.componentProductId} style={{ borderTop: `1px solid ${t.border}`, opacity: r.stated ? 1 : 0.55 }}>
+                  <td style={{ padding: "8px 12px", color: t.heading }}>{r.componentName}{!r.stated && " (no adjustment stated — defaults to $0)"}</td>
+                  <td style={{ padding: "8px 12px", color: t.body }}>{r.adjustmentType}</td>
+                  <td style={{ padding: "8px 12px", color: t.body }}>{formatAdjustment(r.adjustmentType, r.adjustment)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </Section>
+  );
+}
+
+export default function BundleBasedPricingCreate({ isDark, frame = body => body, onDone }: {
+  isDark: boolean;
+  /** Wraps the form (header/body/footer); the Preview Record and Record Created screens replace it. */
+  frame?: (body: ReactNode) => ReactNode;
+  /** "Back to Pricing Rules" on the Record Created screen. */
+  onDone?: () => void;
+}) {
+  const t = tokens(isDark);
+  const [screen, setScreen] = useState<"form" | "preview" | "success">("form");
+  const [pending, setPending] = useState<{ bundle: DiscoveredBundle; rules: BundleComponentPlanRow[]; ignoredComponents: string[] } | null>(null);
   const [prompt, setPrompt] = useState("");
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<BundleBasedAnalysisResult | null>(null);
@@ -781,9 +703,19 @@ export default function BundleBasedPricingCreate({ isDark }: { isDark: boolean }
     setMappings(next);
     runAnalysis({ extracted, overrides: next });
   }
-  async function handleConfirmCreate(bundle: DiscoveredBundle, rules: BundleComponentPlanRow[], ignoredComponents: string[]) {
+  /** "Preview Record" — nothing is sent yet; the Preview Record screen shows what Create Record will write. */
+  function handleConfirmCreate(bundle: DiscoveredBundle, rules: BundleComponentPlanRow[], ignoredComponents: string[]) {
+    setPending({ bundle, rules, ignoredComponents });
+    setCreateEvents([]); setCreateResult(null); setCreateRequestError(null);
+    setScreen("preview");
+  }
+
+  async function runCreate() {
+    if (!pending) return;
+    const { bundle, rules, ignoredComponents } = pending;
     setCreating(true);
     setCreateEvents([]);
+    setCreateResult(null);
     setCreateRequestError(null);
     const procedureName = `${bundle.name} Bundle-Based Pricing Procedure`;
     try {
@@ -793,33 +725,119 @@ export default function BundleBasedPricingCreate({ isDark }: { isDark: boolean }
       );
       setCreateResult(finalResult);
       announcePricingProcedure(notifier, finalResult, procedureName);
+      if (finalResult.success) setScreen("success");
     } catch (err) {
       setCreateRequestError(err instanceof Error ? err.message : "Network error while creating this pricing procedure.");
+    } finally {
+      setCreating(false);
     }
   }
 
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-      <div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span style={{ color: t.accent, display: "inline-flex" }}><Ic n="cube" s={20} /></span>
-          <span style={{ fontSize: 17, fontWeight: 700, color: t.heading }}>Create Bundle-Based Pricing Procedure</span>
-        </div>
-        <div style={{ fontSize: 13, color: t.body, marginTop: 6 }}>
-          Describe the bundle and bundle-based pricing logic you need in plain English. The system will identify the bundle, resolve its components, validate the bundle structure and pricing configuration against Salesforce, and create the required pricing procedure.
-        </div>
-      </div>
+  function handleCreateAnother() {
+    handleClear();
+    setPending(null);
+    setScreen("form");
+  }
 
-      <div style={{ background: t.surface, border: `1px solid ${t.border}`, borderRadius: 14, padding: 18, display: "flex", flexDirection: "column", gap: 14 }}>
-        <div style={{ fontSize: 13.5, fontWeight: 600, color: t.heading }}>Describe this pricing procedure</div>
-        <textarea
-          value={prompt}
-          onChange={e => { setPrompt(e.target.value); resetAnalysis(); }}
-          placeholder={PROMPT_PLACEHOLDER}
-          style={textareaStyle(t)}
-        />
+  // JSON Preview — the request this form sends next, built from the same state the handlers use
+  // (analyze while describing; create once the bundle plan is ready for review). Display only.
+  const requestPreview = result?.stage === "ready-for-review"
+    ? {
+      request: "POST /api/pricing-rules/bundle-based/create",
+      body: {
+        bundle: result.bundle,
+        rules: result.rules,
+        ignoredComponents: result.ignoredComponents,
+        procedureName: `${result.bundle.name} Bundle-Based Pricing Procedure`,
+        activate: true,
+      },
+    }
+    : { request: "POST /api/pricing-rules/bundle-based/analyze", body: { prompt } };
 
+  if (screen === "success" && createResult?.success) {
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Pricing Procedure"
+        title="Bundle-Based Pricing Procedure Created"
+        recordId={createResult.expressionSetId ?? createResult.priceAdjustmentScheduleId ?? null}
+        recordName={createResult.expressionSetApiName ?? pending?.bundle.name ?? null}
+        message={createResult.verificationWarning
+          ?? `Bundle pricing for ${createResult.bundle?.name ?? pending?.bundle.name ?? "the bundle"} is ${createResult.versionStatus === "Active" ? "active" : "created as a draft (not active)"} in Salesforce.`}
+        salesforceUrl={createResult.expressionSetId ? salesforceRecordUrl(createResult.expressionSetId) : null}
+        onCreateAnother={handleCreateAnother}
+        onReturn={onDone}
+        returnLabel="Back to Pricing Rules"
+      >
+        <CreationProgress isDark={isDark} createEvents={createEvents} createResult={createResult} createRequestError={createRequestError} />
+      </RecordSuccessScreen>
+    );
+  }
 
+  if (screen === "preview" && pending) {
+    const procedureName = `${pending.bundle.name} Bundle-Based Pricing Procedure`;
+    const extracted = result?.stage === "ready-for-review" ? result.extracted : null;
+    const pricedCount = pending.rules.filter(r => r.stated).length;
+    const failed = createRequestError ?? (createResult && !createResult.success ? createResult.error ?? "Creation stopped." : null);
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Pricing Procedure"
+        recordName={procedureName}
+        icon="cube"
+        fields={reviewFields([
+          ["Procedure Name", procedureName],
+          ["Pricing Type", "Bundle-Based"],
+          ["Bundle", pending.bundle.name],
+          ["Base Bundle Price", pending.bundle.basePrice !== null ? formatCurrency(pending.bundle.basePrice) : "(configured pricing)"],
+          ["Currency", extracted?.currency ?? "USD"],
+          ["Pricing Rules", `${pending.rules.length} row(s) — ${pricedCount} priced`],
+          ["Excluded Components", pending.ignoredComponents],
+          ["Effective From", extracted?.effectiveFrom ?? undefined],
+          ["Effective To", extracted?.effectiveTo ?? undefined],
+          ["Activate", "Yes — the new version is activated"],
+        ])}
+        checksTitle="THIS IS THE PREVIEW OF YOUR PRICING PROCEDURE"
+        checks={[
+          { ok: true, icon: "info", text: "Do you want to create it in Salesforce? Nothing has been created yet — click Create Record to continue." },
+          { ok: true, text: `Bundle "${pending.bundle.name}" and its components found in Salesforce.` },
+          { ok: pricedCount > 0, text: `${pricedCount} component(s) get a bundle price adjustment.` },
+        ]}
+        saving={creating}
+        error={failed}
+        createLabel={failed ? "Try Again" : "Create Record"}
+        savingLabel="Creating in Salesforce…"
+        note={creating ? "This can take a minute" : undefined}
+        onBack={() => setScreen("form")}
+        onCancel={onDone}
+        onCreate={runCreate}
+      >
+        <BundleRulesReview isDark={isDark} rules={pending.rules} ignoredComponents={pending.ignoredComponents} />
+        <WarningsDisclosure isDark={isDark} warnings={result?.stage === "ready-for-review" ? result.warnings ?? [] : []} />
+        {(creating || createResult || createRequestError) && (
+          <Section title="Creation Progress" icon="activity" isDark={isDark} defaultOpen>
+            <CreationProgress isDark={isDark} createEvents={createEvents} createResult={createResult} createRequestError={createRequestError} />
+          </Section>
+        )}
+        <JsonPreviewSection isDark={isDark} data={requestPreview} />
+      </RecordPreviewScreen>
+    );
+  }
+
+  return frame(
+    <>
+      <RecordAiPrompt
+        isDark={isDark}
+        subject="bundle pricing procedure"
+        prompt={prompt}
+        onPromptChange={v => { setPrompt(v); resetAnalysis(); }}
+        onGenerate={handleCreate}
+        generating={loading}
+        generateLabel="Create Pricing Procedure"
+        placeholder={PROMPT_PLACEHOLDER}
+        rows={5}
+        status={<RecordGhostButton isDark={isDark} small label="Clear" disabled={!prompt || loading} onClick={handleClear} />}
+      >
         <Section title="Prompt Guide" icon="info" isDark={isDark} defaultOpen={false}>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
             {PIPELINE_STEPS.map((s, i) => (
@@ -839,7 +857,7 @@ export default function BundleBasedPricingCreate({ isDark }: { isDark: boolean }
           </div>
         </Section>
 
-        <div style={{ background: t.surfaceAlt, borderRadius: 10, padding: 12, fontSize: 12, color: t.body }}>
+        <div style={{ fontSize: 11.5, color: t.dim, lineHeight: 1.6 }}>
           <div>• You don&apos;t need to know any Salesforce Ids — just name the bundle and its components.</div>
           <div>• The bundle must already exist and have real components configured in Salesforce — components are never invented.</div>
         </div>
@@ -855,21 +873,17 @@ export default function BundleBasedPricingCreate({ isDark }: { isDark: boolean }
             ))}
           </div>
         </Section>
+      </RecordAiPrompt>
 
-        <div style={{ display: "flex", gap: 8 }}>
-          <PrimaryButton label={loading ? "Analyzing…" : "Create Pricing Procedure"} icon="zap" isDark={isDark} disabled={!prompt.trim() || loading} onClick={handleCreate} />
-          <GhostButton label="Clear" isDark={isDark} disabled={!prompt || loading} onClick={handleClear} />
-        </div>
-      </div>
-
-      <div style={{ background: t.surface, border: `1px solid ${t.border}`, borderRadius: 14, padding: 18, minHeight: 140 }}>
+      <RecordSection isDark={isDark} icon="cube" label="Bundle & Components — Validation and Review" index={1} columns={0}>
         <AnalysisResultArea
           isDark={isDark} loading={loading} result={result} requestError={requestError}
-          creating={creating} createEvents={createEvents} createResult={createResult} createRequestError={createRequestError}
           onSelectBundle={handleSelectBundle} onAcceptComponentMapping={handleAcceptComponentMapping}
           onIgnoreComponent={handleIgnoreComponent} onSubmitAdjustments={handleSubmitAdjustments} onConfirmCreate={handleConfirmCreate}
         />
-      </div>
-    </div>
+      </RecordSection>
+
+      <JsonPreviewSection isDark={isDark} data={requestPreview} />
+    </>
   );
 }

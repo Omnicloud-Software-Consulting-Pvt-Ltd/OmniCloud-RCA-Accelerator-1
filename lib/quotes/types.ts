@@ -112,6 +112,8 @@ export interface CatalogProduct {
   pricebookEntryId: string;
   listPrice: number;
   isBundleCandidate: boolean;
+  /** How many active prices (price book entries, one per selling model) the product has in this price book; search shows the default one. */
+  priceEntryCount?: number;
 }
 
 export interface ProductNameMatch {
@@ -153,6 +155,9 @@ export type AttributeDataType =
 export interface AttributeOption {
   value: string;
   label: string;
+  /** AttributePicklistValue Id and Code — needed to save the value on a line when Code ≠ Value. */
+  id?: string;
+  code?: string | null;
 }
 
 export interface ProductAttribute {
@@ -166,6 +171,8 @@ export interface ProductAttribute {
   priceImpacting: boolean;
   sequence: number;
   options: AttributeOption[] | null;
+  /** Where the attribute is defined: on the product itself, or inherited from the product's classification (Product2.BasedOnId). */
+  source?: "product" | "classification";
 }
 
 /* ── Bundle discovery + expansion ── */
@@ -296,6 +303,8 @@ export interface BundleComponent {
   relationshipTypeId: string | null;
   isDefault: boolean;
   isRequired: boolean;
+  /** Salesforce explicitly marks it optional (Is Component Required = false). Not set when the org has no such field. */
+  isOptional?: boolean;
   quantity: number;
   pricingInclusion: boolean; // parent bundle price already includes this child
   pricebookStatus: PricebookResolutionStatus;
@@ -546,6 +555,10 @@ export interface RepricingSummary {
   attemptedRequests: RepricingAttemptRequest[];
   /** The complete raw HTTP transcript for the pricing call — status/statusText/content-type/raw text/parsed JSON, always populated when the call was actually sent (§Phase 2: never lose the real Salesforce response). Null only when the call was never attempted at all (e.g. no line items to reprice). */
   transcript: RepricingHttpTranscript | null;
+  /** Instant pricing only PREVIEWS prices. This is the follow-up Place Sales Transaction (pricingPref Force) that makes Salesforce save them on the quote (CalculationStatus / LastPricedDate). Absent when not attempted. */
+  saved?: { ok: boolean; waiting: boolean; message: string; refreshedPricingData: string | null } | null;
+  /** When pricing or saving failed: which stage of the org's pricing setup failed (lib/pricing/server/pricingDiagnosis.ts). */
+  diagnosis?: { category: string; confirmed: boolean; problems: string[] } | null;
 }
 
 /* ── Quote Line Item draft tree (client staging model) ── */
@@ -568,6 +581,12 @@ export interface QuoteLineItemDraft {
   /** The (parent) ProductSellingModel's Id — always a real Salesforce Id when a selling model was resolved, independent of whether a ProductSellingModelOption row exists. Optional: this type is also aliased as OrderLineItemDraft (lib/orders/types.ts), whose own creation path doesn't populate it — Quote code always sets it explicitly. */
   sellingModelId?: string | null;
   attributeValues: Record<string, string>; // attributeId -> value
+  /**
+   * DISPLAY ONLY: the unit price from the product's active attribute pricing procedure for the chosen attribute values,
+   * shown in the pending lines and totals before the quote is saved. Never sent as a price — after creation the line is
+   * priced by that procedure (and Salesforce) from the attribute values themselves.
+   */
+  attributePrice?: { unitPrice: number; listPrice: number; adjustments: string[]; source: string } | null;
   pricingInclusion: boolean; // display-only suppression, never affects payload
   pricebookStatus: PricebookResolutionStatus;
   isBundleParent: boolean;
@@ -591,6 +610,8 @@ export interface ProductConfigurationResult {
   billingTreatment: BillingTreatmentValidation | null;
   requiresConfiguration: boolean;
   requiresConfigurationReasons: string[];
+  /** Every active price of the product in this price book (one per selling model), default marked; the configurator lets the seller pick one. */
+  priceEntries?: import("@/lib/quotes/catalog/priceEntries").PriceEntryChoice[];
 }
 
 /* ── QLI / QLI-attribute / relationship field schemas ── */
@@ -615,6 +636,10 @@ export interface QuoteLineItemFieldSchema {
   sellingModelOptionField: FieldRef | null;
   billingFrequencyField: FieldRef | null;
   subscriptionTermField: FieldRef | null;
+  /** QuoteLineItem.PeriodBoundary — only when createable with an active "Anniversary" value; written on subscription lines. */
+  periodBoundaryField?: FieldRef | null;
+  /** QuoteLineItem.StartDate (createable) — subscription lines start on the quote's start date. */
+  startDateField?: FieldRef | null;
   rootItemField: FieldRef | null; // self-reference fallback (mechanism B, §5.5)
   parentItemField: FieldRef | null;
   pricingModel: PricingModel;
@@ -629,6 +654,8 @@ export interface QuoteLineItemAttributeFieldSchema {
   quoteLineItemField: FieldRef | null;
   attributeField: FieldRef | null;
   valueField: FieldRef | null;
+  /** AttributePicklistValueId — Salesforce matches a picklist value by its CODE; when Code ≠ Value (e.g. studio-created values) the Id must be sent (p14 2026-11-24: "Enter an Attribute Picklist Value"). */
+  picklistValueField?: FieldRef | null;
 }
 
 export type NativeBundleMechanism = "relationship-object" | "self-reference" | "unsupported";
@@ -787,6 +814,14 @@ export interface LineItemFailureDetail {
 
 export interface LineItemCreationResult {
   success: boolean;
+  /** Set by the line-items route: lines whose product has an active Attribute Pricing Combination procedure, priced from their attribute values. */
+  attributePricing?: { ran: boolean; message: string };
+  /** Formula pricing: whether the quote was routed to the formula procedure for the products just added (set by the line-items route). */
+  formulaRouting?: { message: string | null } | null;
+  /** What priced each line after creation (set by the line-items route). */
+  pricingInsight?: import("@/lib/quotes/server/linePricingInsight").QuotePricingInsight | null;
+  /** The quote's currency (or the org default), for showing prices in the right currency. */
+  currencyIsoCode?: string | null;
   createdIds: string[];
   createdCount: number;
   bundleHierarchyValid: boolean;

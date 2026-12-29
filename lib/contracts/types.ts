@@ -10,6 +10,7 @@
 
 import type { FieldRef } from "@/lib/salesforce/describe";
 import type { RecordDisplayMeta } from "@/lib/salesforce/recordReferences";
+import type { FontStyleChoice } from "@/lib/contracts/documents/fonts";
 import type { PicklistFieldRef, ReferenceLookupResult, BundleHierarchyStep } from "@/lib/quotes/types";
 
 export type { FieldRef } from "@/lib/salesforce/describe";
@@ -35,6 +36,8 @@ export interface ContractFieldSchema {
   customerSignedTitleField: FieldRef | null;
   customerSignedDateField: FieldRef | null;
   descriptionField: FieldRef | null;
+  /** Revenue Cloud's Contract → Quote lookup ("Source Quote", SourceQuoteId) — null when this org has none. */
+  sourceQuoteField: FieldRef | null;
   /** §2.1: resolved name-first (ContractNumber can't be renamed), falling back to label match only if that somehow fails. */
   contractNumberField: FieldRef | null;
   /** §2.2: display-only, never offered as an editable creation-time field. */
@@ -98,6 +101,10 @@ export interface ContractFormData {
   customerSignedTitle: string;
   customerSignedDate: string;
   description: string;
+  /** The quote this contract is for — set ONLY from a Quote lookup click (quote names repeat), re-verified by Id on the server. */
+  sourceQuoteId?: string;
+  /** Display text only ("00000039 · TEST 15"). */
+  sourceQuoteName?: string;
 }
 
 export interface ContractCreateResult {
@@ -170,6 +177,19 @@ export interface MergeFieldValues {
   BillingFrequency: string;
   /** No standard Contract/Order field carries this in any org observed so far — always "—" unless a future org-specific mapping is added; never invented. */
   PaymentTerms: string;
+  /* ── Quote-linked vocabulary (the contract's quote: Contract.SourceQuoteId, else Quote.ContractId, else an order's quote) ── */
+  QuoteName: string;
+  /** HTML table of every quote line item, bundle components nested under their bundle, with subtotal/tax/total rows. Place it on its own line. */
+  QuoteLineItems: string;
+  QuoteLineItemCount: string;
+  Subtotal: string;
+  Tax: string;
+  QuoteExpirationDate: string;
+  Currency: string;
+  /** The customer Account's billing address. */
+  CustomerAddress: string;
+  /** The Company Information panel's address. */
+  CompanyAddress: string;
 }
 
 export type PdfFontChoice = "Helvetica" | "Times-Roman" | "Courier";
@@ -241,6 +261,17 @@ export interface BrandingConfig {
   letterSpacing: number;
   textColor: string;
   pageBackground: string;
+  /** Heading / paragraph text style (Regular, Bold, Italic, Bold Italic). Optional for templates saved before these existed. */
+  headingFontStyle?: FontStyleChoice;
+  paragraphFontStyle?: FontStyleChoice;
+
+  // Spacing (px in the preview, pt in the PDF) — optional for templates saved before these existed.
+  /** Space after each paragraph. */
+  paragraphSpacing?: number;
+  /** Space above each section heading. */
+  sectionSpacing?: number;
+  /** Padding inside table cells (also the visual gap between columns). */
+  tableCellPadding?: number;
 
   // Page Layout
   pageSize: PageSize;

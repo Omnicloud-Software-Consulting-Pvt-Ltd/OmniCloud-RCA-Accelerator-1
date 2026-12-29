@@ -5,7 +5,7 @@ import type { AttributeProductGroup, AttributeDataTypeKind } from "@/lib/attribu
 
 const TYPE_COLOR: Record<AttributeDataTypeKind, string> = {
   Picklist: "#3AABFF", Checkbox: "#22C55E", Text: "#94A3B8", Number: "#F59E0B",
-  Decimal: "#F59E0B", Currency: "#F59E0B", Date: "#A78BFA", DateTime: "#A78BFA", Unknown: "#FF4066",
+  Decimal: "#F59E0B", Currency: "#F59E0B", Percent: "#F59E0B", Date: "#A78BFA", DateTime: "#A78BFA", Unknown: "#FF4066",
 };
 
 /**

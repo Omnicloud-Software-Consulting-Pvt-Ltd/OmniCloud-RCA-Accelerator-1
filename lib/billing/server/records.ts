@@ -2,7 +2,7 @@ import { soqlEscape, type SalesforceClient } from "@/lib/salesforce/client";
 import { buildSalesforceRecordUrl } from "@/lib/salesforce/recordUrl";
 import { billingDescribe, billingDescribeGlobal, getModuleSchema, nameFieldOf } from "@/lib/billing/server/discovery";
 import { resolveNamesById, SALESFORCE_ID } from "@/lib/billing/server/lookup";
-import { billingFieldSection, getBillingModule } from "@/lib/billing/registry";
+import { billingFieldSection, getBillingModule, listFilterCondition } from "@/lib/billing/registry";
 import type {
   BillingDetailField, BillingDetailResponse, BillingListResponse,
   BillingModuleSchema, BillingRecordRow, BillingReferenceValue,
@@ -72,7 +72,7 @@ export async function listBillingRecords(client: SalesforceClient, moduleKey: st
     const head = f.field.split(".")[0];
     const ok = f.field.includes(".") ? schema.fields.some(x => x.relationshipName === head) : has(f.field);
     if (!ok || !/^[A-Za-z0-9_.]+$/.test(f.field)) throw new Error(`${f.field} isn't a field of ${schema.sobject} in this org.`);
-    where.push(`${f.field} = '${soqlEscape(f.value)}'`);
+    where.push(listFilterCondition(f));
   }
 
   const limit = Math.min(Math.max(opts.limit ?? 50, 1), 500);

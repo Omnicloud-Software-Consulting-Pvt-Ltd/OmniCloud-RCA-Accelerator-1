@@ -1,8 +1,10 @@
 import { soqlEscape, type SalesforceClient } from "@/lib/salesforce/client";
+import { MONOTONOUS_RUNTIME_WARNING, STAGGERED_RUNTIME_WARNING } from "@/lib/dro/orchestration";
 import type { BillingDraftRecord, BillingModuleSchema } from "@/lib/billing/types";
 import { evaluateTaxRateRules, overlappingRates } from "@/lib/tax/server/rateRules";
 import { findDuplicates } from "@/lib/tax/server/operations";
 import { discoverTaxMetadata } from "@/lib/tax/server/metadata";
+import { grantBindingIssues, rateCardModelIssues, usageModelIssues, type ModelRuleIssue, type ModelRuleResource } from "@/lib/usage/modelRules";
 
 /**
  * Revenue Cloud Billing PLATFORM rules — enforced by Salesforce at save time but invisible in
@@ -58,6 +60,13 @@ export async function evaluateBillingRules(ctx: RuleContext): Promise<RuleResult
   const to = statusField ? str(ctx.effective[statusField]) : null;
   const activating = to === "Active" && from !== "Active";
 
+  if (ctx.moduleKey === "dro-technical-products") { issues.push(...technicalProductIssues(ctx.effective)); return { issues, transition: null }; }
+  if (ctx.moduleKey === "dro-fallout-rules" && ctx.effective.RetryPolicy === "Staggered") issues.push({ check: "rules", severity: "warning", field: "RetryPolicy", message: STAGGERED_RUNTIME_WARNING });
+  if (ctx.moduleKey === "dro-fallout-rules" && ctx.effective.RetryPolicy === "Monotonous") issues.push({ check: "rules", severity: "warning", field: "RetryPolicy", message: MONOTONOUS_RUNTIME_WARNING });
+  if (ctx.moduleKey === "dro-enrichment-rules") { issues.push(...enrichmentRuleIssues(ctx.effective)); return { issues, transition: null }; }
+  if (ctx.moduleKey === "um-rate-card-entries" || ctx.moduleKey === "rate-card-entries") await rateUnitRules(ctx, issues);
+  if (ctx.moduleKey === "um-product-usage-resources") await tokenResourceRules(ctx, issues);
+  if (USAGE_MODEL_RULE_MODULES.has(ctx.moduleKey)) await usageModelRules(ctx, issues);
   if (ctx.moduleKey === "tax-rates") { await taxRateRules(ctx, issues); return { issues, transition: null }; }
   if (ctx.moduleKey === "geo-countries" || ctx.moduleKey === "geo-states") { await geoRules(ctx, issues); return { issues, transition: null }; }
   if (ctx.moduleKey === "tax-treatment-items") { if (ctx.mode === "create") await taxTreatmentItemRules(ctx, issues); return { issues, transition: null }; }
@@ -190,6 +199,155 @@ async function policyRules(ctx: RuleContext, issues: RuleIssue[], activating: bo
  * with existing rates that one invoice lookup could match together.
  */
 /** Pure: an error for each existing Tax Rate the record would duplicate (the assistant's DUPLICATE_RULES for TaxRate). */
+/** Rate classes Salesforce accepts for RateCardEntry.RateUnitOfMeasureId ("Wrong Unit Of Measure Type… Token or Currency", p13 2026-11-17). */
+export const RATE_UNIT_CLASS_TYPES = ["Currency", "Token"];
+
+/** A rate card entry's rate unit must belong to a Currency or Token unit class — not the usage unit (CALLS, GB…). */
+/**
+ * DRO technical products — Salesforce: "Products with a decomposition scope of Order aren't assetized. Change the scope or clear the
+ * Is Assetizable checkbox." (verified p13 2026-11-20).
+ */
+export function technicalProductIssues(effective: Record<string, unknown>): RuleIssue[] {
+  if (effective.DecompositionScope === "Order" && effective.IsAssetizable === true) {
+    return [{ check: "rules", severity: "error", field: "IsAssetizable", message: "Salesforce doesn't assetize products with a decomposition scope of Order — clear Is Assetizable, or use the Order Line Item scope." }];
+  }
+  return [];
+}
+
+/**
+ * Field-type decomposition enrichment needs the CONTEXT TAGS, not just field API names: a Field rule without SourceContextTag /
+ * DestinationContextTag makes every decomposeSalesTransaction for that product fail with DRO_INTERNAL_ERROR ("getField(String) is
+ * null") — reproduced p13 (Y1 Kit) and p14 order 00000138 2026-11-23; the same rule with tags (e.g. EffectiveFrom →
+ * FulfillmentItemEffectiveFrom) decomposed and copied the value.
+ */
+export function enrichmentRuleIssues(effective: Record<string, unknown>): RuleIssue[] {
+  const out: RuleIssue[] = [];
+  const blank = (v: unknown) => v === null || v === undefined || String(v).trim() === "";
+  if (effective.SourceType === "Field" && blank(effective.SourceContextTag)) out.push({ check: "rules", severity: "error", field: "SourceContextTag", message: "A Field source needs its Source Context Tag (the sales-transaction-item tag, e.g. EffectiveFrom for the start date, EffectiveTo for the end date). Without it Salesforce fails every decomposition of this product (DRO_INTERNAL_ERROR)." });
+  if (effective.DestinationType === "Field" && blank(effective.DestinationContextTag)) out.push({ check: "rules", severity: "error", field: "DestinationContextTag", message: "A Field destination needs its Destination Context Tag (the fulfillment-item tag, e.g. FulfillmentItemEffectiveFrom / FulfillmentItemEffectiveTo__std). Without it Salesforce fails every decomposition of this product (DRO_INTERNAL_ERROR)." });
+  if (effective.SourceType === "Attribute" && blank(effective.SourceAttributeDefinitionId)) out.push({ check: "rules", severity: "error", field: "SourceAttributeDefinitionId", message: "An Attribute source needs the source attribute definition." });
+  if (effective.DestinationType === "Attribute" && blank(effective.DestinationAttributeDefinitionId)) out.push({ check: "rules", severity: "error", field: "DestinationAttributeDefinitionId", message: "An Attribute destination needs the destination attribute definition." });
+  if (effective.CalculationMethod === "Static-Lookup" && blank(effective.ListMappingGroupId)) out.push({ check: "rules", severity: "error", field: "ListMappingGroupId", message: "Static-Lookup needs a Value Transformation Group (List Mapping Group)." });
+  if (effective.CalculationMethod === "Expression-Set" && blank(effective.CalculationDefinitionId)) out.push({ check: "rules", severity: "error", field: "CalculationDefinitionId", message: "Expression-Set needs the expression set (Calculation Definition)." });
+  return out;
+}
+
+export function rateUnitIssue(unit: { name: string | null; classType: string | null; className: string | null } | null): RuleIssue | null {
+  if (!unit || RATE_UNIT_CLASS_TYPES.includes(unit.classType ?? "")) return null;
+  return {
+    check: "rules", severity: "error", field: "RateUnitOfMeasureId",
+    message: `Rate Unit "${unit.name ?? "?"}" is in the ${unit.className ?? "?"} class (${unit.classType ?? "no type"}). Salesforce only accepts a Currency or Token unit here — choose the currency the rate is charged in (the org currency, e.g. INR), not the usage unit.`,
+  };
+}
+
+async function rateUnitRules(ctx: RuleContext, issues: RuleIssue[]) {
+  const id = str(ctx.effective.RateUnitOfMeasureId);
+  if (!id) return;
+  const [u] = await q(ctx.client, `SELECT Name, UnitOfMeasureClass.Name, UnitOfMeasureClass.Type FROM UnitOfMeasure WHERE Id = '${soqlEscape(id)}' LIMIT 1`).catch(() => []);
+  const cls = (u?.UnitOfMeasureClass ?? null) as { Name?: string | null; Type?: string | null } | null;
+  const issue = u ? rateUnitIssue({ name: str(u.Name), classType: cls?.Type ?? null, className: cls?.Name ?? null }) : null;
+  if (issue) issues.push(issue);
+}
+
+/**
+ * ProductUsageResource.TokenResourceId (labelled "Usage Resource ID", like UsageResourceId) is only for token commitments, which this
+ * app doesn't support (Anchor usage products only) — it must stay empty.
+ */
+export function tokenResourceIssue(tokenResourceId: string | null): RuleIssue | null {
+  if (!tokenResourceId) return null;
+  return { check: "rules", severity: "error", field: "TokenResourceId", message: "Token Resource is only used by token commitment products, which this app doesn't support (Anchor usage products only). Clear this field." };
+}
+
+async function tokenResourceRules(ctx: RuleContext, issues: RuleIssue[]) {
+  const issue = tokenResourceIssue(str(ctx.effective.TokenResourceId));
+  if (issue) issues.push(issue);
+}
+
+/* ── Usage model rules (lib/usage/modelRules.ts — Anchor usage products only) ── */
+const USAGE_MODEL_RULE_MODULES = new Set(["um-usage-products", "um-product-usage-resources", "um-product-usage-resource-policies", "um-product-usage-grants", "um-grant-binding-policies", "um-rate-cards", "um-rate-card-entries"]);
+const refOf = (d: BillingDraftRecord, f: string) => d.references?.[f]?.id ?? str(d.fields?.[f]);
+
+async function productModels(client: SalesforceClient, ids: (string | null)[]): Promise<Map<string, { model: string | null; name: string | null }>> {
+  const list = [...new Set(ids.filter((x): x is string => !!x))];
+  const out = new Map<string, { model: string | null; name: string | null }>();
+  if (!list.length) return out;
+  for (const r of await q(client, `SELECT Id, Name, UsageModelType FROM Product2 WHERE Id IN (${list.map(i => `'${soqlEscape(i)}'`).join(",")})`).catch(() => []))
+    out.set(String(r.Id).slice(0, 15), { model: str(r.UsageModelType), name: str(r.Name) });
+  return out;
+}
+async function resourceCategories(client: SalesforceClient, ids: (string | null)[]): Promise<Map<string, { category: string | null; name: string | null }>> {
+  const list = [...new Set(ids.filter((x): x is string => !!x))];
+  const out = new Map<string, { category: string | null; name: string | null }>();
+  if (!list.length) return out;
+  for (const r of await q(client, `SELECT Id, Name, Category FROM UsageResource WHERE Id IN (${list.map(i => `'${soqlEscape(i)}'`).join(",")})`).catch(() => []))
+    out.set(String(r.Id).slice(0, 15), { category: str(r.Category), name: str(r.Name) });
+  return out;
+}
+const policyFlags = (v: (f: string) => string | null) => ({ overage: !!v("UsageOveragePolicyId"), ratingFrequency: !!v("RatingFrequencyPolicyId"), aggregation: !!v("UsageAggregationPolicyId"), commitment: !!v("UsageCommitmentPolicyId") });
+const key15 = (id: string | null) => (id ? id.slice(0, 15) : "");
+
+async function usageModelRules(ctx: RuleContext, issues: RuleIssue[]) {
+  const e = (f: string) => str(ctx.effective[f]);
+  const push = (list: ModelRuleIssue[]) => list.forEach(i => issues.push({ check: "rules", severity: "error", field: i.field, message: i.message }));
+  const children = ctx.draftChildren ?? [];
+  switch (ctx.moduleKey) {
+    case "um-usage-products": {
+      if (ctx.mode !== "create") return;
+      const purs = children.filter(c => c.moduleKey === "um-product-usage-resources");
+      const cats = await resourceCategories(ctx.client, purs.map(p => refOf(p, "UsageResourceId")));
+      const resources: ModelRuleResource[] = purs.map(p => { const cat = cats.get(key15(refOf(p, "UsageResourceId"))); return {
+        name: cat?.name ?? p.references?.UsageResourceId?.name ?? null, category: cat?.category ?? null,
+        grants: (p.children ?? []).filter(g => g.moduleKey === "um-product-usage-grants").map(g => ({ label: str(g.fields?.Label), type: str(g.fields?.Type) })),
+        policies: (p.children ?? []).filter(x => x.moduleKey === "um-product-usage-resource-policies").map(x => policyFlags(f => refOf(x, f))) }; });
+      push(usageModelIssues(e("UsageModelType"), resources));
+      return;
+    }
+    case "um-product-usage-resources": {
+      if (ctx.mode !== "create" || !e("ProductId")) return;
+      const prod = (await productModels(ctx.client, [e("ProductId")])).get(key15(e("ProductId")));
+      const cat = (await resourceCategories(ctx.client, [e("UsageResourceId")])).get(key15(e("UsageResourceId")));
+      push(usageModelIssues(prod?.model, [{ name: cat?.name ?? null, category: cat?.category ?? null,
+        grants: children.filter(g => g.moduleKey === "um-product-usage-grants").map(g => ({ label: str(g.fields?.Label), type: str(g.fields?.Type) })),
+        policies: children.filter(x => x.moduleKey === "um-product-usage-resource-policies").map(x => policyFlags(f => refOf(x, f))) }]));
+      return;
+    }
+    case "um-product-usage-resource-policies":
+    case "um-product-usage-grants": {
+      const pur = e("ProductUsageResourceId");
+      if (!pur) return;
+      const [row] = await q(ctx.client, `SELECT Product.UsageModelType, UsageResource.Name, UsageResource.Category FROM ProductUsageResource WHERE Id = '${soqlEscape(pur)}' LIMIT 1`).catch(() => []);
+      if (!row) return;
+      const product = row.Product as { UsageModelType?: string | null } | null, res = row.UsageResource as { Name?: string | null; Category?: string | null } | null;
+      push(usageModelIssues(product?.UsageModelType ?? null, [{ name: res?.Name ?? null, category: res?.Category ?? null,
+        grants: ctx.moduleKey === "um-product-usage-grants" ? [{ label: e("Label"), type: e("Type") }] : [],
+        policies: ctx.moduleKey === "um-product-usage-resource-policies" ? [policyFlags(e)] : [] }]));
+      return;
+    }
+    case "um-grant-binding-policies": {
+      const pid = e("Product2Id");
+      const model = pid ? (await productModels(ctx.client, [pid])).get(key15(pid))?.model ?? null : undefined;
+      push(grantBindingIssues(model, e("GrantBindingType"), e("GrantBindingTargetType")));
+      return;
+    }
+    case "um-rate-cards": {
+      const entries = children.filter(c => c.moduleKey === "um-rate-card-entries");
+      if (!entries.length) return;
+      const models = await productModels(ctx.client, entries.map(x => refOf(x, "ProductId")));
+      push(rateCardModelIssues(e("Type"), entries.map(x => { const m = models.get(key15(refOf(x, "ProductId"))); return { productModel: m?.model ?? null, productName: m?.name ?? null, hasRate: x.fields?.Rate !== undefined && x.fields?.Rate !== null && x.fields?.Rate !== "" }; })));
+      return;
+    }
+    case "um-rate-card-entries": {
+      const card = e("RateCardId");
+      if (!card) return;
+      const [rc] = await q(ctx.client, `SELECT Type FROM RateCard WHERE Id = '${soqlEscape(card)}' LIMIT 1`).catch(() => []);
+      const m = (await productModels(ctx.client, [e("ProductId")])).get(key15(e("ProductId")));
+      const rate = ctx.effective.Rate;
+      push(rateCardModelIssues(str(rc?.Type), [{ productModel: m?.model ?? null, productName: m?.name ?? null, hasRate: rate !== undefined && rate !== null && rate !== "" }]));
+      return;
+    }
+  }
+}
+
 export function exactDuplicateRates(meta: Parameters<typeof findDuplicates>[0], values: Record<string, unknown>, rows: Record<string, unknown>[], selfId: string | null): RuleIssue[] {
   const others = rows.filter(r => !selfId || String(r.Id ?? "").slice(0, 15) !== selfId.slice(0, 15));
   return findDuplicates(meta, "TaxRate", values, others).map(({ row }) => ({ check: "rules" as const, severity: "error" as const, field: null,

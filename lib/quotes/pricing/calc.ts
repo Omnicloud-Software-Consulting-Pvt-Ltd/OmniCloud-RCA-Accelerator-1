@@ -12,7 +12,12 @@ export function lineTotal(quantity: number, unitPrice: number): number {
 /** Display-only line total: suppressed to 0 when the parent bundle's price already includes this child (§4.6, §5.6). Never affects the create payload. */
 export function displayLineTotal(draft: QuoteLineItemDraft): number {
   if (draft.pricingInclusion) return 0;
-  return lineTotal(draft.quantity, netUnitPrice(draft.unitPrice, draft.discountPercent));
+  return lineTotal(draft.quantity, netUnitPrice(displayUnitPrice(draft), draft.discountPercent));
+}
+
+/** Display-only unit price before the line discount: the attribute-based price when the seller configured one, else the Sales Price. */
+export function displayUnitPrice(draft: QuoteLineItemDraft): number {
+  return draft.attributePrice ? draft.attributePrice.unitPrice : draft.unitPrice;
 }
 
 export function flattenDraftTree(roots: QuoteLineItemDraft[]): QuoteLineItemDraft[] {

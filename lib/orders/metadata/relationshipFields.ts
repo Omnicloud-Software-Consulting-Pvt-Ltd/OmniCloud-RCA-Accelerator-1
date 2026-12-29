@@ -11,6 +11,7 @@ import {
 import { createTTLCache } from "@/lib/salesforce/cache";
 import { resolveOrderItemFieldSchema } from "@/lib/orders/metadata/lineItemFields";
 import type { BundleObjectDiscovery } from "@/lib/quotes/types";
+import { classifyPricingInclusionField } from "@/lib/quotes/metadata/relationshipFields";
 import type { OrderItemRelationshipFieldSchema } from "@/lib/orders/types";
 
 const oirSchemaCache = createTTLCache<OrderItemRelationshipFieldSchema>();
@@ -56,7 +57,11 @@ export async function resolveOrderItemRelationshipSchema(
         const quantityScaleMethodField = resolveField(describe, "QuantityScaleMethod", /^quantity scale method$/i);
         const relationshipTypeField =
           resolveField(describe, "ProductRelationshipTypeId", /^relationship type$/i) ?? findReferenceFieldByLabel(describe, /relationship type/i);
-        const pricingInclusionField = resolveField(describe, "IsComponentPriceIncluded", /price included/i);
+        // Boolean shape first, then the Revenue Cloud picklist (same as QuoteLineRelationship.AssociatedQuoteLinePricing).
+        const pricingInclusionField =
+          resolveField(describe, "IsComponentPriceIncluded", /price included/i) ??
+          resolveField(describe, "AssociatedOrderItemPricing", /associated.*pricing|pricing.*inclusion/i);
+        const pricingInclusionClassification = pricingInclusionField ? classifyPricingInclusionField(pricingInclusionField) : null;
 
         const mapped = new Set(
           [mainOrderItemField, associatedOrderItemField, relatedComponentField, quantityScaleMethodField, relationshipTypeField, pricingInclusionField]
@@ -76,6 +81,9 @@ export async function resolveOrderItemRelationshipSchema(
           quantityScaleMethodField: toFieldRef(quantityScaleMethodField),
           relationshipTypeField: toFieldRef(relationshipTypeField),
           pricingInclusionField: toFieldRef(pricingInclusionField),
+          pricingInclusionKind: pricingInclusionClassification?.kind ?? null,
+          pricingInclusionIncludedValue: pricingInclusionClassification?.includedValue ?? null,
+          pricingInclusionNotIncludedValue: pricingInclusionClassification?.notIncludedValue ?? null,
           requiredFieldsNotMapped,
         };
       }

@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { ErrorPanel, Field, GhostButton, Ic, PageShell, PrimaryButton, Section, Spinner, inputStyle, tokens } from "@/components/data/quotes/shared";
+import { ErrorPanel, Field, GhostButton, Ic, PrimaryButton, Section, Spinner, tokens } from "@/components/data/quotes/shared";
+import { JsonPreviewSection, RecordFormBody, RecordFormHeader, RecordFormShell, RecordSection, recordInputStyle } from "@/components/forms/RecordForm";
 import { Modal } from "@/components/data/billing/billingUi";
 import { quoteApiPost, toErrorPanelData, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
 import { ENVIRONMENT_LABEL, SERVER_SECURITY_TEXT, serverSecurityMessage, type ConnectionStatusResponse, type DocuSignEnvironment, type PublicConnection, type VerificationCheck } from "@/lib/contracts/docusign/types";
@@ -127,18 +128,16 @@ export default function DocuSignSettings({ isDark, onBack }: { isDark: boolean; 
   const keyReady = !!data?.encryptionReady;
 
   const header = (
-    <div style={{ padding: "16px 20px", borderBottom: `1px solid ${t.border}`, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexShrink: 0 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 16, fontWeight: 700, color: t.heading }}>
-        <Ic n="send" s={17} /> DocuSign Settings
-        {status && status !== "setup_required" && <ConnectionBadge isDark={isDark} status={status} />}
-      </div>
-      {onBack && <GhostButton label="Back to Contracts" icon="arrow-left" isDark={isDark} onClick={onBack} />}
-    </div>
+    <RecordFormHeader
+      isDark={isDark} icon="send" color="#FFC820" title="DocuSign Settings" onCancel={onBack} cancelLabel="Back to Contracts"
+      subtitle="Connect DocuSign · check the connection · troubleshooting"
+      badges={status && status !== "setup_required" ? <ConnectionBadge isDark={isDark} status={status} /> : undefined}
+    />
   );
 
   return (
-    <PageShell header={header}>
-      <div style={{ display: "flex", flexDirection: "column", gap: 14, padding: 20, maxWidth: 940 }}>
+    <RecordFormShell header={header}>
+      <RecordFormBody>
         {callback?.kind === "error" && <Note isDark={isDark} tone="bad"><strong>DocuSign was not connected.</strong> {callback.message}</Note>}
         {notice && <Note isDark={isDark} tone="ok">{notice}</Note>}
         {loadError && <Note isDark={isDark} tone="bad">{loadError}</Note>}
@@ -155,7 +154,7 @@ export default function DocuSignSettings({ isDark, onBack }: { isDark: boolean; 
         )}
 
         <HelpGuide isDark={isDark} redirectUri={data?.redirectUri ?? null} />
-      </div>
+      </RecordFormBody>
 
       {confirmDisconnect && (
         <Modal isDark={isDark} title="Disconnect DocuSign?" tone="warn" actions={<>
@@ -166,7 +165,7 @@ export default function DocuSignSettings({ isDark, onBack }: { isDark: boolean; 
           You can connect again at any time.
         </Modal>
       )}
-    </PageShell>
+    </RecordFormShell>
   );
 }
 
@@ -199,12 +198,12 @@ function ConnectSection({ isDark, data, keyReady, connected, editing, onEdit }: 
 
   if (connected && !editing) {
     return (
-      <Section title="1. Connect DocuSign" icon="link" isDark={isDark} right={<span style={{ fontSize: 11.5, fontWeight: 700, color: "#22C55E" }}>Done</span>}>
+      <RecordSection isDark={isDark} label="1. Connect DocuSign" icon="link" columns={0} index={0} right={<span style={{ fontSize: 11.5, fontWeight: 700, color: "#22C55E" }}>Done</span>}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
           <div style={{ fontSize: 12.5, color: t.body }}>Your Integration Key (<strong>{data.connection?.integrationKeyHint}</strong>) and Secret Key are saved securely on the server and are not shown again.</div>
           <GhostButton isDark={isDark} label="Change credentials" icon="edit" onClick={() => onEdit(true)} />
         </div>
-      </Section>
+      </RecordSection>
     );
   }
 
@@ -220,7 +219,7 @@ function ConnectSection({ isDark, data, keyReady, connected, editing, onEdit }: 
   const borderFor = (value: string, ok: boolean) => (value && !ok ? t.error : undefined);
 
   return (
-    <Section title="1. Connect DocuSign" icon="link" isDark={isDark}>
+    <RecordSection isDark={isDark} label="1. Connect DocuSign" icon="link" columns={0} index={0}>
       <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div>
           <div style={{ fontSize: 11.5, fontWeight: 600, color: t.dim, letterSpacing: 0.3, textTransform: "uppercase", marginBottom: 6 }}>Environment</div>
@@ -232,13 +231,13 @@ function ConnectSection({ isDark, data, keyReady, connected, editing, onEdit }: 
 
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 12 }}>
           <Field label="Integration Key (Client ID)" isDark={isDark} hint="Looks like 1a2b3c4d-1234-5678-9abc-1234567890ab" help={null}>
-            <input value={integrationKey} onChange={e => setIntegrationKey(e.target.value)} placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" style={{ ...inputStyle(t), borderColor: borderFor(integrationKey, keyOk) }} autoComplete="off" spellCheck={false} />
+            <input value={integrationKey} onChange={e => setIntegrationKey(e.target.value)} placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" style={{ ...recordInputStyle(isDark), borderColor: borderFor(integrationKey, keyOk) }} autoComplete="off" spellCheck={false} />
           </Field>
           <Field label="Secret Key (Client Secret)" isDark={isDark} hint="Sent once to the server, stored encrypted, never shown again." help={null}>
-            <input type="password" value={secretKey} onChange={e => setSecretKey(e.target.value)} placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" style={{ ...inputStyle(t), borderColor: borderFor(secretKey, secretOk) }} autoComplete="new-password" spellCheck={false} />
+            <input type="password" value={secretKey} onChange={e => setSecretKey(e.target.value)} placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" style={{ ...recordInputStyle(isDark), borderColor: borderFor(secretKey, secretOk) }} autoComplete="new-password" spellCheck={false} />
           </Field>
           <Field label="API Account ID (optional)" isDark={isDark} hint="Leave blank to use your default DocuSign account." help={null}>
-            <input value={accountId} onChange={e => setAccountId(e.target.value)} placeholder="Leave blank for your default account" style={{ ...inputStyle(t), borderColor: borderFor(accountId, acctOk) }} autoComplete="off" spellCheck={false} />
+            <input value={accountId} onChange={e => setAccountId(e.target.value)} placeholder="Leave blank for your default account" style={{ ...recordInputStyle(isDark), borderColor: borderFor(accountId, acctOk) }} autoComplete="off" spellCheck={false} />
           </Field>
         </div>
 
@@ -268,8 +267,9 @@ function ConnectSection({ isDark, data, keyReady, connected, editing, onEdit }: 
         </div>
         {!keyReady && <div role="status" style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: t.warn }}><Ic n="info" s={13} /> {serverSecurityMessage(data.serverSetup.reason)}</div>}
         <div style={{ fontSize: 11.5, color: t.dim }}>DocuSign will ask you to sign in and click <strong>Allow</strong>, then bring you back here and check the connection automatically.</div>
+        <JsonPreviewSection isDark={isDark} data={{ request: "POST /api/contracts/docusign/connect", body: { environment, integrationKey: integrationKey.trim(), secretKey: secretKey.trim() ? "•••••••• (hidden)" : "", accountId: accountId.trim() || undefined } }} description="The Secret Key is masked here; it is sent once over HTTPS and stored encrypted on the server." />
       </div>
-    </Section>
+    </RecordSection>
   );
 }
 
@@ -289,7 +289,7 @@ function StatusSection({ isDark, status, conn, keyReady, message, checks, verify
   );
   const disabledHint = !conn || !keyReady ? "Available after you connect DocuSign." : null;
   return (
-    <Section title="2. Connection Status" icon="activity" isDark={isDark} right={status !== "setup_required" ? <ConnectionBadge isDark={isDark} status={status} /> : undefined}>
+    <RecordSection isDark={isDark} label="2. Connection Status" icon="activity" columns={0} index={1} right={status !== "setup_required" ? <ConnectionBadge isDark={isDark} status={status} /> : undefined}>
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         {allOk && conn && <Note isDark={isDark} tone="ok"><strong>DocuSign connected successfully.</strong> {conn.accountName ?? "Your account"} · {ENVIRONMENT_LABEL[conn.environment]}</Note>}
         {status === "expired" && <Note isDark={isDark} tone="warn">The DocuSign connection has expired (DocuSign sign-ins end after 30 days without use). Click <strong>Reconnect</strong> and sign in to DocuSign again.</Note>}
@@ -327,7 +327,7 @@ function StatusSection({ isDark, status, conn, keyReady, message, checks, verify
           {disabledHint && <span style={{ fontSize: 11.5, color: t.dim }}>{disabledHint}</span>}
         </div>
       </div>
-    </Section>
+    </RecordSection>
   );
 }
 

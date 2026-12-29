@@ -39,8 +39,10 @@ export function buildOrderItemPayload(
   oiSchema: OrderItemFieldSchema,
   parentRealId: string | null,
   rootRealId: string | null,
+  /** Org-required header links set on every line (e.g. OrderItem.OrderActionId → the order's "Add" Order Action). */
+  extraFields: Record<string, unknown> | ((item: FlatDraftItem) => Record<string, unknown>) = {},
 ): Record<string, unknown> {
-  const payload: Record<string, unknown> = {};
+  const payload: Record<string, unknown> = { ...(typeof extraFields === "function" ? extraFields(item) : extraFields) };
   const d = item.draft;
   if (oiSchema.orderField) payload[oiSchema.orderField.apiName] = orderId;
   if (oiSchema.pricebookEntryField) payload[oiSchema.pricebookEntryField.apiName] = d.product.pricebookEntryId;
@@ -57,7 +59,10 @@ export function buildOrderItemPayload(
   // Only fall back to TotalPrice — and only then apply the Discount into the
   // total directly rather than sending both — when UnitPrice genuinely isn't
   // writable in this org (e.g. it's a calculated field).
-  const resolvedUnitPrice = d.unitPrice ?? d.product.listPrice;
+  // A bundle component "included in the bundle price" costs nothing on its own (the parent's price covers it) — exactly what the
+  // app shows (lib/quotes/pricing/calc.ts). Orders have no repricing call in most orgs to zero it afterwards, so send 0 here;
+  // otherwise the order total silently double-counts every included component.
+  const resolvedUnitPrice = d.pricingInclusion ? 0 : d.unitPrice ?? d.product.listPrice;
   if (oiSchema.unitPriceField && oiSchema.unitPriceWritable) {
     payload[oiSchema.unitPriceField.apiName] = resolvedUnitPrice;
     if (oiSchema.discountField) payload[oiSchema.discountField.apiName] = d.discountPercent;
@@ -109,6 +114,7 @@ export async function createInDependencyOrderedPasses(
   orderId: string,
   oiSchema: OrderItemFieldSchema,
   onStep: (step: BundleHierarchyStep) => void,
+  extraFields: Record<string, unknown> | ((item: FlatDraftItem) => Record<string, unknown>) = {},
 ): Promise<PassCreationResult> {
   const idByIndex = new Map<number, string>();
   const remaining = new Set(flatItems.map(i => i.index));
@@ -130,6 +136,7 @@ export async function createInDependencyOrderedPasses(
           item, orderId, oiSchema,
           item.parentIndex != null ? (idByIndex.get(item.parentIndex) ?? null) : null,
           item.rootIndex !== item.index ? (idByIndex.get(item.rootIndex) ?? null) : null,
+          extraFields,
         ),
       );
 
@@ -306,7 +313,14 @@ export async function createNativeBundleRelationships(
     if (oirSchema.associatedOrderItemField && childId) payload[oirSchema.associatedOrderItemField.apiName] = childId;
     if (oirSchema.relatedComponentField && edge.draft.relatedComponentId) payload[oirSchema.relatedComponentField.apiName] = edge.draft.relatedComponentId;
     if (oirSchema.relationshipTypeField && edge.draft.relationshipTypeId) payload[oirSchema.relationshipTypeField.apiName] = edge.draft.relationshipTypeId;
-    if (oirSchema.pricingInclusionField) payload[oirSchema.pricingInclusionField.apiName] = edge.draft.pricingInclusion;
+    if (oirSchema.pricingInclusionField) {
+      // Revenue Cloud: AssociatedOrderItemPricing is a picklist (IncludedInBundlePrice / NotIncludedInBundlePrice) that Salesforce
+      // requires on every bundle link ("Required fields are missing: [AssociatedOrderItemPricing]"); older orgs use a boolean.
+      const included = !!edge.draft.pricingInclusion;
+      payload[oirSchema.pricingInclusionField.apiName] = oirSchema.pricingInclusionKind === "picklist"
+        ? (included ? oirSchema.pricingInclusionIncludedValue : oirSchema.pricingInclusionNotIncludedValue)
+        : included;
+    }
 
     for (const ref of oirSchema.requiredFieldsNotMapped) {
       const field = describe.fields.find(f => f.name === ref.apiName);

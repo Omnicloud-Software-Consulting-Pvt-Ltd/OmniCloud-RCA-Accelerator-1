@@ -11,7 +11,8 @@ import { BrandLockup } from "@/components/brand/BrandLockup";
 import Fireflies from "@/components/Fireflies";
 import { type Environment } from "@/lib/utils";
 import { saveSession, clearSession, loadSession } from "@/lib/auth/session";
-import { loadIdentity, markSetupComplete, clearIdentity, clearSetup } from "@/lib/auth/identity";
+import { loadIdentity, markSetupComplete, clearIdentity, clearSetup, isSetupComplete } from "@/lib/auth/identity";
+import { takeReconnectReturn } from "@/lib/auth/reconnect";
 
 /* ── Eye toggle for secret fields ── */
 function EyeButton({ show, onToggle }: { show: boolean; onToggle: () => void }) {
@@ -232,6 +233,8 @@ export function SetupWizard() {
     if (sfResult || sfError) window.history.replaceState(null, "", window.location.pathname);
     if (sfResult === "connected") {
       const s = loadSession();
+      // "Reconnect Salesforce" from a page whose server session ended: setup is already complete, so go straight back there.
+      if (s && isSetupComplete()) { const back = takeReconnectReturn(); if (back) { router.replace(back); return; } }
       if (s) {
         setSfUser(s.displayName || s.username);
         setEnv(s.environment);
@@ -324,6 +327,7 @@ export function SetupWizard() {
         environment: user.environment,
         expiresAt: Date.now() + 8 * 60 * 60 * 1000,
       });
+      if (isSetupComplete()) { const back = takeReconnectReturn(); if (back) { router.replace(back); return; } }
       setSfUser(user.displayName ?? user.username);
       setStep(3);
     } catch {

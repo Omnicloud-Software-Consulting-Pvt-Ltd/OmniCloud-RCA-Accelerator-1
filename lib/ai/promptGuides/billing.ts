@@ -1,4 +1,11 @@
 import type { PromptGuideConfig } from "@/lib/ai/promptGuideConfig";
+import { DEMO, DEMO_LABEL, STORY, STORY_ADDRESS, STORY_LABEL } from "@/lib/ai/promptGuides/storyline";
+
+const S = STORY;
+const story = (step: string) => `${STORY_LABEL} · ${step}`;
+const demo = (what: string) => `${DEMO_LABEL} · ${what}`;
+/** Invoice numbers are assigned by Salesforce, so the examples can't know yours. */
+const INVOICE_NOTE = "Replace DOC-000000003 with the invoice number shown under Invoices (or on the order's billing page) — Salesforce numbers invoices itself.";
 
 /**
  * Prompt guides for the Revenue Cloud Billing workspaces that have their own AI prompt
@@ -31,7 +38,12 @@ export const billingPromptGuides: Record<string, PromptGuideConfig> = {
       "The policy chain is checked live: the policy needs a Default Billing Treatment with a valid Treatment Item. An inactive policy or treatment blocks the assignment; a Draft one only warns.",
       "If the product already has a different Billing Policy, the AI never overwrites it. You get a conflict prompt and must confirm the replacement yourself.",
     ],
-    example: { prompt: "Assign the Keyboard Monthly Billing Policy to the Keyboard product." },
+    example: { label: story("18. bill the main product"), prompt: `Assign the ${S.billingPolicy} to the ${S.laptop} product.`, details: [`The policy is the Revenue Cloud Billing example; the product is the Product example.`] },
+    moreExamples: [
+      { label: story("the accessory"), prompt: `Assign the ${S.billingPolicy} to the ${S.dock} product.` },
+      { label: story("the yearly service"), prompt: `Assign the Northwind Services Billing Policy to the ${S.support} product.` },
+      { label: demo("existing product"), prompt: "Assign the Billing Policy - Advance to the Desktop product.", details: ["Both exist in a Revenue Cloud demo org. If Desktop already has another policy you are asked before it is replaced."] },
+    ],
     multipleNote: "One prompt handles one Product and one Billing Policy. To assign more products, run it again for each one.",
     notes: [
       "To assign one policy to MANY products, use Billing Policies → Bulk Product Assignment (its own page, no AI key needed): it lists only products without a Billing Policy, never overwrites one, and verifies the policy's shared Billing Treatment Item.",
@@ -62,8 +74,12 @@ export const billingPromptGuides: Record<string, PromptGuideConfig> = {
       "Line names are matched against the invoice's real lines. If several lines or none match, the line is left for you to pick.",
       "Line Ids or allocations the AI produces are ignored. Allocations are always computed from the real invoice lines.",
     ],
-    example: { prompt: "Credit the Keyboard line of invoice DOC-… for Acme by 5 because one unit arrived damaged." },
-    multipleExample: { label: "Full line credit", prompt: "Credit the full amount of the Wireless Mouse line on invoice DOC-…." },
+    example: { label: story("damaged unit"), prompt: `Credit the ${S.dock} line of invoice DOC-000000003 for ${S.account} by 150 because one unit arrived damaged.`, details: [INVOICE_NOTE, "The invoice must be Posted."] },
+    multipleExample: { label: story("full line credit"), prompt: `Credit the full amount of the ${S.dock} line on invoice DOC-000000003.`, details: [INVOICE_NOTE] },
+    moreExamples: [
+      { label: story("goodwill credit spread across lines"), prompt: `Credit 500 on invoice DOC-000000003 for ${S.account} as a goodwill discount for the late delivery.` },
+      { label: demo("returned product"), prompt: `Credit the Mouse line of invoice DOC-000000001 for ${DEMO.account} by 10 because it was returned.` },
+    ],
     multipleNote: "One prompt fills one credit memo for one invoice. A single named line gets the whole credit. Use the manual allocation table to split it across several lines.",
     notes: [
       "Tax strategy and effective date are not read from the prompt. Set them in the form (they default to the org's first tax strategy and today).",
@@ -98,8 +114,13 @@ export const billingPromptGuides: Record<string, PromptGuideConfig> = {
       "Nothing is guessed: unknown amounts, quantities, prices or dates stay blank for you to fill in.",
       "Requests that aren't additional charges (refunds, credits, questions) are rejected with an explanation.",
     ],
-    example: { prompt: "Create a debit memo for Acme Corporation for ₹10,000 consisting of ₹6,000 installation and ₹4,000 premium support." },
-    multipleExample: { label: "Against an invoice, then post it", prompt: "Charge Acme Corporation an extra 500 for expedited shipping on invoice DOC-…, and post it." },
+    example: { label: story("create only (Draft)"), prompt: `Create a debit memo for ${S.account} for 1,000 consisting of 600 on-site installation and 400 data migration.`, details: ["Stays Draft — nothing is posted or billed."] },
+    multipleExample: { label: story("create and post, against an invoice"), prompt: `Charge ${S.account} an extra 250 for expedited shipping on invoice DOC-000000003, and post it.`, details: [INVOICE_NOTE] },
+    moreExamples: [
+      { label: story("post and bill"), prompt: `Create a debit memo for ${S.account} for 180 for a replacement ${S.dock} power adapter, post it and bill it in the next billing run.`, details: ["Salesforce adds a debit memo to the invoice its billing run creates for the account — the account needs a billing schedule that is due (e.g. the story order's)."] },
+      { label: story("post, bill and settle"), prompt: `Create a debit memo for ${S.account} for 90 for a handling fee, post it, bill it and settle it with a payment.`, details: ["The payment step asks you to confirm before it is created."] },
+      { label: demo("existing account and product"), prompt: `Create a debit memo for ${DEMO.account} for 75 for a replacement Mouse, product Mouse, and post it.` },
+    ],
     multipleNote: "One prompt creates one debit memo, which can have several charge lines.",
     notes: [
       "Lifecycle steps past Draft run only after the debit memo is created, one Salesforce step at a time. Steps such as starting a billing run or creating a payment ask for your confirmation first.",
@@ -129,7 +150,12 @@ export const billingPromptGuides: Record<string, PromptGuideConfig> = {
       "Salesforce status rules are respected. For example, a record can't go back to Draft, and a Treatment Item can't be edited once its treatment is no longer Draft. Such changes are explained in warnings, not applied.",
       "The edit always applies to the record you opened. Any other record Id from the AI is ignored.",
     ],
-    example: { prompt: "Set this billing policy to Active and use the Standard Monthly Treatment as the default treatment." },
+    example: { label: story("on the Northwind policy"), prompt: `Set this billing policy to Active and use the ${S.billingTreatment} as the default treatment.` },
+    moreExamples: [
+      { label: story("link a product"), prompt: `Link this billing policy to the ${S.dock} product.` },
+      { label: story("description"), prompt: "Change the description to Monthly billing for Northwind hardware." },
+      { label: demo("on any demo policy"), prompt: "Link this billing policy to the Desktop and Monitor products." },
+    ],
     multipleNote: "One prompt edits the one record you opened. To edit child records (e.g. treatment items), open each one and edit it there.",
     notes: [
       "The AI can't create new child records from the edit prompt. Use the create action for that.",
@@ -146,19 +172,24 @@ export const billingPromptGuides: Record<string, PromptGuideConfig> = {
     ],
     optionalFields: [
       { label: "Bill To Contact", hint: "A contact name, matched only against this order's Account contacts." },
-      { label: "Which address", hint: "Your words for which address on file to use, matched against the addresses Salesforce already has for the account." },
+      { label: "Which address", hint: "Type the address (\"set the billing and shipping address to 100 King Street West, Toronto, Ontario, M5X 1A9, Canada\") — it is pre-filled in Billing Details and replaces a wrong one — or name an address on file (\"the previous order's billing address\")." },
     ],
     capabilities: [
       "Applying Order Actions and Billing Treatments to the order products.",
-      "Setting the Bill To Contact and billing/shipping address from existing records.",
+      "Setting the Bill To Contact and the billing/shipping address — typed in the prompt or chosen from existing records.",
       "Activating the order, requesting billing schedules, generating and posting the invoice, and refreshing status.",
     ],
     interpretationNotes: [
       "Each step is checked against the order's live state. Steps that can't run yet (e.g. activate before setup is complete) are shown with the reason, and their Run button is disabled.",
-      "Contact and address wording only selects existing records. If several or none match, you pick in Billing Details.",
+      "Contacts are matched only against the order's Account. A typed address is pre-filled (not saved) — you review it and click Save Billing Details. Country / state are saved as ISO codes (CA / ON), which the tax rates match.",
       "Anything outside the fixed step list is listed as ignored rather than attempted.",
     ],
-    example: { prompt: "Bill the account's primary contact at their billing address, set up billing, activate the order and generate the invoice." },
+    example: { label: story("19. billing details for the order"), prompt: `Set the bill to contact to ${S.contact} and set both the billing address and the shipping address to ${STORY_ADDRESS}.`, details: ["Review the pre-filled Billing Details and click Save Billing Details."] },
+    moreExamples: [
+      { label: story("20. set up and activate"), prompt: "Set up billing, activate the order and create billing schedules." },
+      { label: story("21. invoice"), prompt: "Generate the invoice and post it.", details: ["With the Canada HST tax configuration in place, the invoice shows 13% tax on the taxable lines."] },
+      { label: demo("existing account"), prompt: `Bill ${DEMO.contact} at the previous order's billing address, set up billing and activate the order.` },
+    ],
     notes: [
       "The AI doesn't change products, quantities, prices or amounts on the order. Only the listed billing steps are supported.",
       "Activating the order and posting an invoice still ask for confirmation in their own dialogs.",
@@ -187,7 +218,11 @@ export const billingPromptGuides: Record<string, PromptGuideConfig> = {
       "Status and Type are not read from the prompt. They use the org's defaults, which you can change in the form.",
       "Line allocations from the AI are ignored. Allocation is computed against the invoice's real lines.",
     ],
-    example: { prompt: "Record a payment of 250 against invoice DOC-… for Acme, paid by bank transfer today." },
+    example: { label: story("22. partial payment"), prompt: `Record a payment of 500 against invoice DOC-000000003 for ${S.account}, paid by bank transfer today.`, details: [INVOICE_NOTE, "The invoice becomes Partially Settled."] },
+    moreExamples: [
+      { label: story("23. pay the rest"), prompt: "Record a payment for the full balance of invoice DOC-000000003, comments Final payment for the office refresh.", details: ["The invoice becomes Settled."] },
+      { label: demo("existing account"), prompt: `Record a payment for the full balance of invoice DOC-000000001 for ${DEMO.account}, paid today.` },
+    ],
     multipleNote: "One prompt records one payment against one invoice.",
     notes: [
       "Applying payments requires the Payment-related permission sets for your Salesforce user. If they're missing, the preview shows it as a failed check.",
@@ -216,8 +251,11 @@ export const billingPromptGuides: Record<string, PromptGuideConfig> = {
       "The AI never sets per-line amounts. You enter those in the allocation table if you chose manual allocation.",
       "Status and Type use the org's defaults.",
     ],
-    example: { prompt: "Settle invoice DOC-… for Acme for the full outstanding amount." },
-    multipleExample: { label: "Partial, split manually", prompt: "Settle 100 of invoice DOC-… and let me split it across the lines myself." },
+    example: { label: story("settle in full"), prompt: `Settle invoice DOC-000000003 for ${S.account} for the full outstanding amount.`, details: [INVOICE_NOTE] },
+    multipleExample: { label: story("partial, split manually"), prompt: "Settle 250 of invoice DOC-000000003 and let me split it across the lines myself." },
+    moreExamples: [
+      { label: demo("existing account"), prompt: `Settle invoice DOC-000000001 for ${DEMO.account} for the full outstanding amount, paid today.` },
+    ],
     multipleNote: "One prompt settles one invoice.",
     notes: [
       "Comments from the prompt aren't used in the settlement form.",
@@ -246,7 +284,12 @@ export const billingPromptGuides: Record<string, PromptGuideConfig> = {
       "The prompt is routed to one billing object that your org lets you create. The rest of the flow is the same as the Create workspace's AI prompt.",
       "Names are resolved against Salesforce. One match is selected; several or none are left for you to pick. Ids from the AI are rejected.",
     ],
-    example: { prompt: "Create a usage-based billing configuration for Cloud Backup where customers are charged per GB consumed." },
+    example: { label: story("17. billing policy + treatment"), prompt: `Create a billing policy ${S.billingPolicy} with a new treatment ${S.billingTreatment} that bills 100% in advance.` },
+    moreExamples: [
+      { label: story("split billing"), prompt: `Create a billing treatment Northwind Milestone Treatment for the ${S.billingPolicy} that bills 50% in advance and the remainder in arrears.` },
+      { label: story("payment term"), prompt: "Create a payment term Northwind Net 30 with payment due 30 days after the invoice date." },
+      { label: demo("existing products"), prompt: "Create a billing policy Hardware Arrears Billing Policy with a new treatment Hardware Arrears Treatment that bills 100% in arrears, and assign it to Desktop and Monitor." },
+    ],
     multipleNote: "One prompt creates one parent record plus its child records. For a second, unrelated object, run the assistant again.",
     notes: [
       "Billing Schedules and Invoices are generated by Salesforce from activated orders and can't be created from a prompt.",

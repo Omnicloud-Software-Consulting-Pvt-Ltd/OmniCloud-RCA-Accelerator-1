@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { Ic, tokens } from "./shared";
 import PricingRuleHistoryList from "./PricingRuleHistoryList";
-import CreatePricingRuleFlow from "./CreatePricingRuleFlow";
+import ProcedureBuilderChooser from "./ProcedureBuilderChooser";
 
 type View = { mode: "history" } | { mode: "create" };
 interface NavigatePatch { pv?: string | null }
@@ -63,7 +63,7 @@ export default function PricingRulesModule({
 
       <div className="flex-1 min-h-0" style={{ display: "flex", flexDirection: "column", overflow: view.mode === "history" ? "auto" : "hidden" }}>
         {view.mode === "history" && <PricingRuleHistoryList isDark={isDark} />}
-        {view.mode === "create" && <CreatePricingRuleFlow isDark={isDark} onDone={() => setView({ mode: "history" })} />}
+        {view.mode === "create" && <ProcedureBuilderChooser isDark={isDark} />}
       </div>
     </div>
   );

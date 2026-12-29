@@ -48,8 +48,28 @@ export async function createBillingRecords(client: SalesforceClient, draft: Bill
   const base = `/services/data/v${normalizeApiVersionNumber(client.apiVersion)}`;
   const requests: CompositeSubrequest[] = [];
   const orderedNodes = [...nodes].sort((a, b) => a.path.split(".").length - b.path.split(".").length || a.path.localeCompare(b.path));
+
+  // Modules that fix the record type (e.g. DRO Technical Products) — resolved in THIS org; refuse rather than create the wrong type.
+  const recordTypeIds = new Map<string, string>();
+  for (const node of orderedNodes) {
+    const rt = getBillingModule(node.moduleKey)?.recordTypeDeveloperName;
+    if (!rt || recordTypeIds.has(node.moduleKey)) continue;
+    const row = (await client.query<{ Id: string }>(`SELECT Id FROM RecordType WHERE SobjectType = '${soqlEscape(node.schema.sobject)}' AND DeveloperName = '${soqlEscape(rt)}' AND IsActive = true LIMIT 1`)).records[0];
+    if (!row) {
+      return {
+        ok: false, status: 422, code: "RECORD_TYPE_MISSING",
+        error: `Nothing was saved. This org has no active "${rt}" record type for ${node.schema.label}.`,
+        possibleCause: `Create or activate the ${rt} record type for ${node.schema.label} in Setup first.`,
+        validation, technical: { sobject: node.schema.sobject, recordType: rt },
+      };
+    }
+    recordTypeIds.set(node.moduleKey, row.Id);
+  }
+
   for (const node of orderedNodes) {
     const body: Record<string, unknown> = { ...node.payload };
+    const recordTypeId = recordTypeIds.get(node.moduleKey);
+    if (recordTypeId) body.RecordTypeId = recordTypeId;
     if (node.parentPath !== null && node.parentField) body[node.parentField] = `@{${refIdFor(node.parentPath)}.id}`;
     requests.push({ method: "POST", url: `${base}/sobjects/${node.schema.sobject}`, referenceId: refIdFor(node.path), body });
   }

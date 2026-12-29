@@ -16,8 +16,20 @@
  */
 
 import { TAX_MODULES } from "@/lib/taxes/modules";
+import { USAGE_MODULES } from "@/lib/usage/modules";
+import { DRO_MODULES } from "@/lib/dro/modules";
 
-export type BillingGroupId = "configuration" | "usage" | "operations" | "taxes";
+export type BillingGroupId = "configuration" | "usage" | "operations" | "taxes" | "usage-management" | "dro";
+
+/** A fixed list filter. `op` defaults to "="; `value: null` compares with null (e.g. "UsageModelType != null"). */
+export interface BillingListFilter { field: string; value: string | null; op?: "=" | "!=" }
+
+/** One SOQL condition for a list filter — shared by the record list and the dashboard counts. Field names are validated by callers. */
+export function listFilterCondition(f: BillingListFilter): string {
+  const op = f.op === "!=" ? "!=" : "=";
+  if (f.value === null) return `${f.field} ${op} null`;
+  return `${f.field} ${op} '${f.value.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+}
 
 export interface BillingColumnDef {
   id: string;
@@ -72,6 +84,8 @@ export interface BillingModuleDef {
   defaults?: Record<string, string | number | boolean>;
   /** Why `defaults` exist — shown next to the pre-filled fields and in the AI assumptions. */
   defaultsReason?: string;
+  /** Salesforce only accepts a NEW record with this field value (e.g. usage resources and rate card entries must be created Draft and activated afterwards). Checked by the shared validation on create only. */
+  createStatus?: { field: string; value: string; reason: string };
   /**
    * `defaults` only apply when the parent record's boolean flag has this value (e.g. items of a
    * NON-milestone treatment). The parent is either the draft parent or the record referenced by
@@ -88,7 +102,31 @@ export interface BillingModuleDef {
    */
   viewOnly?: string;
   /** Fixed equality filters applied to every list of this module (e.g. only Revenue Standard Tax decision tables). */
-  listFilter?: { field: string; value: string }[];
+  listFilter?: BillingListFilter[];
+  /**
+   * Restricts the create/edit FORM (and the AI's field list) to these fields plus any Salesforce-required ones — for objects such
+   * as Product2 whose describe has dozens of createable fields unrelated to the module. Detail views still show every field.
+   */
+  formFields?: string[];
+  /**
+   * Picklist values this app supports for a field (field API name → allowed values). The org's own active values are intersected with
+   * this list, so the form, the AI field list and validation only offer / accept these (e.g. Usage Model Type = Anchor only).
+   */
+  picklistAllow?: Record<string, string[]>;
+  /** false = lookups to this object never open this module (e.g. Product2 references keep opening the Products module). */
+  referenceTarget?: boolean;
+  /**
+   * Every record CREATED through this module gets this record type (RecordType.DeveloperName of the module's object), resolved per org
+   * at create time — e.g. DRO Technical Products (Salesforce only decomposes into Product2 records of the "Technical" record type).
+   */
+  recordTypeDeveloperName?: string;
+  /**
+   * AI analysis: when the AI leaves the record's Name empty, build it from resolved lookups — `{FieldApiName}` is replaced by that
+   * lookup's record name (spaces → "_"). Only used when every placeholder resolved; reported as an assumption.
+   */
+  aiNameTemplate?: string;
+  /** Module-specific rules appended to the AI analyst prompt for this object (also when it is created as a child record). */
+  aiHints?: string;
   /**
    * Taxes modules: the create page's AI analysis goes through the Tax Configuration Assistant (/api/taxes/assistant/*, tax
    * metadata at the taxes API version) for this object (candidates[0]) instead of the generic Billing AI analysis.
@@ -507,8 +545,8 @@ export const BILLING_MODULES: BillingModuleDef[] = [
     description: "Included / committed usage a product grants (e.g. 50 GB included per month) before overage is charged.",
     candidates: ["ProductUsageGrant"],
     columns: [
-      { id: "product", label: "Product", fields: ["ProductOfferId"] },
-      { id: "resource", label: "Usage Resource", fields: ["UsageResourceId"] },
+      { id: "product", label: "Product", fields: ["ProductOfferId", "UsageDefinitionProductId"] },
+      { id: "resource", label: "Usage Resource", fields: ["UsageResourceId", "ProductUsageResourceId"] },
       { id: "quantity", fields: ["Quantity"] },
       { id: "uom", label: "Unit", fields: ["UnitOfMeasureId"] },
       { id: "type", fields: ["Type"] },
@@ -621,8 +659,9 @@ export const BILLING_MODULES: BillingModuleDef[] = [
   },
 ];
 
-// The Taxes section's modules resolve through the same generic engine, but stay out of BILLING_MODULES (Billing dashboard/stats/AI).
-export const BILLING_MODULE_BY_KEY: Record<string, BillingModuleDef> = Object.fromEntries([...BILLING_MODULES, ...TAX_MODULES].map(m => [m.key, m]));
+// The Taxes and Usage Management sections' modules resolve through the same generic engine, but stay out of BILLING_MODULES
+// (Billing dashboard/stats/AI router).
+export const BILLING_MODULE_BY_KEY: Record<string, BillingModuleDef> = Object.fromEntries([...BILLING_MODULES, ...TAX_MODULES, ...USAGE_MODULES, ...DRO_MODULES].map(m => [m.key, m]));
 
 export function getBillingModule(key: string): BillingModuleDef | null {
   return BILLING_MODULE_BY_KEY[key] ?? null;

@@ -9,6 +9,8 @@ import { resolveProductFields } from "@/lib/products/server/productFieldResoluti
 import { parseProductPrice } from "@/lib/products/price";
 import type { ProductPayload } from "@/lib/products/types";
 import { configApiFor, executeProductUpdate, relationsOf, resolveRevenueConfig } from "@/lib/products/server/revenueConfig";
+import { describeRefresh, refreshPricingTables, stalePricingDataFor } from "@/lib/pricing/pricingDataFreshness";
+import { rampApiFor } from "@/lib/ramp/server/api";
 
 type Params = { params: Promise<{ id: string }> };
 
@@ -225,6 +227,24 @@ export async function PATCH(req: NextRequest, { params }: Params) {
     } catch (e) {
       if (isUnsupportedSObject(e as Error)) skipped.push({ step: "pricebookEntry", reason: "PricebookEntry not accessible in this org" });
       else errors.push({ step: "pricebookEntry", error: (e as Error).message });
+    }
+  }
+
+  /* ── Pricing data: same as Create (/api/sf/products/save). Salesforce prices quotes/orders from its Price Book Entry
+   * decision tables, so a changed price is invisible to pricing ("couldn't retrieve the product and price information")
+   * until those tables are refreshed. ── */
+  if (steps.pricebookEntry) {
+    try {
+      const api = rampApiFor(client, client.apiVersion);
+      const stale = await stalePricingDataFor(api, [id]);
+      if (stale.tables.length) {
+        const r = await refreshPricingTables(api, stale.tables, { sleep: ms => new Promise<void>(res => setTimeout(res, ms)), waitMs: 60_000 });
+        steps.pricingData = { refreshed: r.refreshed, pending: r.pending, failed: r.failed, message: describeRefresh(r) };
+        if (r.pending.length) warnings.push(`Pricing data is still refreshing in Salesforce (${r.pending.join(", ")}) — quotes can price this product once it finishes.`);
+        if (r.failed.length) warnings.push(`The price was saved, but Salesforce didn't refresh its pricing data, so quotes can't price this product yet: ${describeRefresh(r)}. Refresh the Price Book Entry decision tables (Setup → Decision Tables).`);
+      }
+    } catch (e) {
+      warnings.push(`The price was saved, but the pricing-data refresh couldn't be checked: ${(e as Error).message}`);
     }
   }
 

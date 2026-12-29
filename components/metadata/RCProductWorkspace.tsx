@@ -1,12 +1,13 @@
 "use client";
 
 import React, { useState, useCallback, useEffect } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion } from "framer-motion";
 import { loadSession } from "@/lib/auth/session";
-import { toCreatedSalesforceRecord } from "@/lib/salesforce/recordUrl";
+import { toCreatedSalesforceRecord, buildSalesforceRecordUrl } from "@/lib/salesforce/recordUrl";
+import { RecordPreviewScreen, RecordSuccessScreen, reviewFields } from "@/components/forms/RecordReview";
 import { useSalesforceSuccess } from "@/components/notifications/SalesforceSuccessContext";
 import {
-  Ic, FieldWrap, FInput, FSelect, FTextarea, SectionHeader, RCConfigCard, rcCssVars,
+  Ic, rcCssVars,
   autoCode, SELLING_MODELS, FAMILIES, CATEGORY_MAP, CATALOG_MAP,
 } from "@/components/metadata/shared/productFields";
 import FieldMappingTable from "@/components/metadata/shared/FieldMappingTable";
@@ -16,7 +17,7 @@ import { buildProductMappingRows } from "@/lib/products/ai/productMappingRows";
 import type { ProductPayload } from "@/lib/products/types";
 import type { DuplicateCheckResult } from "@/lib/duplicateDetection";
 import DuplicateRecordModal from "@/components/duplicates/DuplicateRecordModal";
-import PromptGuide from "@/components/ai/PromptGuide";
+import { RecordAiPrompt, RecordFormShell, RecordFormHeader, RecordFormBody, RecordFormFooter, RecordSection, RecordField, RecordInput, RecordSelect, RecordTextarea, RecordToggle, RecordNotice, RecordOutlineButton, RecordPrimaryButton, JsonPreviewSection } from "@/components/forms/RecordForm";
 import { ProductConfigurationPanel, RelationResolutionView } from "@/components/data/products/ProductConfigViews";
 import { RELATION_KEYS, RELATION_META, type ProductConfiguration, type RelationKey, type RevenueConfigResolution } from "@/lib/products/revenueConfig";
 import { promptGuideConfig } from "@/lib/ai/promptGuideConfig";
@@ -28,7 +29,6 @@ import { Disclosure, DISCLOSURE_LABELS, WarningsDisclosure } from "@/components/
 type ProductStatus = "Draft" | "Active" | "Archived";
 type ProductType = "simple" | "bundle";
 type DeployPhase = "idle" | "deploying" | "done";
-type PreviewTab = "visual" | "json";
 
 interface ProductState {
   productName: string;
@@ -62,6 +62,8 @@ interface StepResult {
   id?: string; name?: string; created?: boolean;
   matched?: { name: string }[]; items?: unknown[];
   pricebook?: string; unitPrice?: number;
+  /** Price Book Entry decision tables refreshed after the price was saved (steps.pricingData). */
+  refreshed?: string[];
   [k: string]: unknown;
 }
 interface DeployResult {
@@ -105,74 +107,6 @@ const EXAMPLE_PROMPTS = [
   "Smartwatch with AMOLED display, GPS, health monitoring, wireless charging",
   "Enterprise support contract billed quarterly for 2 years",
 ];
-
-/* ─────────────────────────────────────────────────────────────────────────────
- * Visual Preview Panel
- * ─────────────────────────────────────────────────────────────────────────── */
-function VisualPreview({ product, isDark }: { product: ProductState; isDark: boolean }) {
-  const rows = (items: [string, string][], accentColor: string) => (
-    <div className="space-y-1.5">
-      {items.map(([label, val]) => (
-        <div key={label} className="flex items-baseline justify-between gap-2">
-          <span className="text-[10px] shrink-0" style={{ color: "var(--rc-text-muted)" }}>{label}</span>
-          <span className="text-[11px] font-semibold font-mono text-right truncate max-w-[160px]"
-            style={{ color: val === "—" ? "var(--rc-text-muted)" : accentColor }}>
-            {val}
-          </span>
-        </div>
-      ))}
-    </div>
-  );
-
-  const card = (title: string, accent: string, content: React.ReactNode) => (
-    <div className="rounded-xl p-3" style={{ background: `${accent}08`, border: `1px solid ${accent}20` }}>
-      <p className="text-[9px] font-bold uppercase tracking-wider mb-2.5" style={{ color: `${accent}80` }}>{title}</p>
-      {content}
-    </div>
-  );
-
-  return (
-    <div className="space-y-2.5">
-      {card("Product Information", isDark ? "#1E90FF" : "#0968D3", rows([
-        ["Name", product.productName || "—"],
-        ["Code", product.productCode || "—"],
-        ["Family", product.family || "—"],
-        ["Category", product.category || "—"],
-        ["Type", product.productType || "—"],
-        ["Status", product.status],
-        ["Active", product.isActive ? "Yes" : "No"],
-        ["Unit", product.unitOfMeasure],
-        ...(product.productOwner ? [["Owner", product.productOwner] as [string, string]] : []),
-      ], isDark ? "#3AABFF" : "#1789B0"))}
-
-      {card("Revenue Cloud Core", isDark ? "#00D4FF" : "#0098CC", rows([
-        ["Catalog", product.catalog || "—"],
-        ["Selling Model", product.sellingModel || "—"],
-        ["Classification", product.classification || "—"],
-        ["Price Book", product.priceBook || "—"],
-        ["Base Price", formatProductPrice(product.basePrice, product.currencyIsoCode) || "—"],
-        ["Tax", product.taxIncluded === null ? "—" : product.taxIncluded ? "Included" : "Excluded"],
-      ], isDark ? "#00D4FF" : "#0098CC"))}
-
-      {card("Tax & Billing", isDark ? "#A78BFA" : "#6D28D9", rows([
-        ["Tax Policy", product.taxPolicy || "—"],
-        ["Tax Treatment", product.taxTreatment || "—"],
-        ["Tax Treatment Item", product.taxTreatmentItem || "—"],
-        ["Tax Engine", product.taxEngine || "—"],
-        ["Tax Code", product.taxCode || "—"],
-        ["Billing Policy", product.billingPolicy || "—"],
-        ["Billing Treatment", product.billingTreatment || "—"],
-        ["Billing Item", product.billingTreatmentItem || "—"],
-      ], isDark ? "#C4B5FD" : "#6D28D9"))}
-
-      {product.description && card("Description", isDark ? "#60B8FF" : "#1C6DBF", (
-        <p className="text-[11px] leading-relaxed" style={{ color: "var(--rc-text-primary)" }}>
-          {product.description}
-        </p>
-      ))}
-    </div>
-  );
-}
 
 /* ─────────────────────────────────────────────────────────────────────────────
  * Edit mode — pre-populate from the CURRENT Salesforce values, diff back a
@@ -250,7 +184,6 @@ export default function RCProductWorkspace({ isDark, editProductId, onSaved, onC
   const [deployError, setDeployError] = useState<string | null>(null);
   const [validationIssues, setValidationIssues] = useState<ValidationIssue[]>([]);
   const [showPreview, setShowPreview] = useState(false);
-  const [previewTab, setPreviewTab] = useState<PreviewTab>("visual");
   const [copied, setCopied] = useState(false);
   // Whether Product Code was explicitly set (by the user, or by an AI extraction that found one
   // in the prompt) rather than auto-derived from the Product Name — state, not a ref, because the
@@ -291,8 +224,6 @@ export default function RCProductWorkspace({ isDark, editProductId, onSaved, onC
   }, [editProductId]);
 
   const cssVars = rcCssVars(isDark);
-
-  const border = isDark ? "1px solid rgba(30,144,255,0.1)" : "1px solid rgba(0,71,171,0.18)";
 
   // Product Code auto-derives from Product Name as the user types, exactly like typing it in
   // manually always has — applied directly where productName changes (here, and in handleGenerate
@@ -583,12 +514,12 @@ export default function RCProductWorkspace({ isDark, editProductId, onSaved, onC
           records: [record],
         });
       }
-      onSaved?.();
+      // onSaved (back to Product History + refresh) now runs from the "Product Updated" screen's Back button.
     } catch {
       setDeployError("Network error — could not reach Salesforce");
       setDeployPhase("idle");
     }
-  }, [editContext, product, validate, notifySalesforceSuccess, onSaved]);
+  }, [editContext, product, validate, notifySalesforceSuccess]);
 
   /* ── Edit mode: block the form until the current Salesforce values have loaded ── */
   if (isEditMode && editLoad !== "ready") {
@@ -629,10 +560,14 @@ export default function RCProductWorkspace({ isDark, editProductId, onSaved, onC
     sellingModel:   product.sellingModel,
     productType:    product.productType,
     classification: product.classification || undefined,
-    productOwner:   product.productOwner || undefined,
-    priceBook:      product.priceBook || undefined,
-    basePrice:      product.basePrice || undefined,
+    // Same values Create Record sends (proceedToSave) — empty strings included, so the preview is the exact body.
+    productOwner:   product.productOwner,
+    priceBook:      product.priceBook,
+    basePrice:      product.basePrice,
     currencyIsoCode: product.currencyIsoCode || undefined,
+    ...Object.fromEntries(RELATION_KEYS.map(k => [k, product[k].trim() || undefined])),
+    taxCode:        product.taxCode.trim() || undefined,
+    relationIds:    Object.keys(product.relationIds).length ? product.relationIds : undefined,
   }, null, 2);
 
   const mappingRows = buildProductMappingRows(product, intent, codeIsManual);
@@ -644,694 +579,369 @@ export default function RCProductWorkspace({ isDark, editProductId, onSaved, onC
   };
 
   const categories = CATEGORY_MAP[product.family] ?? [];
+  const requiredFilled = [product.productName, product.productCode, product.family].filter(v => v.trim()).length;
+  const allRequired = requiredFilled === 3;
+  const deploying = deployPhase === "deploying";
+  const done = deployPhase === "done" && !!deployResult;
+  const dim = isDark ? "rgba(120,150,190,0.6)" : "rgba(0,15,55,0.55)";
+  const goToPreview = () => { if (validate().length === 0) setShowPreview(true); };
+  const cancel = onCancel;
+
+  const header = (
+    <RecordFormHeader
+      isDark={isDark}
+      icon="package"
+      color="#1E90FF"
+      title={isEditMode ? "Edit Product" : "Create Product"}
+      subtitle="3 sections · 3 required fields"
+      onCancel={cancel}
+      progress={{ filled: requiredFilled, total: 3 }}
+      badges={product.productName ? (
+        <>
+          {isEditMode && (
+            <span className="text-[9px] font-semibold px-2 py-0.5 rounded-full" style={{ background: "rgba(245,158,11,0.12)", border: "1px solid rgba(245,158,11,0.35)", color: "#F59E0B" }}>EDITING</span>
+          )}
+          <span className="text-[9px] font-semibold px-2 py-0.5 rounded-full"
+            style={{ background: statusColors[product.status].bg, border: `1px solid ${statusColors[product.status].border}`, color: statusColors[product.status].text }}>
+            {product.status}
+          </span>
+        </>
+      ) : undefined}
+    />
+  );
+
+  const footer = (
+    <RecordFormFooter isDark={isDark} onCancel={cancel}>
+      <RecordOutlineButton isDark={isDark} label="Validate" icon="check" onClick={() => { validate(); }} />
+      <RecordPrimaryButton isDark={isDark} label="Preview Record" icon="eye" disabled={!allRequired} onClick={goToPreview} />
+    </RecordFormFooter>
+  );
+
+  const deployItems = deployResult ? [
+    deployResult.steps.product        && { ok: true,  label: isEditMode ? "Product2 updated" : "Product2 created" },
+    deployResult.steps.catalog        && { ok: true,  label: `Catalog: ${(deployResult.steps.catalog as StepResult).name}` },
+    deployResult.steps.sellingModel   && { ok: true,  label: "Selling Model linked" },
+    deployResult.steps.unitOfMeasure  && { ok: true,  label: `Unit of Measure: ${(deployResult.steps.unitOfMeasure as StepResult).value}` },
+    deployResult.steps.taxPolicy      && { ok: true,  label: `Tax Policy assigned: ${(deployResult.steps.taxPolicy as StepResult).name}` },
+    deployResult.steps.billingPolicy  && { ok: true,  label: `Billing Policy assigned: ${(deployResult.steps.billingPolicy as StepResult).name}` },
+    ...(deployResult.verification ?? []).filter(v => v.passed).map(v => ({ ok: true, label: `Verified: ${v.label}` })),
+    deployResult.steps.classification && { ok: true,  label: `Classification: ${(deployResult.steps.classification as StepResult).value}` },
+    // Shows the UnitPrice Salesforce actually stored (read back server-side), not the form value.
+    deployResult.steps.pricebookEntry && { ok: true,  label: `Price saved: ${formatProductPrice((deployResult.steps.pricebookEntry as StepResult).unitPrice, (deployResult.steps.pricebookEntry as StepResult).currencyIsoCode as string | undefined)} in ${(deployResult.steps.pricebookEntry as StepResult).pricebook}` },
+    (deployResult.steps.pricingData?.refreshed as string[] | undefined)?.length ? { ok: true, label: `Pricing data refreshed: ${(deployResult.steps.pricingData!.refreshed as string[]).join(", ")}` } : undefined,
+    ...deployResult.errors.map(e => ({ ok: false, label: e.step === "pricebookEntry" ? `Price NOT saved: ${e.error}` : `Error: ${e.step} — ${e.error}` })),
+    ...deployResult.skipped.map(s => ({ ok: null,  label: `Skipped: ${s.step} — ${s.reason}` })),
+    ...(deployResult.warnings ?? []).map(w => ({ ok: null, label: w })),
+  ].filter(Boolean) as { ok: boolean | null; label: string }[] : [];
+
+  const jsonPreview = (
+    <JsonPreviewSection
+      isDark={isDark}
+      data={isEditMode && editContext
+        ? { request: `PATCH /api/sf/products/${editContext.id}`, body: { patch: buildEditPatch(product, editContext.original) } }
+        : { request: "POST /api/sf/products/save", body: JSON.parse(payloadJson) }}
+      description={isEditMode
+        ? "Only the fields you changed are sent — Save Changes updates this Product2, it never creates a new one."
+        : "What Create Record sends. The server creates the Product2, its Price Book Entry and Revenue Cloud links, then re-reads them from Salesforce."}
+    />
+  );
+
+  const duplicateModal = duplicateCheck && (
+    <DuplicateRecordModal
+      isDark={isDark}
+      kind="product"
+      requestedName={product.productName}
+      result={duplicateCheck}
+      onClose={() => {
+        const wasAdvisoryOnly = !duplicateCheck.isDuplicate;
+        setDuplicateCheck(null);
+        if (wasAdvisoryOnly) void proceedToSave();
+      }}
+      onChooseAnotherName={() => { setDuplicateCheck(null); setShowPreview(false); }}
+      onUseExisting={duplicateCheck.isDuplicate ? () => { setDuplicateCheck(null); onCancel?.(); } : undefined}
+      // "Continue Anyway" on an exact-name duplicate: re-submits with an explicit override that skips ONLY the
+      // duplicate-name gate — validation, price/config checks and Salesforce's own rules still apply on the server.
+      onContinue={duplicateCheck.isDuplicate && !editContext ? () => { setDuplicateCheck(null); void proceedToSave({ allowDuplicateName: true }); } : undefined}
+      continueLabel="Continue Anyway"
+    />
+  );
+
+  /* ── Record Created / Product Updated ── */
+  if (done && deployResult) {
+    const savedId = deployResult.salesforceId ?? editContext?.id ?? null;
+    const instanceUrl = loadSession()?.instanceUrl;
+    return (
+      <div className="flex flex-col h-full min-h-0" style={cssVars}>
+        <RecordSuccessScreen
+          isDark={isDark}
+          objectLabel="Product"
+          title={isEditMode ? "Product Updated" : "Product Created"}
+          recordId={savedId}
+          recordName={product.productName}
+          message={deployResult.priceError
+            ? `Created in Salesforce, but its price was NOT saved: ${deployResult.priceError}`
+            : isEditMode ? "Product updated in Salesforce." : "Product created in Salesforce."}
+          salesforceUrl={instanceUrl && savedId ? buildSalesforceRecordUrl(instanceUrl, "Product2", savedId) : null}
+          onCreateAnother={isEditMode ? undefined : handleReset}
+          createAnotherLabel="+ Create Another Product"
+          onReturn={isEditMode ? (onSaved ?? cancel) : cancel}
+          returnLabel={isEditMode ? "Back to Product History" : "Back to Products"}
+        >
+          <div className="flex flex-col gap-4">
+            <RecordSection isDark={isDark} icon="check-circle" label={isEditMode ? "What was updated" : "What was created"} columns={0}
+              right={
+                <button type="button" className="flex items-center gap-1 text-[10.5px] font-mono cursor-pointer" style={{ color: isDark ? "#3AABFF" : "#1789B0", background: "transparent", border: "none" }}
+                  onClick={() => { void navigator.clipboard.writeText(savedId ?? ""); setCopied(true); setTimeout(() => setCopied(false), 1600); }}>
+                  {savedId}<Ic n="copy" s={11} />{copied && <span style={{ color: "#00C875" }}>Copied</span>}
+                </button>
+              }>
+              <div className="flex flex-col gap-1">
+                {deployItems.map((item, i) => (
+                  <div key={i} className="flex items-center gap-1.5 text-[11.5px]" style={{ color: item.ok === true ? "#00C875" : item.ok === false ? "#FF4066" : dim }}>
+                    <Ic n={item.ok === true ? "check-circle" : item.ok === false ? "x-circle" : "info"} s={12} />
+                    {item.label}
+                  </div>
+                ))}
+              </div>
+            </RecordSection>
+            {deployResult.configuration && (
+              <ProductConfigurationPanel isDark={isDark} c={deployResult.configuration} verification={deployResult.verification} title="Final product configuration (re-read from Salesforce)" />
+            )}
+          </div>
+        </RecordSuccessScreen>
+      </div>
+    );
+  }
+
+  /* ── Preview Record (Core CRM-style review before saving) ── */
+  if (showPreview) {
+    const editPatch = isEditMode && editContext ? buildEditPatch(product, editContext.original) : null;
+    const changedKeys = editPatch ? Object.keys(editPatch) : [];
+    const fields = reviewFields([
+      ["Product Name", product.productName],
+      ["Product Code", product.productCode],
+      ["Product Status", product.status],
+      ["Is Active", product.isActive],
+      ["Product Type", product.productType === "bundle" ? "Bundle" : "Simple"],
+      ["Unit of Measure", product.unitOfMeasure],
+      ["Product Family", product.family],
+      ["Product Category", product.category],
+      ["Product Catalog", product.catalog],
+      ["Selling Model", product.sellingModel],
+      ["Product Classification", product.classification],
+      ["Product Owner", product.productOwner],
+      ["Price Book", product.priceBook],
+      ["Base Price", formatProductPrice(product.basePrice, product.currencyIsoCode)],
+      ["Currency", product.currencyIsoCode],
+      ["Tax Included", product.taxIncluded === null ? "" : product.taxIncluded ? "Included" : "Excluded"],
+      ["Tax Policy", product.taxPolicy],
+      ["Tax Treatment", product.taxTreatment],
+      ["Tax Treatment Item", product.taxTreatmentItem],
+      ["Tax Engine", product.taxEngine],
+      ["Tax Code", product.taxCode],
+      ["Billing Policy", product.billingPolicy],
+      ["Billing Treatment", product.billingTreatment],
+      ["Billing Treatment Item", product.billingTreatmentItem],
+    ]);
+    if (product.description) fields.push({ label: "Description", value: product.description, span: 2 });
+    const checks = [
+      { ok: validationIssues.length === 0, text: validationIssues.length === 0 ? "Required fields (Product Name, Product Code, Family) are filled." : validationIssues.map(i => `${i.field}: ${i.msg}`).join(" · ") },
+      ...(isEditMode
+        ? [{ ok: changedKeys.length > 0, icon: "edit", text: changedKeys.length > 0 ? `Only the changed fields are sent: ${changedKeys.join(", ")}. This updates the existing Product2 — it never creates a new one.` : "No changes to save." }]
+        : [
+          { ok: true, icon: "info", text: "Creates the Product2, its Price Book Entry and Revenue Cloud links, then re-reads them from Salesforce." },
+          { ok: true, icon: "search", text: "An exact-name duplicate check runs before the product is created." },
+        ]),
+      ...(relationsRequested
+        ? resolution
+          ? [
+            ...resolution.blockers.map(b => ({ ok: false, text: b })),
+            ...resolution.warnings.map(w => ({ ok: false, icon: "info", text: w })),
+            ...(resolution.blockers.length === 0 ? [{ ok: true, text: "Tax/Billing configuration resolved to existing Salesforce records." }] : []),
+          ]
+          : [{ ok: true, icon: "info", text: "Tax/Billing names are resolved to existing Salesforce records before anything is saved." }]
+        : []),
+      ...(product.taxIncluded !== null ? [{ ok: true, icon: "info", text: "Tax Included is not sent to Salesforce — Product2/PricebookEntry have no standard field for it." }] : []),
+    ];
+    return (
+      <div className="flex flex-col h-full min-h-0" style={cssVars}>
+        <RecordPreviewScreen
+          isDark={isDark}
+          objectLabel="Product"
+          recordName={product.productName || "New Product"}
+          icon="package"
+          color="#1E90FF"
+          fields={fields}
+          checks={checks}
+          saving={deploying || resolving}
+          savingLabel={isEditMode ? "Saving Changes…" : "Creating…"}
+          error={deployError ?? undefined}
+          onBack={() => { setShowPreview(false); setDeployError(null); }}
+          onCreate={isEditMode ? handleSaveEdit : handleDeploy}
+          onCancel={cancel}
+          createLabel={isEditMode ? "Save Changes" : "Create Record"}
+        >
+          {resolution && (
+            <RecordSection isDark={isDark} icon="dollar-sign" label="Tax & Billing Configuration" columns={0}>
+              <RelationResolutionView isDark={isDark} resolution={resolution} onPick={pickRelation} />
+            </RecordSection>
+          )}
+          {product.productName && (
+            <RecordSection isDark={isDark} icon="cpu" label="AI Field Mapping" columns={0}>
+              {/* Per-field AI extraction detail (Provided / Default / Not specified) — hidden until asked for. */}
+              <Disclosure isDark={isDark} label={`${DISCLOSURE_LABELS.ai} — field mapping`} icon="cpu">
+                <FieldMappingTable rows={mappingRows} />
+              </Disclosure>
+            </RecordSection>
+          )}
+          {jsonPreview}
+        </RecordPreviewScreen>
+        {duplicateModal}
+      </div>
+    );
+  }
 
   return (
-    <div className="flex flex-col h-full" style={cssVars}>
+    <RecordFormShell header={header} footer={footer} style={cssVars}>
+      <RecordFormBody>
+        {isEditMode && (
+          <RecordNotice isDark={isDark}>Editing an existing Salesforce product — Save Changes updates this record, it never creates a new one.</RecordNotice>
+        )}
+        {deployError && <RecordNotice isDark={isDark} tone="error">{deployError}</RecordNotice>}
 
-      {/* ── Workspace Header ── */}
-      <div className="px-6 py-5 shrink-0" style={{ borderBottom: border }}>
-        <div className="flex items-start justify-between gap-4">
-          <div className="flex items-start gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
-              style={{ background: "linear-gradient(135deg, rgba(30,144,255,0.18) 0%, rgba(0,212,255,0.12) 100%)", border: "1px solid rgba(30,144,255,0.22)", color: isDark ? "#1E90FF" : "#0968D3" }}>
-              <Ic n="package" s={18} />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-[18px] font-bold leading-tight truncate"
-                  style={{ color: isDark ? "white" : "#001F5B", letterSpacing: "-0.025em" }}>
-                  {product.productName || "Revenue Cloud Product Workspace"}
-                </h2>
-                {product.productName && (
-                  <div className="flex items-center gap-2 shrink-0">
-                    {isEditMode && (
-                      <span className="text-[9px] font-semibold px-2 py-0.5 rounded-full"
-                        style={{ background: "rgba(245,158,11,0.12)", border: "1px solid rgba(245,158,11,0.35)", color: "#F59E0B" }}>
-                        EDITING
-                      </span>
-                    )}
-                    <span className="text-[9px] font-mono px-2 py-0.5 rounded"
-                      style={{ background: isDark ? "rgba(30,144,255,0.08)" : "rgba(0,71,171,0.10)", border, color: isDark ? "#3AABFF" : "#0047AB" }}>
-                      {product.productCode || "—"}
-                    </span>
-                    <span className="text-[9px] font-semibold px-2 py-0.5 rounded-full"
-                      style={{ background: statusColors[product.status].bg, border: `1px solid ${statusColors[product.status].border}`, color: statusColors[product.status].text }}>
-                      {product.status}
-                    </span>
-                    <span className="text-[9px] font-mono px-2 py-0.5 rounded"
-                      style={{ background: "rgba(0,212,255,0.08)", border: "1px solid rgba(0,212,255,0.2)", color: isDark ? "#00D4FF" : "#0098CC" }}>
-                      EPC v62.0
-                    </span>
-                  </div>
-                )}
-                {!product.productName && (
-                  <span className="text-[9px] font-mono px-2 py-0.5 rounded"
-                    style={{ background: "rgba(0,212,255,0.08)", border: "1px solid rgba(0,212,255,0.2)", color: isDark ? "#00D4FF" : "#0098CC" }}>
-                    AI · EPC v62.0
-                  </span>
-                )}
-              </div>
-              <p className="text-[12px] mt-1 leading-relaxed" style={{ color: "var(--rc-text-muted)" }}>
-                {isEditMode
-                  ? "Editing an existing Salesforce product — Save Changes updates this record, it never creates a new one."
-                  : product.productName
-                    ? (product.description || "Revenue Cloud product workspace")
-                    : "Describe your product to auto-fill all fields, or fill manually and deploy to Salesforce."}
-              </p>
-            </div>
-          </div>
-
-          {isEditMode ? (
-            <motion.button onClick={onCancel}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-[11px] font-medium cursor-pointer shrink-0"
-              style={{ color: "var(--rc-text-muted)", border, background: "transparent" }}
-              whileHover={{ background: isDark ? "rgba(30,144,255,0.06)" : "rgba(0,71,171,0.09)" }}
-              whileTap={{ scale: 0.96 }}>
-              <Ic n="arrow-left" s={12} />Cancel
-            </motion.button>
-          ) : product.productName && (
-            <motion.button onClick={handleReset}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-[11px] font-medium cursor-pointer shrink-0"
-              style={{ color: "var(--rc-text-muted)", border, background: "transparent" }}
-              whileHover={{ background: isDark ? "rgba(30,144,255,0.06)" : "rgba(0,71,171,0.09)" }}
-              whileTap={{ scale: 0.96 }}>
-              <Ic n="plus" s={12} />New Product
-            </motion.button>
-          )}
-        </div>
-      </div>
-
-      {/* ── Body ── */}
-      <div className="flex-1 flex overflow-hidden">
-
-        {/* ── Main scrollable form ── */}
-        <div className="flex-1 overflow-y-auto" style={{ scrollbarWidth: "thin" }}>
-          <div className="px-6 py-5 space-y-8 pb-12">
-
-            {/* ═══════ SECTION 1: AI PRODUCT REQUIREMENT PROMPT ═══════ */}
-            <section>
-              <div className="flex items-center justify-between mb-4">
-                <div className="flex items-center gap-2">
-                  <motion.div
-                    className="w-5 h-5 rounded-md flex items-center justify-center"
-                    style={{ background: "linear-gradient(135deg, #0070D6 0%, #1E90FF 100%)", color: "white" }}
-                    animate={aiPhase === "generating"
-                      ? { boxShadow: ["0 0 0px #1E90FF", "0 0 12px #1E90FF", "0 0 0px #1E90FF"] }
-                      : {}}
-                    transition={{ duration: 1.2, repeat: Infinity }}>
-                    <Ic n="sparkles" s={12} />
-                  </motion.div>
-                  <span className="text-[11px] font-bold uppercase tracking-widest" style={{ color: "var(--rc-text-section)" }}>
-                    AI Product Requirement Prompt
-                  </span>
-                  {aiPhase === "done" && (
-                    <motion.span initial={{ opacity: 0, scale: 0.8 }} animate={{ opacity: 1, scale: 1 }}
-                      className="text-[9px] font-mono px-1.5 py-0.5 rounded"
-                      style={{ background: "rgba(0,212,255,0.1)", border: "1px solid rgba(0,212,255,0.25)", color: isDark ? "#00D4FF" : "#0098CC" }}>
-                      ✓ FIELDS FILLED
-                    </motion.span>
-                  )}
-                </div>
-              </div>
-
-              <p className="text-[11px] leading-relaxed mb-3" style={{ color: "var(--rc-text-muted)" }}>
-                Describe your product requirements in natural language. The AI will semantically infer Revenue Cloud structures — categories, catalogs, selling models, and classification — and auto-populate all fields.
-              </p>
-
-              {/* AI Prompt textarea */}
-              <div className="relative mb-3">
-                <textarea
-                  value={aiPrompt}
-                  onChange={e => setAiPrompt(e.target.value)}
-                  onKeyDown={e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) handleGenerate(); }}
-                  placeholder="Describe the product requirements in natural language…&#10;&#10;Example: Create Samsung Galaxy S25 mobile phone with black and green colors under Electronics family with yearly support subscription."
-                  rows={5}
-                  disabled={aiPhase === "generating"}
-                  className="w-full rounded-xl px-4 py-3.5 text-[13px] resize-none outline-none"
-                  style={{
-                    background: isDark ? "rgba(30,144,255,0.06)" : "rgba(30,144,255,0.04)",
-                    border: aiPhase === "generating"
-                      ? "1.5px solid rgba(30,144,255,0.45)"
-                      : "1.5px solid rgba(30,144,255,0.2)",
-                    color: "var(--rc-text-primary)",
-                    fontFamily: "inherit",
-                    lineHeight: 1.65,
-                    transition: "border-color 200ms",
-                  }}
-                  onFocus={e => (e.target.style.borderColor = "#1E90FF")}
-                  onBlur={e => (e.target.style.borderColor = aiPhase === "generating"
-                    ? "rgba(30,144,255,0.45)" : "rgba(30,144,255,0.22)")}
-                />
-                {/* Cmd/Ctrl+Enter hint */}
-                <div className="absolute bottom-2.5 right-3 text-[9px] font-mono pointer-events-none"
-                  style={{ color: isDark ? "rgba(30,144,255,0.4)" : "rgba(15,45,100,0.6)" }}>
-                  ⌘↵ to generate
-                </div>
-              </div>
-
-              {/* Quick examples */}
-              <div className="mb-3">
-                <p className="text-[9px] font-semibold uppercase tracking-widest mb-2" style={{ color: "var(--rc-text-muted)" }}>
-                  Quick examples — click to use:
-                </p>
+        {(
+          <>
+            {/* ═══════ AI PROMPT ═══════ */}
+            <RecordAiPrompt
+              isDark={isDark}
+              subject="product"
+              prompt={aiPrompt}
+              onPromptChange={setAiPrompt}
+              onGenerate={handleGenerate}
+              generating={aiPhase === "generating"}
+              placeholder="Describe the product requirements in natural language… e.g. Samsung Galaxy S25 mobile phone with black and green colors under Electronics family with yearly support subscription."
+              guide={promptGuideConfig.product}
+              status={aiPhase === "done"
+                ? <span className="flex items-center gap-1.5 text-[11px] font-medium" style={{ color: "#00C875" }}><Ic n="check-circle" s={13} />Fields filled from your prompt — review them below</span>
+                : undefined}
+            >
+              <div>
+                <p className="text-[10px] font-semibold mb-1.5" style={{ color: dim }}>Quick examples — click to use:</p>
                 <div className="flex flex-wrap gap-1.5">
                   {EXAMPLE_PROMPTS.map((ex, i) => (
-                    <motion.button key={i} onClick={() => setAiPrompt(ex)}
-                      className="text-left px-2.5 py-1 rounded-lg text-[10px] cursor-pointer"
-                      style={{ color: isDark ? "rgba(30,144,255,0.8)" : "#0047AB", border: "1px solid rgba(30,144,255,0.14)", background: "transparent" }}
-                      whileHover={{ background: "rgba(30,144,255,0.08)" }}
-                      whileTap={{ scale: 0.97 }}>
+                    <button key={i} type="button" onClick={() => setAiPrompt(ex)}
+                      className="text-left px-2.5 py-1 rounded-md text-[10.5px] cursor-pointer"
+                      style={{ color: isDark ? "rgba(0,212,255,0.85)" : "#0047AB", border: isDark ? "1px solid rgba(0,212,255,0.25)" : "1px solid rgba(0,71,171,0.3)", background: "transparent" }}>
                       {ex}
-                    </motion.button>
+                    </button>
                   ))}
                 </div>
               </div>
-
-              <div className="mb-3">
-                <PromptGuide isDark={isDark} config={promptGuideConfig.product} onUseExample={setAiPrompt} />
-              </div>
-
-              {/* Error */}
-              {aiError && (
-                <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-                  className="mb-3 px-3 py-2.5 rounded-lg flex items-start gap-2 text-[11px]"
-                  style={{ background: "rgba(232,68,68,0.08)", border: "1px solid rgba(232,68,68,0.2)", color: "#E84444" }}>
-                  <div className="mt-0.5 shrink-0"><Ic n="alert" s={13} /></div>
-                  {aiError}
-                </motion.div>
-              )}
-
-              {/* Generate button */}
-              <div className="flex items-center gap-3">
-                <motion.button
-                  onClick={handleGenerate}
-                  disabled={!aiPrompt.trim() || aiPhase === "generating"}
-                  className="flex items-center gap-2.5 px-5 py-2.5 rounded-xl text-[13px] font-semibold cursor-pointer"
-                  style={{
-                    background: aiPrompt.trim() && aiPhase !== "generating"
-                      ? "linear-gradient(135deg, #0070D6 0%, #00D4FF 100%)"
-                      : isDark ? "rgba(30,144,255,0.08)" : "rgba(30,144,255,0.06)",
-                    color: aiPrompt.trim() && aiPhase !== "generating" ? "white" : "var(--rc-text-muted)",
-                    border: "none",
-                    opacity: aiPrompt.trim() && aiPhase !== "generating" ? 1 : 0.55,
-                    boxShadow: aiPrompt.trim() && aiPhase !== "generating"
-                      ? "0 4px 20px rgba(30,144,255,0.35)"
-                      : "none",
-                    transition: "opacity 180ms, box-shadow 180ms",
-                  }}
-                  whileHover={aiPrompt.trim() && aiPhase !== "generating" ? { scale: 1.02, y: -1 } : {}}
-                  whileTap={aiPrompt.trim() && aiPhase !== "generating" ? { scale: 0.97 } : {}}
-                >
-                  {aiPhase === "generating" ? (
-                    <>
-                      <motion.span animate={{ rotate: 360 }} transition={{ duration: 1, repeat: Infinity, ease: "linear" }}>
-                        <Ic n="refresh" s={15} />
-                      </motion.span>
-                      Analyzing product requirements…
-                    </>
-                  ) : (
-                    <>
-                      <Ic n="sparkles" s={15} />
-                      Generate Revenue Cloud Payload
-                    </>
-                  )}
-                </motion.button>
-
-                {aiPhase === "done" && (
-                  <motion.div initial={{ opacity: 0, x: -8 }} animate={{ opacity: 1, x: 0 }}
-                    className="flex items-center gap-1.5 text-[11px] font-medium"
-                    style={{ color: "#00D4FF" }}>
-                    <Ic n="check-circle" s={14} />
-                    Fields auto-populated from AI
-                  </motion.div>
-                )}
-              </div>
+              {aiError && <RecordNotice isDark={isDark} tone="error">{aiError}</RecordNotice>}
               {aiNotes.length > 0 && (
-                <div className="mt-3">
-                  <WarningsDisclosure isDark={isDark} label="View Warnings & Diagnostics — requested but not applied" warnings={aiNotes} />
-                </div>
+                <WarningsDisclosure isDark={isDark} label="View Warnings & Diagnostics — requested but not applied" warnings={aiNotes} />
               )}
-            </section>
+            </RecordAiPrompt>
 
-            <div className="h-px" style={{ background: "var(--rc-divider)" }} />
-
-            {/* ═══════ SECTION 2: PRODUCT DETAILS ═══════ */}
-            <section>
-              <SectionHeader icon="package" label="Product Details" />
-
-              {/* Product Name */}
-              <div className="mb-4">
-                <FieldWrap label="Product Name *">
-                  <input
-                    value={product.productName}
-                    onChange={e => setField("productName", e.target.value)}
-                    placeholder="Enter product name…"
-                    className="w-full rounded-xl outline-none text-[16px] font-semibold px-4 py-3"
-                    style={{
-                      background: isDark ? "rgba(30,144,255,0.04)" : "rgba(0,71,171,0.08)",
-                      border: isDark ? "1px solid rgba(30,144,255,0.15)" : "1px solid rgba(0,71,171,0.22)",
-                      color: isDark ? "white" : "#001F5B",
-                      fontFamily: "inherit",
-                      letterSpacing: "-0.02em",
-                      transition: "border-color 180ms",
-                    }}
-                    onFocus={e => (e.target.style.borderColor = "#1E90FF")}
-                    onBlur={e => (e.target.style.borderColor = isDark ? "rgba(30,144,255,0.15)" : "rgba(0,71,171,0.22)")}
-                  />
-                </FieldWrap>
-              </div>
-
-              <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 mb-4">
-                <FieldWrap label="Product Code *">
-                  <FInput value={product.productCode}
-                    onChange={v => { setCodeIsManual(true); setField("productCode", v); }}
-                    placeholder="AUTO_GENERATED" mono />
-                </FieldWrap>
-                <FieldWrap label="Product Status">
-                  <FSelect value={product.status} onChange={v => setField("status", v as ProductStatus)}
-                    options={["Draft","Active","Archived"]} />
-                </FieldWrap>
-                <FieldWrap label="Product Type">
-                  <FSelect value={product.productType} onChange={v => setField("productType", v as ProductType)}
-                    options={["simple","bundle"]} />
-                </FieldWrap>
-                <FieldWrap label="Unit of Measure">
-                  {uomOptions && uomOptions.length > 0 ? (
-                    <FSelect value={product.unitOfMeasure} onChange={v => setField("unitOfMeasure", v)}
-                      options={product.unitOfMeasure && !uomOptions.some(u => u.toLowerCase() === product.unitOfMeasure.toLowerCase()) ? ["", product.unitOfMeasure, ...uomOptions] : ["", ...uomOptions]} />
-                  ) : (
-                    <FInput value={product.unitOfMeasure} onChange={v => setField("unitOfMeasure", v)} placeholder="validated against Salesforce" />
-                  )}
-                  {uomOptions && product.unitOfMeasure && !uomOptions.some(u => u.toLowerCase() === product.unitOfMeasure.toLowerCase()) && (
-                    <span className="text-[10px]" style={{ color: "#E84444" }}>Not a Unit of Measure in this org — it won&apos;t be applied.</span>
-                  )}
-                </FieldWrap>
-                <FieldWrap label="Is Active">
-                  <div className="flex gap-2 pt-0.5">
-                    {["Yes","No"].map(v => (
-                      <motion.button key={v}
-                        onClick={() => setField("isActive", v === "Yes")}
-                        className="flex-1 py-2 rounded-lg text-[11px] font-medium cursor-pointer"
-                        style={{
-                          background: (product.isActive ? "Yes" : "No") === v ? "rgba(30,144,255,0.14)" : "var(--rc-field-bg)",
-                          border: `1px solid ${(product.isActive ? "Yes" : "No") === v ? "rgba(30,144,255,0.35)" : "var(--rc-field-border)"}`,
-                          color: (product.isActive ? "Yes" : "No") === v ? (isDark ? "#1E90FF" : "#0968D3") : "var(--rc-text-muted)",
-                        }}
-                        whileTap={{ scale: 0.96 }}>{v}</motion.button>
-                    ))}
-                  </div>
-                </FieldWrap>
-                <FieldWrap label="Product Classification">
-                  <FInput value={product.classification} onChange={v => setField("classification", v)}
-                    placeholder="e.g. Mobile Phone" />
-                </FieldWrap>
-              </div>
-
-              <FieldWrap label="Description" span2>
-                <FTextarea value={product.description} onChange={v => setField("description", v)}
-                  placeholder="Enter product description…" rows={2} />
-              </FieldWrap>
-
+            {/* ═══════ PRODUCT DETAILS ═══════ */}
+            <RecordSection isDark={isDark} index={0} icon="package" label="Product Details">
+              <RecordField isDark={isDark} label="Product Name" required span={2} apiName="Name">
+                <RecordInput isDark={isDark} value={product.productName} onChange={v => setField("productName", v)} placeholder="Enter product name…" />
+              </RecordField>
+              <RecordField isDark={isDark} label="Product Code" required apiName="ProductCode" hint={codeIsManual ? undefined : "Generated from the name — edit to override"}>
+                <RecordInput isDark={isDark} value={product.productCode} onChange={v => { setCodeIsManual(true); setField("productCode", v); }} placeholder="AUTO_GENERATED" mono />
+              </RecordField>
+              <RecordField isDark={isDark} label="Product Status">
+                <RecordSelect isDark={isDark} value={product.status} onChange={v => setField("status", v as ProductStatus)} options={["Draft", "Active", "Archived"]} />
+              </RecordField>
+              <RecordField isDark={isDark} label="Product Type" apiName="Type">
+                <RecordSelect isDark={isDark} value={product.productType} onChange={v => setField("productType", v as ProductType)} options={[{ value: "simple", label: "Simple" }, { value: "bundle", label: "Bundle" }]} />
+              </RecordField>
+              <RecordField isDark={isDark} label="Unit of Measure" apiName="QuantityUnitOfMeasure"
+                error={uomOptions && product.unitOfMeasure && !uomOptions.some(u => u.toLowerCase() === product.unitOfMeasure.toLowerCase()) ? "Not a Unit of Measure in this org — it won't be applied." : undefined}>
+                {uomOptions && uomOptions.length > 0 ? (
+                  <RecordSelect isDark={isDark} value={product.unitOfMeasure} onChange={v => setField("unitOfMeasure", v)} placeholder="Select Unit of Measure…"
+                    options={product.unitOfMeasure && !uomOptions.some(u => u.toLowerCase() === product.unitOfMeasure.toLowerCase()) ? [product.unitOfMeasure, ...uomOptions] : uomOptions} />
+                ) : (
+                  <RecordInput isDark={isDark} value={product.unitOfMeasure} onChange={v => setField("unitOfMeasure", v)} placeholder="validated against Salesforce" />
+                )}
+              </RecordField>
+              <RecordField isDark={isDark} label="Is Active" apiName="IsActive">
+                <RecordToggle isDark={isDark} value={product.isActive} onChange={v => setField("isActive", v)} options={[{ label: "Yes", value: true }, { label: "No", value: false }]} />
+              </RecordField>
+              <RecordField isDark={isDark} label="Product Classification">
+                <RecordInput isDark={isDark} value={product.classification} onChange={v => setField("classification", v)} placeholder="e.g. Mobile Phone" />
+              </RecordField>
+              <RecordField isDark={isDark} label="Description" span={2} apiName="Description">
+                <RecordTextarea isDark={isDark} value={product.description} onChange={v => setField("description", v)} placeholder="Enter product description…" rows={3} />
+              </RecordField>
               {validationIssues.length > 0 && (
-                <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }}
-                  className="mt-3 px-3 py-2.5 rounded-lg flex items-start gap-2 text-[11px]"
-                  style={{ background: "rgba(232,68,68,0.07)", border: "1px solid rgba(232,68,68,0.18)", color: "#E84444" }}>
-                  <div className="mt-0.5 shrink-0"><Ic n="alert" s={13} /></div>
-                  <div>{validationIssues.map(i => i.msg ? `${i.field}: ${i.msg}` : i.field).join(" · ")}</div>
-                </motion.div>
-              )}
-            </section>
-
-            <div className="h-px" style={{ background: "var(--rc-divider)" }} />
-
-            {/* ═══════ SECTION 3: REVENUE CLOUD CONFIGURATION ═══════ */}
-            <section>
-              <SectionHeader icon="layers" label="Revenue Cloud Configuration" />
-
-              <div className="grid grid-cols-2 gap-3 mb-4">
-                <FieldWrap label="Product Family *">
-                  <FSelect value={product.family || ""} onChange={v => setField("family", v)}
-                    options={["", ...FAMILIES]} />
-                </FieldWrap>
-                <FieldWrap label="Product Category">
-                  <FSelect value={product.category || ""} onChange={v => setField("category", v)}
-                    options={["", ...categories]} />
-                </FieldWrap>
-                <FieldWrap label="Product Catalog">
-                  <FInput value={product.catalog} onChange={v => setField("catalog", v)}
-                    placeholder="Electronics Catalog" />
-                </FieldWrap>
-                <FieldWrap label="Selling Model">
-                  <FSelect value={product.sellingModel} onChange={v => setField("sellingModel", v)}
-                    options={["", ...SELLING_MODELS]} />
-                </FieldWrap>
-                <FieldWrap label="Product Owner">
-                  <FInput value={product.productOwner} onChange={v => setField("productOwner", v)}
-                    placeholder="e.g. jane.doe@company.com" />
-                </FieldWrap>
-                <FieldWrap label="Price Book">
-                  <FInput value={product.priceBook} onChange={v => setField("priceBook", v)}
-                    placeholder="Standard Price Book" />
-                </FieldWrap>
-                <FieldWrap label="Base Price">
-                  <FInput value={product.basePrice} onChange={v => setField("basePrice", v)}
-                    placeholder="0.00" type="number" />
-                </FieldWrap>
-                <FieldWrap label="Currency">
-                  <FInput value={product.currencyIsoCode} onChange={v => setField("currencyIsoCode", v)}
-                    placeholder="USD" />
-                </FieldWrap>
-                <FieldWrap label="Product Type (as stated)">
-                  <FInput value={product.productTypeRaw} onChange={v => setField("productTypeRaw", v)}
-                    placeholder="e.g. Physical" />
-                </FieldWrap>
-                <FieldWrap label="Tax Included">
-                  <div className="flex gap-2 pt-0.5">
-                    {([["Yes", true], ["No", false], ["Not specified", null]] as const).map(([label, v]) => (
-                      <motion.button key={label}
-                        onClick={() => setField("taxIncluded", v)}
-                        className="flex-1 py-2 rounded-lg text-[10.5px] font-medium cursor-pointer"
-                        style={{
-                          background: product.taxIncluded === v ? "rgba(30,144,255,0.14)" : "var(--rc-field-bg)",
-                          border: `1px solid ${product.taxIncluded === v ? "rgba(30,144,255,0.35)" : "var(--rc-field-border)"}`,
-                          color: product.taxIncluded === v ? (isDark ? "#1E90FF" : "#0968D3") : "var(--rc-text-muted)",
-                        }}
-                        whileTap={{ scale: 0.96 }}>{label}</motion.button>
-                    ))}
-                  </div>
-                </FieldWrap>
-              </div>
-              <p className="text-[10px] mt-1.5 leading-relaxed" style={{ color: "var(--rc-text-muted)" }}>
-                Tax Included is not sent to Salesforce — Product2/PricebookEntry have no standard field for it. It&apos;s tracked here so the prompt&apos;s meaning isn&apos;t lost.
-              </p>
-
-              {/* RC Config summary cards */}
-              {(product.catalog || product.category || product.sellingModel || product.classification) && (
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mt-2">
-                  {product.catalog        && <RCConfigCard icon="layers"       label="Catalog"         value={product.catalog}         color={isDark ? "#1E90FF" : "#0968D3"} />}
-                  {product.category       && <RCConfigCard icon="tag"          label="Category"        value={product.category}        color={isDark ? "#3AABFF" : "#1789B0"} sub={product.family} />}
-                  {product.sellingModel   && <RCConfigCard icon="zap"          label="Selling Model"   value={product.sellingModel}    color={isDark ? "#00D4FF" : "#0098CC"} />}
-                  {product.classification && <RCConfigCard icon="package"      label="Classification"  value={product.classification}  color={isDark ? "#60B8FF" : "#1C6DBF"} />}
-                  {product.priceBook      && <RCConfigCard icon="book-open"    label="Price Book"      value={product.priceBook}       color={isDark ? "#0070D6" : "#0047AB"} sub={formatProductPrice(product.basePrice, product.currencyIsoCode) || undefined} />}
-                  {product.productOwner   && <RCConfigCard icon="user"         label="Owner"           value={product.productOwner}    color="#2563EB" />}
+                <div className="sm:col-span-2">
+                  <RecordNotice isDark={isDark} tone="error">{validationIssues.map(i => i.msg ? `${i.field}: ${i.msg}` : i.field).join(" · ")}</RecordNotice>
                 </div>
               )}
-            </section>
+            </RecordSection>
 
-            <div className="h-px" style={{ background: "var(--rc-divider)" }} />
+            {/* ═══════ REVENUE CLOUD CONFIGURATION ═══════ */}
+            <RecordSection isDark={isDark} index={1} icon="layers" label="Revenue Cloud Configuration">
+              <RecordField isDark={isDark} label="Product Family" required apiName="Family">
+                <RecordSelect isDark={isDark} value={product.family || ""} onChange={v => setField("family", v)} placeholder="Select Product Family…" options={FAMILIES} />
+              </RecordField>
+              <RecordField isDark={isDark} label="Product Category">
+                <RecordSelect isDark={isDark} value={product.category || ""} onChange={v => setField("category", v)} placeholder={categories.length ? "Select Product Category…" : "Pick a Product Family first"} options={categories} />
+              </RecordField>
+              <RecordField isDark={isDark} label="Product Catalog">
+                <RecordInput isDark={isDark} value={product.catalog} onChange={v => setField("catalog", v)} placeholder="Electronics Catalog" />
+              </RecordField>
+              <RecordField isDark={isDark} label="Selling Model">
+                <RecordSelect isDark={isDark} value={product.sellingModel} onChange={v => setField("sellingModel", v)} placeholder="Select Selling Model…" options={SELLING_MODELS} />
+              </RecordField>
+              <RecordField isDark={isDark} label="Product Owner">
+                <RecordInput isDark={isDark} value={product.productOwner} onChange={v => setField("productOwner", v)} placeholder="e.g. jane.doe@company.com" />
+              </RecordField>
+              <RecordField isDark={isDark} label="Price Book">
+                <RecordInput isDark={isDark} value={product.priceBook} onChange={v => setField("priceBook", v)} placeholder="Standard Price Book" />
+              </RecordField>
+              <RecordField isDark={isDark} label="Base Price" apiName="UnitPrice">
+                <RecordInput isDark={isDark} type="number" value={product.basePrice} onChange={v => setField("basePrice", v)} placeholder="0.00" />
+              </RecordField>
+              <RecordField isDark={isDark} label="Currency" apiName="CurrencyIsoCode">
+                <RecordInput isDark={isDark} value={product.currencyIsoCode} onChange={v => setField("currencyIsoCode", v)} placeholder="USD" />
+              </RecordField>
+              <RecordField isDark={isDark} label="Product Type (as stated)">
+                <RecordInput isDark={isDark} value={product.productTypeRaw} onChange={v => setField("productTypeRaw", v)} placeholder="e.g. Physical" />
+              </RecordField>
+              <RecordField isDark={isDark} label="Tax Included" hint="Not sent to Salesforce — Product2/PricebookEntry have no standard field for it. Kept so the prompt's meaning isn't lost.">
+                <RecordToggle isDark={isDark} value={product.taxIncluded} onChange={v => setField("taxIncluded", v)} options={[{ label: "Yes", value: true }, { label: "No", value: false }, { label: "Not specified", value: null }]} />
+              </RecordField>
+            </RecordSection>
 
-            {/* ═══════ SECTION 4: TAX & BILLING CONFIGURATION ═══════ */}
-            <section>
-              <SectionHeader icon="dollar-sign" label="Tax & Billing Configuration" />
-              <div className="grid grid-cols-2 gap-3 mb-3">
-                {([...RELATION_KEYS.filter(k => k.startsWith("tax")), "taxCode" as const, ...RELATION_KEYS.filter(k => k.startsWith("billing"))]).map(k => (
-                  <FieldWrap key={k} label={k === "taxCode" ? "Tax Code (verified)" : `${RELATION_META[k].label}${RELATION_META[k].direct ? "" : " (related)"}`}>
-                    <FInput value={product[k]} onChange={v => setProduct(p => ({ ...p, [k]: v, relationIds: k === "taxCode" ? p.relationIds : Object.fromEntries(Object.entries(p.relationIds).filter(([rk]) => rk !== k)) }))}
-                      placeholder={k === "taxCode" ? "e.g. OC_GST_18" : `existing ${k === "taxEngine" ? "engine" : "record"} name`} />
-                  </FieldWrap>
-                ))}
-              </div>
-              <p className="text-[10px] mb-2 leading-relaxed" style={{ color: "var(--rc-text-muted)" }}>
-                Only Tax Policy and Billing Policy are Product2 fields (TaxPolicyId / BillingPolicyId). Treatments, items and the engine are related records — they are resolved through the policy and verified, never written to Product2. Names are resolved to existing Salesforce records; nothing is created.
-              </p>
-              <motion.button onClick={() => void checkRelations()} disabled={resolving || !relationsRequested}
-                className="px-3 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer"
-                style={{ border: "1px solid rgba(30,144,255,0.3)", color: isDark ? "#1E90FF" : "#0968D3", background: "transparent", opacity: relationsRequested ? 1 : 0.5 }}
-                whileTap={{ scale: 0.97 }}>{resolving ? "Checking in Salesforce…" : "Check in Salesforce"}</motion.button>
-              {resolution && <div className="mt-3"><RelationResolutionView isDark={isDark} resolution={resolution} onPick={pickRelation} /></div>}
+            {/* ═══════ TAX & BILLING CONFIGURATION ═══════ */}
+            <RecordSection isDark={isDark} index={2} icon="dollar-sign" label="Tax & Billing Configuration"
+              description="Only Tax Policy and Billing Policy are Product2 fields (TaxPolicyId / BillingPolicyId). Treatments, items and the engine are related records — they are resolved through the policy and verified, never written to Product2. Names are resolved to existing Salesforce records; nothing is created."
+              right={
+                <RecordOutlineButton isDark={isDark} label={resolving ? "Checking in Salesforce…" : "Check in Salesforce"} icon="search" disabled={resolving || !relationsRequested} onClick={() => void checkRelations()} />
+              }>
+              {([...RELATION_KEYS.filter(k => k.startsWith("tax")), "taxCode" as const, ...RELATION_KEYS.filter(k => k.startsWith("billing"))]).map(k => (
+                <RecordField key={k} isDark={isDark} label={k === "taxCode" ? "Tax Code (verified)" : `${RELATION_META[k].label}${RELATION_META[k].direct ? "" : " (related)"}`}>
+                  <RecordInput isDark={isDark} value={product[k]}
+                    onChange={v => setProduct(p => ({ ...p, [k]: v, relationIds: k === "taxCode" ? p.relationIds : Object.fromEntries(Object.entries(p.relationIds).filter(([rk]) => rk !== k)) }))}
+                    placeholder={k === "taxCode" ? "e.g. OC_GST_18" : `existing ${k === "taxEngine" ? "engine" : "record"} name`} />
+                </RecordField>
+              ))}
+              {resolution && <div className="sm:col-span-2"><RelationResolutionView isDark={isDark} resolution={resolution} onPick={pickRelation} /></div>}
               {Object.keys(product.relationIds).length > 0 && (
-                <p className="text-[10px] mt-1.5" style={{ color: "var(--rc-text-muted)" }}>Selected: {Object.entries(product.relationIds).map(([k, id]) => `${RELATION_META[k as RelationKey].label} ${id}`).join(" · ")} — click Check in Salesforce to re-verify.</p>
+                <p className="sm:col-span-2 text-[10.5px]" style={{ color: dim }}>Selected: {Object.entries(product.relationIds).map(([k, id]) => `${RELATION_META[k as RelationKey].label} ${id}`).join(" · ")} — click Check in Salesforce to re-verify.</p>
               )}
-            </section>
+            </RecordSection>
 
-            {deployResult?.configuration && (
-              <>
-                <div className="h-px" style={{ background: "var(--rc-divider)" }} />
-                <section>
-                  <ProductConfigurationPanel isDark={isDark} c={deployResult.configuration} verification={deployResult.verification} title="Final product configuration (re-read from Salesforce)" />
-                </section>
-              </>
-            )}
+          </>
+        )}
 
-          </div>
-        </div>
+        {jsonPreview}
+      </RecordFormBody>
 
-        {/* ── Right panel: Preview + Deploy ── */}
-        <div className="w-72 shrink-0 flex flex-col overflow-hidden"
-          style={{ borderLeft: border, background: "var(--rc-panel-bg)" }}>
-
-          <div className="flex-1 overflow-y-auto p-4" style={{ scrollbarWidth: "none" }}>
-
-            {/* Panel header */}
-            <div className="flex items-center gap-2 mb-4">
-              <div style={{ color: isDark ? "#1E90FF" : "#0968D3" }}><Ic n="rocket" s={14} /></div>
-              <span className="text-[12px] font-bold" style={{ color: isDark ? "white" : "#001F5B", letterSpacing: "-0.01em" }}>
-                Deploy &amp; Preview
-              </span>
-              {deployPhase === "done" && deployResult && (
-                <motion.span initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-                  className="ml-auto text-[9px] font-mono px-1.5 py-0.5 rounded"
-                  style={{ background: "rgba(0,212,255,0.1)", border: "1px solid rgba(0,212,255,0.25)", color: isDark ? "#00D4FF" : "#0098CC" }}>
-                  ✓ LIVE
-                </motion.span>
-              )}
-            </div>
-
-            {/* Deploy result */}
-            <AnimatePresence>
-              {deployPhase === "done" && deployResult && (
-                <motion.div
-                  initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}
-                  className="mb-4 px-3 py-3 rounded-xl"
-                  style={{ background: "rgba(30,144,255,0.07)", border: "1px solid rgba(30,144,255,0.20)" }}>
-                  <div className="text-[10px] font-semibold mb-2" style={{ color: isDark ? "#1E90FF" : "#0968D3" }}>{isEditMode ? "Product Updated in Salesforce" : "Product Created in Salesforce"}</div>
-                  <div className="flex items-center gap-2 mb-2.5">
-                    <span className="text-[9px] font-mono" style={{ color: isDark ? "rgba(30,144,255,0.6)" : "rgba(15,45,100,0.6)" }}>ID</span>
-                    <span className="text-[11px] font-mono font-semibold truncate flex-1" style={{ color: isDark ? "#3AABFF" : "#1789B0" }}>{deployResult.salesforceId}</span>
-                    <motion.button onClick={() => {
-                      navigator.clipboard.writeText(deployResult.salesforceId ?? "");
-                      setCopied(true); setTimeout(() => setCopied(false), 1600);
-                    }} style={{ color: isDark ? "rgba(0,212,255,0.6)" : "rgba(0,152,204,0.7)", flexShrink: 0 }} whileTap={{ scale: 0.9 }}>
-                      <Ic n="copy" s={11} />
-                    </motion.button>
-                    {copied && <span className="text-[9px]" style={{ color: isDark ? "#00D4FF" : "#0098CC" }}>Copied!</span>}
-                  </div>
-                  <div className="flex flex-col gap-0.5">
-                    {[
-                      deployResult.steps.product        && { ok: true,  label: isEditMode ? "Product2 updated" : "Product2 created" },
-                      deployResult.steps.catalog        && { ok: true,  label: `Catalog: ${(deployResult.steps.catalog as StepResult).name}` },
-                      deployResult.steps.sellingModel   && { ok: true,  label: "Selling Model linked" },
-                      deployResult.steps.unitOfMeasure  && { ok: true,  label: `Unit of Measure: ${(deployResult.steps.unitOfMeasure as StepResult).value}` },
-                      deployResult.steps.taxPolicy      && { ok: true,  label: `Tax Policy assigned: ${(deployResult.steps.taxPolicy as StepResult).name}` },
-                      deployResult.steps.billingPolicy  && { ok: true,  label: `Billing Policy assigned: ${(deployResult.steps.billingPolicy as StepResult).name}` },
-                      ...(deployResult.verification ?? []).filter(v => v.passed).map(v => ({ ok: true, label: `Verified: ${v.label}` })),
-                      deployResult.steps.classification && { ok: true,  label: `Classification: ${(deployResult.steps.classification as StepResult).value}` },
-                      // Shows the UnitPrice Salesforce actually stored (read back server-side), not the form value.
-                      deployResult.steps.pricebookEntry && { ok: true,  label: `Price saved: ${formatProductPrice((deployResult.steps.pricebookEntry as StepResult).unitPrice, (deployResult.steps.pricebookEntry as StepResult).currencyIsoCode as string | undefined)} in ${(deployResult.steps.pricebookEntry as StepResult).pricebook}` },
-                      ...deployResult.errors.map(e => ({ ok: false, label: e.step === "pricebookEntry" ? `Price NOT saved: ${e.error}` : `Error: ${e.step} — ${e.error}` })),
-                      ...deployResult.skipped.map(s => ({ ok: null,  label: `Skipped: ${s.step} — ${s.reason}` })),
-                      ...(deployResult.warnings ?? []).map(w => ({ ok: null, label: w })),
-                    ].filter(Boolean).map((item, i) => (
-                      <div key={i} className="flex items-center gap-1.5 text-[10px]" style={{
-                        color: item!.ok === true ? "#00C875" : item!.ok === false ? "#FF4066" : "var(--rc-text-muted)"
-                      }}>
-                        <Ic n={item!.ok === true ? "check-circle" : item!.ok === false ? "x-circle" : "info"} s={11} />
-                        {item!.label}
-                      </div>
-                    ))}
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
-
-            {/* Deploy error */}
-            {deployError && (
-              <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-                className="mb-3 px-3 py-2 rounded-lg text-[10px]"
-                style={{ background: "rgba(232,68,68,0.08)", border: "1px solid rgba(232,68,68,0.18)", color: "#E84444" }}>
-                {deployError}
-              </motion.div>
-            )}
-
-            {/* Action buttons */}
-            <div className="flex flex-col gap-2 mb-4">
-              {/* Validate */}
-              <motion.button
-                onClick={() => { const issues = validate(); if (issues.length === 0) setValidationIssues([]); }}
-                className="flex items-center justify-center gap-2 py-2 rounded-lg text-[11px] font-medium cursor-pointer"
-                style={{ color: isDark ? "rgba(30,144,255,0.85)" : "#0047AB", border: "1px solid rgba(30,144,255,0.2)", background: "transparent" }}
-                whileHover={{ background: "rgba(30,144,255,0.07)" }}
-                whileTap={{ scale: 0.96 }}>
-                <Ic n="check-square" s={12} />Validate Configuration
-              </motion.button>
-
-              {/* Preview Payload */}
-              <motion.button
-                onClick={() => setShowPreview(v => !v)}
-                className="flex items-center justify-center gap-2 py-2 rounded-lg text-[11px] font-medium cursor-pointer"
-                style={{ color: isDark ? "rgba(30,144,255,0.85)" : "#0047AB", border: "1px solid rgba(30,144,255,0.2)", background: "transparent" }}
-                whileHover={{ background: "rgba(30,144,255,0.07)" }}
-                whileTap={{ scale: 0.96 }}>
-                <Ic n={showPreview ? "eye-off" : "eye"} s={12} />
-                {showPreview ? "Hide Preview" : "Preview Payload"}
-              </motion.button>
-            </div>
-
-            {/* Preview panel */}
-            <AnimatePresence>
-              {showPreview && (
-                <motion.div
-                  initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.22 }}
-                  className="mb-4"
-                >
-                  {/* Tabs */}
-                  <div className="flex mb-2 rounded-lg overflow-hidden"
-                    style={{ border: "1px solid rgba(30,144,255,0.15)", background: isDark ? "rgba(30,144,255,0.04)" : "rgba(0,71,171,0.08)" }}>
-                    {(["visual", "json"] as PreviewTab[]).map(tab => (
-                      <button key={tab}
-                        onClick={() => setPreviewTab(tab)}
-                        className="flex-1 py-1.5 text-[10px] font-semibold uppercase tracking-wider cursor-pointer transition-all"
-                        style={{
-                          background: previewTab === tab
-                            ? isDark ? "rgba(30,144,255,0.14)" : "rgba(0,71,171,0.20)"
-                            : "transparent",
-                          color: previewTab === tab
-                            ? isDark ? "#3AABFF" : "#0047AB"
-                            : "var(--rc-text-muted)",
-                          border: "none",
-                        }}>
-                        {tab === "visual" ? "Preview View" : "JSON View"}
-                      </button>
-                    ))}
-                  </div>
-
-                  {/* Visual tab */}
-                  {previewTab === "visual" && (
-                    <VisualPreview product={product} isDark={isDark} />
-                  )}
-
-                  {/* JSON tab */}
-                  {previewTab === "json" && (
-                    <div className="relative">
-                      <motion.button
-                        onClick={() => { navigator.clipboard.writeText(payloadJson); setCopied(true); setTimeout(() => setCopied(false), 1600); }}
-                        className="absolute top-2 right-2 flex items-center gap-1 px-2 py-1 rounded text-[9px] cursor-pointer z-10"
-                        style={{ background: isDark ? "rgba(30,144,255,0.15)" : "rgba(0,71,171,0.16)", border: "1px solid rgba(30,144,255,0.2)", color: isDark ? "#3AABFF" : "#0047AB" }}
-                        whileTap={{ scale: 0.95 }}>
-                        <Ic n="copy" s={10} />
-                        {copied ? "Copied!" : "Copy"}
-                      </motion.button>
-                      <pre className="text-[9px] font-mono rounded-xl px-3 py-3 overflow-x-auto leading-relaxed"
-                        style={{
-                          background: isDark ? "rgba(0,4,12,0.85)" : "rgba(228,235,252,0.9)",
-                          border: "1px solid rgba(30,144,255,0.14)",
-                          color: isDark ? "rgba(120,180,255,0.85)" : "#0047AB",
-                          maxHeight: 380, overflowY: "auto", scrollbarWidth: "thin",
-                          whiteSpace: "pre-wrap", wordBreak: "break-all",
-                        }}>
-                        {payloadJson}
-                      </pre>
-                    </div>
-                  )}
-                </motion.div>
-              )}
-            </AnimatePresence>
-
-            {/* Field Mapping — visible before Deploy, per-field Provided/Default/Not specified */}
-            {product.productName && (
-              <div className="mb-4">
-                {/* Per-field AI extraction detail (Provided / Default / Not specified) — hidden until asked for. */}
-                <Disclosure isDark={isDark} label={`${DISCLOSURE_LABELS.ai} — field mapping`} icon="cpu">
-                  <FieldMappingTable rows={mappingRows} />
-                </Disclosure>
-              </div>
-            )}
-
-            {/* Deploy / Save button */}
-            <motion.button
-              onClick={isEditMode ? handleSaveEdit : handleDeploy}
-              disabled={deployPhase === "deploying"}
-              className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl text-[12px] font-bold cursor-pointer"
-              style={{
-                background: deployPhase === "deploying"
-                  ? isDark ? "rgba(30,144,255,0.08)" : "rgba(30,144,255,0.06)"
-                  : "linear-gradient(135deg, #0070D6 0%, #00D4FF 100%)",
-                color: deployPhase === "deploying" ? (isDark ? "#1E90FF" : "#0968D3") : "rgba(0,10,20,0.92)",
-                border: deployPhase === "deploying" ? "1px solid rgba(30,144,255,0.3)" : "none",
-                opacity: deployPhase === "deploying" ? 0.7 : 1,
-                boxShadow: deployPhase !== "deploying" ? "0 4px 20px rgba(0,212,255,0.25)" : "none",
-              }}
-              whileHover={deployPhase !== "deploying" ? { scale: 1.02, y: -1 } : {}}
-              whileTap={deployPhase !== "deploying" ? { scale: 0.97 } : {}}
-            >
-              {deployPhase === "deploying" ? (
-                <>
-                  <motion.span animate={{ rotate: 360 }} transition={{ duration: 1, repeat: Infinity, ease: "linear" }}>
-                    <Ic n="refresh" s={13} />
-                  </motion.span>
-                  {isEditMode ? "Saving Changes…" : "Creating Salesforce Records…"}
-                </>
-              ) : (
-                <>
-                  <Ic n={isEditMode ? "check-circle" : "rocket"} s={13} />
-                  {isEditMode ? "Save Changes" : "Create Record in Salesforce"}
-                </>
-              )}
-            </motion.button>
-
-            {/* Product Summary strip (when product exists) */}
-            {product.productName && (
-              <motion.div
-                initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-                className="mt-3 px-3 py-2.5 rounded-xl"
-                style={{ background: isDark ? "rgba(30,144,255,0.05)" : "rgba(0,71,171,0.09)", border }}>
-                <p className="text-[9px] font-bold uppercase tracking-wider mb-1.5" style={{ color: "var(--rc-text-section)" }}>
-                  Current Product
-                </p>
-                <p className="text-[12px] font-semibold truncate" style={{ color: isDark ? "white" : "#001F5B" }}>{product.productName}</p>
-                <p className="text-[10px] font-mono mt-0.5" style={{ color: "var(--rc-text-muted)" }}>{product.productCode}</p>
-                <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
-                  {product.family && (
-                    <span className="text-[9px] px-1.5 py-0.5 rounded"
-                      style={{ background: "rgba(30,144,255,0.08)", border: "1px solid rgba(30,144,255,0.15)", color: isDark ? "#3AABFF" : "#1789B0" }}>
-                      {product.family}
-                    </span>
-                  )}
-                  {product.sellingModel && (
-                    <span className="text-[9px] px-1.5 py-0.5 rounded"
-                      style={{ background: "rgba(0,212,255,0.07)", border: "1px solid rgba(0,212,255,0.15)", color: isDark ? "#00D4FF" : "#0098CC" }}>
-                      {product.sellingModel}
-                    </span>
-                  )}
-                </div>
-              </motion.div>
-            )}
-
-          </div>
-        </div>
-
-      </div>
-
-      {duplicateCheck && (
-        <DuplicateRecordModal
-          isDark={isDark}
-          kind="product"
-          requestedName={product.productName}
-          result={duplicateCheck}
-          onClose={() => {
-            const wasAdvisoryOnly = !duplicateCheck.isDuplicate;
-            setDuplicateCheck(null);
-            if (wasAdvisoryOnly) void proceedToSave();
-          }}
-          onChooseAnotherName={() => setDuplicateCheck(null)}
-          onUseExisting={duplicateCheck.isDuplicate ? () => { setDuplicateCheck(null); onCancel?.(); } : undefined}
-          // "Continue Anyway" on an exact-name duplicate: re-submits with an explicit override that skips ONLY the
-          // duplicate-name gate — validation, price/config checks and Salesforce's own rules still apply on the server.
-          onContinue={duplicateCheck.isDuplicate && !editContext ? () => { setDuplicateCheck(null); void proceedToSave({ allowDuplicateName: true }); } : undefined}
-          continueLabel="Continue Anyway"
-        />
-      )}
-    </div>
+      {duplicateModal}
+    </RecordFormShell>
   );
 }

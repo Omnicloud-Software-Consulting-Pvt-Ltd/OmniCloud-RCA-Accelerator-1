@@ -2,6 +2,7 @@ import type { RampApi } from "@/lib/ramp/server/api";
 import { connectFailed, sfMessage, soql } from "@/lib/ramp/server/api";
 import { lineItemFieldCaps, sellingModelDetails } from "@/lib/ramp/server/catalog";
 import { repriceQuote, type RunDeps } from "@/lib/ramp/server/runner";
+import { withDiagnosis } from "@/lib/pricing/server/pricingDiagnosis";
 import { planSellingModelFields } from "@/lib/quotes/lineItem/sellingModelFields";
 import { day } from "../eligibility";
 import { addressComplete, billingHash, nextBillingAction, pricedSince, PRICING_BUSY, PRICING_FAILED, type LifecycleBillingService, type OrderPricing } from "../billing";
@@ -89,6 +90,18 @@ type Step = (api: RampApi, d: LifecycleTransaction, call: Call, deps: LifecycleD
  * linked quote action subtypes and, on assetization, the asset relationship between the replaced and the new asset. The replacement
  * line's selling-model fields come from its price book entry, exactly like any other quote line the app creates.
  */
+/**
+ * The replacement line runs to the END OF THE TERM. The asset's endDate is its CURRENT state period's end — after a mid-term amendment
+ * that period can end before the new change starts (p15 2026-11-25: discount from 2026-12-25 split the periods at 2026-12-24, so the
+ * upgrade effective 2026-12-25 was refused "The StartDate must fall on or before the EndDate"). Use the later of the two dates.
+ */
+export function replacementEnd(periodEnd: string | null | undefined, lifecycleEnd: string | null | undefined): string | null {
+  const d = (v: string | null | undefined) => (v ? v.slice(0, 10) : null);
+  const a = d(periodEnd), b = d(lifecycleEnd);
+  if (!a || !b) return a ?? b;
+  return a > b ? a : b;
+}
+
 async function initiateSwap(api: RampApi, d: LifecycleTransaction, swap: SwapKind, call: Call, deps: LifecycleDeps, mut: Mut, available: boolean): Promise<StepOutcome> {
   if (!available) return fail(`This org has no ${swap} resource (POST ${swapPath(swap)}, API 66.0+) — the ${swap} can't be sent.`);
   const changes = d.changes.filter(c => c.swap);
@@ -103,7 +116,7 @@ async function initiateSwap(api: RampApi, d: LifecycleTransaction, swap: SwapKin
     if (pbe.Product2Id !== c.swap!.productId) return fail(`Price book entry ${c.swap!.pricebookEntryId} isn't for ${c.swap!.productName}.`);
     const sm = typeof pbe.ProductSellingModelId === "string" ? models.get(pbe.ProductSellingModelId) ?? null : null;
     const s = snap.get(c.assetId);
-    const fp = planSellingModelFields(sm, caps, { startDate: d.effectiveDate, endDate: c.swap!.endDate ?? s?.endDate ?? s?.lifecycleEnd ?? null, billingFrequency: c.swap!.billingFrequency ?? null });
+    const fp = planSellingModelFields(sm, caps, { startDate: d.effectiveDate, endDate: c.swap!.endDate ?? replacementEnd(s?.endDate, s?.lifecycleEnd), billingFrequency: c.swap!.billingFrequency ?? null });
     if (fp.errors.length) return fail(`${swap} of ${s?.name ?? c.assetId}: ${fp.errors.join(" ")}`);
     const f: Record<string, unknown> = { ...fp.fields };
     delete f.StartDate;
@@ -266,7 +279,7 @@ const STEPS: Record<StepId, Step> = {
     mut(x => ({ ...x, sf: { ...x.sf, priceRequestedAt: deps.now() } }));
     const r = await repriceQuote(api, quoteId, deps);
     mut(x => ({ ...x, steps: x.steps.map(s => (s.id === "price" ? { ...s, calls: [...s.calls, ...r.calls.map(c => ({ at: c.at, method: c.method, path: c.path, request: c.request, status: c.status, response: c.response }))] } : s)) }));
-    return r.ok ? ok(r.message) : r.waiting ? wait(r.message) : fail(r.message);
+    return r.ok ? ok(r.message) : r.waiting ? wait(r.message) : fail(await withDiagnosis(api, r.message));
   },
 
   /* 5. Validate the saved quote against the plan (read-only). */
@@ -338,7 +351,16 @@ const STEPS: Record<StepId, Step> = {
     if (/^activated$/i.test(o.status ?? "")) { mut(x => ({ ...x, sf: { ...x.sf, activatedAt: x.sf.activatedAt ?? deps.now() } })); return ok(`Order ${o.orderNumber ?? o.id} is Activated.`); }
     const at = deps.now();
     const r = await deps.activate(o.id);
-    if (!r.success) return fail(`Activation refused: ${r.salesforceError ?? r.message}`);
+    if (!r.success) {
+      const why = r.salesforceError ?? r.message ?? "";
+      // Salesforce: "The prices aren't currently up to date on this Order. Click Reprice All" — go back to billing readiness, which
+      // re-prices the order (capped by MAX_REPRICES), and activation is confirmed again afterwards. Never activated silently.
+      if (/prices aren.t currently up to date|Reprice All/i.test(why) && (d.sf.orderRepriceCount ?? 0) < MAX_REPRICES) {
+        mut(x => mark({ ...x, sf: { ...x.sf, billingDirty: true, billingChangedAt: deps.now() } }, "prepare-billing", { status: "pending", message: "Salesforce said the order's prices aren't current — re-pricing before activation is asked again." }));
+        return wait(`Salesforce refused activation because order ${o.orderNumber ?? o.id}'s prices aren't current — re-pricing it first; activation is then asked again.`);
+      }
+      return fail(`Activation refused: ${why}`);
+    }
     const after = await lifecycleOrder(api, { orderId: o.id });
     if (!/^activated$/i.test(after?.status ?? "")) return fail(`Activation was accepted but the order reads ${after?.status ?? "unknown"}.`);
     mut(x => ({ ...x, sf: { ...x.sf, activatedAt: at } }));
@@ -407,11 +429,25 @@ const STEPS: Record<StepId, Step> = {
     mut(x => ({ ...x, checks }));
     const bad = checks.filter(c => !c.ok && c.required !== false);
     if (!bad.length) return ok(`Verified in Salesforce: ${checks.filter(c => c.required !== false).length} check(s) passed.`);
+    const pendingDetail = bad.map(b => `${b.label} — ${b.detail}`).join(" · ");
+    // Orders fulfilled by Dynamic Revenue Orchestrator: Salesforce updates the assets only when DRO assetizes after the plan runs
+    // (p13 2026-11-19: amendment / renewal assets changed after their plans completed). Don't poll for days — say where it stands.
+    const dro = d.sf.orderId ? await droRequestFor(api, d.sf.orderId) : null;
+    if (dro?.assetizationStatus && /^Failed$/i.test(dro.assetizationStatus)) return fail(`Salesforce's DRO assetization FAILED for this order (fulfillment request ${dro.name ?? dro.id}, plan ${dro.planExecutionStatus ?? "—"}) — the assets weren't updated. ${pendingDetail}`);
+    if (dro && !/^Completed$/i.test(dro.assetizationStatus ?? "")) return fail(`The order is being fulfilled by DRO (request ${dro.name ?? dro.id}: plan ${dro.planExecutionStatus ?? "—"}, assetization ${dro.assetizationStatus ?? "—"}). Salesforce updates the assets when the plan finishes — complete it (Fulfillment panel / Plans & Status Tracking), then retry this step.`);
     // Asset updates are asynchronous after activation — keep polling a while before failing.
-    return wait(`Waiting for Salesforce to update the assets: ${bad.map(b => `${b.label} — ${b.detail}`).join(" · ")}`);
+    return wait(`Waiting for Salesforce to update the assets: ${pendingDetail}${dro ? "" : " · If this org fulfils orders with DRO, send the order to DRO (Fulfillment panel) — assets change after its plan completes."}`);
   },
 };
 
+
+/** The order's newest DRO fulfillment request (read-only); null when none exists or the org has no DRO objects. */
+async function droRequestFor(api: RampApi, orderId: string): Promise<{ id: string; name: string | null; planExecutionStatus: string | null; assetizationStatus: string | null } | null> {
+  try {
+    const [r] = await api.query<Record<string, unknown>>(`SELECT Id, Name, PlanExecutionStatus, AssetizationStatus FROM SalesTransactionFulfillReq WHERE ReferenceObjectId = ${soql(orderId)} ORDER BY CreatedDate DESC LIMIT 1`);
+    return r ? { id: String(r.Id), name: (r.Name as string) ?? null, planExecutionStatus: (r.PlanExecutionStatus as string) ?? null, assetizationStatus: (r.AssetizationStatus as string) ?? null } : null;
+  } catch { return null; }
+}
 
 /* ───────────── billing readiness ───────────── */
 

@@ -33,6 +33,9 @@ const SECTIONS: RecordSectionConfig[] = [
     icon: "dollar-sign",
     slots: [
       { label: "Price Book", names: ["Pricebook2Id"] },
+      { label: "Quote", names: ["SourceQuoteId"], labelPattern: /^(source )?quote$/i },
+      { label: "Source Order", names: ["SourceOrderId"] },
+      { label: "Source Opportunity", names: ["SourceOpportunityId"] },
     ],
   },
   AUDIT_SECTION,

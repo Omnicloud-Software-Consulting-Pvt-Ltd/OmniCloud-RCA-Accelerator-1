@@ -4,6 +4,7 @@ import { describeObjectCached } from "@/lib/salesforce/describe";
 import { resolveField } from "@/lib/salesforce/describe";
 import { createTTLCache } from "@/lib/salesforce/cache";
 import type { CatalogProduct, ProductNameMatch } from "@/lib/quotes/types";
+import { defaultSellingModels, pickDefaultEntry, pricebookEntryHasSellingModel, type PriceEntryRow } from "./priceEntries";
 
 interface CatalogFieldSchema {
   productCodeField: string | null;
@@ -48,7 +49,23 @@ function rowToProduct(row: CatalogRow, bundleCandidateIds: Set<string> | null): 
   };
 }
 
-/** Debounced-search backend: name search within a price book, active Product2 + active PricebookEntry only (§4.1). */
+/**
+ * Pure: one row per product (in the order products first appear), priced from its DEFAULT entry (see priceEntries.ts),
+ * with how many prices it has in the price book. Rows carry whatever extra fields the caller needs.
+ */
+export function dedupeCatalogRows<T extends PriceEntryRow & { name: string }>(rows: T[], defaults: Map<string, Set<string>>): (T & { priceEntryCount: number })[] {
+  const byProduct = new Map<string, T[]>();
+  for (const r of rows) byProduct.set(r.productId, [...(byProduct.get(r.productId) ?? []), r]);
+  return [...byProduct.values()].map(entries => ({
+    ...pickDefaultEntry(entries, defaults.get(entries[0].productId.slice(0, 15)) ?? new Set())!,
+    priceEntryCount: entries.length,
+  }));
+}
+
+/**
+ * Debounced-search backend: name search within a price book, active Product2 + active PricebookEntry only (§4.1).
+ * Each product appears ONCE, at its default price; the configurator lists its other prices (selling models).
+ */
 export async function searchCatalogProducts(
   client: SalesforceClient,
   pricebookId: string,
@@ -56,7 +73,9 @@ export async function searchCatalogProducts(
   limit = 25,
 ): Promise<CatalogProduct[]> {
   const fields = await resolveCatalogFieldSchema(client);
+  const hasPsm = await pricebookEntryHasSellingModel(client);
   const selectFields = ["Product2.Id", "Product2.Name", "Product2Id", "UnitPrice", "Id"];
+  if (hasPsm) selectFields.push("ProductSellingModelId");
   if (fields.productCodeField) selectFields.push(`Product2.${fields.productCodeField}`);
   if (fields.descriptionField) selectFields.push(`Product2.${fields.descriptionField}`);
   if (fields.familyField) selectFields.push(`Product2.${fields.familyField}`);
@@ -64,27 +83,38 @@ export async function searchCatalogProducts(
   const term = soqlEscape(searchTerm.trim());
   const nameFilter = term ? `AND Product2.Name LIKE '%${term}%'` : "";
 
+  // Several entries can belong to one product, so read more entries than products wanted, then keep one per product.
   const soql = `SELECT ${selectFields.join(", ")} FROM PricebookEntry
     WHERE Pricebook2Id = '${soqlEscape(pricebookId)}' AND IsActive = true
     AND Product2.IsActive = true ${nameFilter}
-    ORDER BY Product2.Name LIMIT ${limit}`;
+    ORDER BY Product2.Name, Id LIMIT ${Math.min(limit * 4, 2000)}`;
 
   const result = await client.query<Record<string, unknown>>(soql);
-  return result.records.map(r => {
+  const rows = result.records.map(r => {
     const product2 = (r.Product2 ?? {}) as Record<string, unknown>;
-    return rowToProduct(
+    return {
+      productId: product2.Id as string, name: product2.Name as string,
+      pricebookEntryId: r.Id as string, listPrice: r.UnitPrice as number,
+      sellingModelId: hasPsm ? ((r.ProductSellingModelId as string) ?? null) : null,
+      product2,
+    };
+  });
+  const defaults = await defaultSellingModels(client, [...new Set(rows.map(r => r.productId))]);
+  return dedupeCatalogRows(rows, defaults).slice(0, limit).map(r => ({
+    ...rowToProduct(
       {
-        Id: product2.Id as string,
-        Name: product2.Name as string,
-        ProductCode: fields.productCodeField ? (product2[fields.productCodeField] as string) : undefined,
-        Description: fields.descriptionField ? (product2[fields.descriptionField] as string) : undefined,
-        Family: fields.familyField ? (product2[fields.familyField] as string) : undefined,
-        UnitPrice: r.UnitPrice as number,
-        PricebookEntryId: r.Id as string,
+        Id: r.productId,
+        Name: r.name,
+        ProductCode: fields.productCodeField ? (r.product2[fields.productCodeField] as string) : undefined,
+        Description: fields.descriptionField ? (r.product2[fields.descriptionField] as string) : undefined,
+        Family: fields.familyField ? (r.product2[fields.familyField] as string) : undefined,
+        UnitPrice: r.listPrice,
+        PricebookEntryId: r.pricebookEntryId,
       },
       null,
-    );
-  });
+    ),
+    priceEntryCount: r.priceEntryCount,
+  }));
 }
 
 /** Batch-resolve a set of Product2 Ids to full catalog records within a given price book (used when resolving bundle children, §4.1). */

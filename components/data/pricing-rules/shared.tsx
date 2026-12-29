@@ -2,6 +2,7 @@
 
 import { useState, type ReactNode, type CSSProperties } from "react";
 import { AnimatePresence, motion } from "framer-motion";
+import { recordFormColors, recordInputStyle } from "@/components/forms/RecordForm";
 
 const PRESS_TRANSITION = { duration: 0.12, ease: [0.22, 1, 0.36, 1] as const };
 
@@ -18,6 +19,7 @@ export function Ic({ n, s = 16 }: { n: string; s?: number }) {
   };
   switch (n) {
     case "zap":          return <svg {...p}><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>;
+    case "edit":         return <svg {...p}><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>;
     case "plus":         return <svg {...p}><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>;
     case "check":        return <svg {...p}><polyline points="20 6 9 17 4 12"/></svg>;
     case "check-circle": return <svg {...p}><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>;
@@ -48,6 +50,7 @@ export function Ic({ n, s = 16 }: { n: string; s?: number }) {
 
 export function tokens(isDark: boolean) {
   return {
+    dark:        isDark,
     bg:          isDark ? "rgba(2,6,20,0.97)"       : "rgba(240,246,255,0.99)",
     surface:     isDark ? "rgba(6,12,32,0.95)"      : "rgba(255,255,255,0.97)",
     surfaceAlt:  isDark ? "rgba(8,16,40,0.9)"       : "rgba(245,250,255,0.98)",
@@ -68,26 +71,36 @@ export function tokens(isDark: boolean) {
 }
 export type Tokens = ReturnType<typeof tokens>;
 
+/**
+ * Collapsible section card — same look as the Record Form kit's RecordSection (tinted header strip, card body).
+ * Stays collapsible (click the strip) because several pricing screens open sections on demand.
+ */
 export function Section({ title, icon, isDark, defaultOpen = true, children, right }: {
   title: string; icon: string; isDark: boolean; defaultOpen?: boolean; children: ReactNode; right?: ReactNode;
 }) {
-  const t = tokens(isDark);
+  const c = recordFormColors(isDark);
   const [open, setOpen] = useState(defaultOpen);
   return (
-    <div style={{ background: t.surface, border: `1px solid ${t.border}`, borderRadius: 14, overflow: "hidden", boxShadow: t.shadow }}>
+    <div className="rounded-xl" style={{ background: c.cardBg, border: c.cardBorder, backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)" }}>
       <motion.button
+        type="button"
         onClick={() => setOpen(v => !v)}
-        whileTap={{ scale: 0.99 }}
+        aria-expanded={open}
+        whileTap={{ scale: 0.995 }}
         transition={PRESS_TRANSITION}
-        style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 16px", background: "transparent", border: "none", cursor: "pointer", color: t.heading }}
+        className={open ? "rounded-t-xl" : "rounded-xl"}
+        style={{
+          width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "12px 20px",
+          background: c.stripBg, border: "none", borderBottom: open ? c.stripBorder : "none", cursor: "pointer", textAlign: "left",
+        }}
       >
-        <span style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600 }}>
-          <span style={{ color: t.accent }}><Ic n={icon} s={15} /></span>
-          {title}
+        <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <span style={{ color: c.sectionIcon, display: "inline-flex" }}><Ic n={icon} s={14} /></span>
+          <span style={{ fontSize: 12, fontWeight: 600, color: c.sectionLabel }}>{title}</span>
         </span>
         <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
           {right}
-          <span style={{ color: t.dim }}><Ic n={open ? "chevron-down" : "chevron-right"} s={14} /></span>
+          <span style={{ color: c.dim, display: "inline-flex" }}><Ic n={open ? "chevron-down" : "chevron-right"} s={14} /></span>
         </span>
       </motion.button>
       <AnimatePresence initial={false}>
@@ -99,13 +112,14 @@ export function Section({ title, icon, isDark, defaultOpen = true, children, rig
             transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
             style={{ overflow: "hidden" }}
           >
-            <div style={{ padding: "0 16px 14px" }}>{children}</div>
+            <div style={{ padding: "14px 20px 18px" }}>{children}</div>
           </motion.div>
         )}
       </AnimatePresence>
     </div>
   );
 }
+
 
 export function Pill({ label, color, isDark }: { label: string; color: string; isDark: boolean }) {
   return (
@@ -174,48 +188,49 @@ export function GhostButton({ label, icon, onClick, isDark, danger, disabled }: 
   );
 }
 
+/** Labelled field — the Record Form kit label (11px, required star in cyan) above the control. */
 export function Field({ label, isDark, children, hint, required }: { label: string; isDark: boolean; children: ReactNode; hint?: string; required?: boolean }) {
-  const t = tokens(isDark);
+  const c = recordFormColors(isDark);
   return (
-    <label style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-      <span style={{ fontSize: 11.5, fontWeight: 600, color: t.dim, letterSpacing: 0.3, textTransform: "uppercase" }}>
-        {label}{required && <span style={{ color: t.error }}> *</span>}
+    <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      <span style={{ fontSize: 11, fontWeight: 500, color: c.label }}>
+        {label}{required && <span style={{ color: c.required, marginLeft: 3 }}>*</span>}
       </span>
       {children}
-      {hint && <span style={{ fontSize: 11, color: t.dim }}>{hint}</span>}
+      {hint && <span style={{ fontSize: 10.5, color: c.dim }}>{hint}</span>}
     </label>
   );
 }
 
+/** Record Form kit input look (text, number, select, textarea). `readOnly` dims it like a locked field. */
 export function inputStyle(t: Tokens, opts?: { readOnly?: boolean }): CSSProperties {
-  return {
-    width: "100%", padding: "9px 12px", borderRadius: 9, fontSize: 13,
-    background: opts?.readOnly ? t.surfaceAlt : t.inputBg,
-    border: `1px solid ${t.inputBorder}`, color: opts?.readOnly ? t.dim : t.heading, outline: "none",
-  };
+  const base = recordInputStyle(t.dark);
+  return opts?.readOnly ? { ...base, opacity: 0.7, cursor: "default" } : base;
 }
 
 export function PageShell({ header, footer, children }: { header?: ReactNode; footer?: ReactNode; children: ReactNode }) {
   return (
     <div className="flex flex-col h-full overflow-hidden">
       {header}
-      <div className="flex-1 min-h-0 overflow-y-auto">{children}</div>
+      <div className="flex-1 min-h-0 overflow-y-auto" style={{ scrollbarWidth: "thin" }}>{children}</div>
       {footer}
     </div>
   );
 }
 
+/** Bottom action bar — the Record Form kit footer (tinted bar, Cancel/Back left, actions right). */
 export function FooterBar({ isDark, children }: { isDark: boolean; children: ReactNode }) {
-  const t = tokens(isDark);
+  const c = recordFormColors(isDark);
   return (
     <div style={{
       display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap",
-      padding: "12px 20px", borderTop: `1px solid ${t.border}`, background: t.surface, flexShrink: 0,
+      padding: "14px 24px", borderTop: c.barBorder, background: c.footerBg, flexShrink: 0,
     }}>
       {children}
     </div>
   );
 }
+
 
 export function EmptyState({ isDark, icon, title, hint }: { isDark: boolean; icon: string; title: string; hint?: string }) {
   const t = tokens(isDark);

@@ -52,6 +52,10 @@ function viewFromInitial(initial: { moduleKey: string | null; view: string | nul
   if (view === "tax-run" && recordId) return { kind: "tax", view: { mode: "run", orderId: recordId } };
   if (view === "debit-memos" || (moduleKey === "debit-memos" && !view)) return { kind: "debit-memos", view: { mode: "dashboard" } };
   if (view === "debit-memo" && recordId) return { kind: "debit-memos", view: { mode: "detail", id: recordId } };
+  if (view === "debit-memo-create") return { kind: "debit-memos", view: { mode: "create" } };
+  if (view === "debit-memos-history") return { kind: "debit-memos", view: { mode: "history" } };
+  if (view === "credit-memos-history") return { kind: "credit-memos", view: { mode: "history" } };
+  if (view === "payments-history") return { kind: "payments", view: { mode: "history" } };
   if (view === "credit-memos" || (moduleKey === "credit-memos" && !view)) return { kind: "credit-memos", view: { mode: "dashboard" } };
   if (view === "credit-memo-create") return { kind: "credit-memos", view: { mode: "create", invoiceId: recordId } };
   if (view === "credit-memo" && recordId) return { kind: "credit-memos", view: { mode: "detail", id: recordId } };
@@ -76,15 +80,15 @@ function toUrl(v: View): BillingUrlPatch {
   if (v.kind === "product") return { bm: null, bv: "product", bid: v.id };
   if (v.kind === "order") return { bm: null, bv: "order", bid: v.id };
   if (v.kind === "tax") return { bm: "tax", bv: v.view.mode === "run" ? "tax-run" : "tax", bid: v.view.mode === "run" ? v.view.orderId : null };
-  if (v.kind === "debit-memos") return { bm: "debit-memos", bv: v.view.mode === "detail" ? "debit-memo" : "debit-memos", bid: v.view.mode === "detail" ? v.view.id : null };
+  if (v.kind === "debit-memos") return { bm: "debit-memos", bv: v.view.mode === "detail" ? "debit-memo" : v.view.mode === "create" ? "debit-memo-create" : v.view.mode === "history" ? "debit-memos-history" : "debit-memos", bid: v.view.mode === "detail" ? v.view.id : null };
   if (v.kind === "credit-memos") {
     const cv = v.view;
-    return { bm: "credit-memos", bv: cv.mode === "dashboard" ? "credit-memos" : cv.mode === "create" ? "credit-memo-create" : "credit-memo", bid: cv.mode === "create" ? cv.invoiceId ?? null : cv.mode === "detail" ? cv.id : null };
+    return { bm: "credit-memos", bv: cv.mode === "dashboard" ? "credit-memos" : cv.mode === "history" ? "credit-memos-history" : cv.mode === "create" ? "credit-memo-create" : "credit-memo", bid: cv.mode === "create" ? cv.invoiceId ?? null : cv.mode === "detail" ? cv.id : null };
   }
   if (v.kind === "payments") {
     const pv = v.view;
     if (pv.mode === "settle") return pv.paymentId ? { bm: "payments", bv: "payment-settle-from", bid: pv.paymentId } : { bm: "payments", bv: "payment-settle", bid: pv.invoiceId ?? null };
-    return { bm: "payments", bv: pv.mode === "dashboard" ? "payments" : pv.mode === "record" ? "payment-record" : "payment", bid: pv.mode === "record" ? pv.invoiceId ?? null : pv.mode === "detail" ? pv.id : null };
+    return { bm: "payments", bv: pv.mode === "dashboard" ? "payments" : pv.mode === "history" ? "payments-history" : pv.mode === "record" ? "payment-record" : "payment", bid: pv.mode === "record" ? pv.invoiceId ?? null : pv.mode === "detail" ? pv.id : null };
   }
   if (v.kind === "bulk-assign") return { bm: v.moduleKey, bv: BULK_ASSIGNMENT_VIEW, bid: null };
   return { bm: v.moduleKey, bv: v.kind === "module" ? null : v.kind, bid: v.kind === "detail" || v.kind === "edit" ? v.id : null };
@@ -170,18 +174,22 @@ export default function BillingWorkspace({ isDark, initial, onUrlChange, onActiv
   }
   if (view.kind === "debit-memos") {
     crumbs.push({ label: "Debit Memos", onClick: view.view.mode === "dashboard" ? undefined : () => go({ kind: "debit-memos", view: { mode: "dashboard" } }) });
-    if (view.view.mode === "detail") crumbs.push({ label: "Debit Memo Details" });
+    if (view.view.mode === "create") crumbs.push({ label: "Create Debit Memo" });
+    if (view.view.mode === "history") crumbs.push({ label: "Debit Memo History" });
+    if (view.view.mode === "detail") crumbs.push({ label: "Debit Memo History", onClick: () => go({ kind: "debit-memos", view: { mode: "history" } }) }, { label: "Debit Memo Details" });
   }
   if (view.kind === "credit-memos") {
     crumbs.push({ label: "Credit Memos", onClick: view.view.mode === "dashboard" ? undefined : () => go({ kind: "credit-memos", view: { mode: "dashboard" } }) });
     if (view.view.mode === "create") crumbs.push({ label: "Create Credit Memo" });
-    if (view.view.mode === "detail") crumbs.push({ label: "Credit Memo Details" });
+    if (view.view.mode === "history") crumbs.push({ label: "Credit Memo History" });
+    if (view.view.mode === "detail") crumbs.push({ label: "Credit Memo History", onClick: () => go({ kind: "credit-memos", view: { mode: "history" } }) }, { label: "Credit Memo Details" });
   }
   if (view.kind === "payments") {
     crumbs.push({ label: "Payments", onClick: view.view.mode === "dashboard" ? undefined : () => go({ kind: "payments", view: { mode: "dashboard" } }) });
     if (view.view.mode === "record") crumbs.push({ label: "Record Payment" });
     if (view.view.mode === "settle") crumbs.push({ label: "Settle Payment" });
-    if (view.view.mode === "detail") crumbs.push({ label: "Payment Details" });
+    if (view.view.mode === "history") crumbs.push({ label: "Payment History" });
+    if (view.view.mode === "detail") crumbs.push({ label: "Payment History", onClick: () => go({ kind: "payments", view: { mode: "history" } }) }, { label: "Payment Details" });
   }
   if (def && "moduleKey" in view) {
     crumbs.push({ label: def.label, onClick: view.kind === "module" ? undefined : () => go({ kind: "module", moduleKey: view.moduleKey }) });

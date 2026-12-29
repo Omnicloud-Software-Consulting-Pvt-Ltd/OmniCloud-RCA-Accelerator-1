@@ -60,6 +60,15 @@ function extractAttemptError(err: unknown, path: string): OrderRepricingAttemptE
  * Quote-side endpoint.
  */
 export async function repriceOrder(client: SalesforceClient, orderId: string): Promise<OrderRepricingSummary> {
+  const r = await repriceOrderOnce(client, orderId);
+  if (!r.attempted || r.succeeded || !r.message) return r;
+  // Failed: add which stage of the org's pricing setup failed, read from the org (never throws).
+  const { diagnosePricingFailure, diagnosisText } = await import("@/lib/pricing/server/pricingDiagnosis");
+  const d = await diagnosePricingFailure(client, r.message);
+  return { ...r, message: `${r.message}${diagnosisText(d)}`, diagnosis: { category: d.category, confirmed: d.confirmed, problems: d.problems } };
+}
+
+async function repriceOrderOnce(client: SalesforceClient, orderId: string): Promise<OrderRepricingSummary> {
   const attemptErrors: OrderRepricingAttemptError[] = [];
 
   for (const candidate of ORDER_REPRICING_CANDIDATES) {

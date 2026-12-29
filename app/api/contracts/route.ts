@@ -3,6 +3,7 @@ import { requireSFClient, sfErrorResponse } from "@/lib/salesforce/serverSession
 import { resolveContractFieldSchema, resolveContractListFieldSchema, diagnoseContractFields } from "@/lib/contracts/metadata/contractFields";
 import { resolveReferencesByName } from "@/lib/quotes/quote/reference";
 import { verifyContactById } from "@/lib/contracts/contract/contact";
+import { verifyQuoteById } from "@/lib/contracts/contract/quote";
 import { buildContractPayload } from "@/lib/contracts/contract/payload";
 import type { BundleHierarchyStep } from "@/lib/quotes/types";
 import type { ContractFormData, ContractListItem } from "@/lib/contracts/types";
@@ -52,11 +53,21 @@ export async function POST(req: NextRequest) {
     if (formData.companySignedByName?.trim() && !companySignedBy) warnings.push(`Company Signed By "${formData.companySignedByName}" could not be resolved to an existing User.`);
     if (formData.customerSignedById?.trim() && !customerSignedBy) warnings.push("The selected Customer Signed By Contact could not be re-verified server-side — it was omitted from the payload.");
 
+    // The quote this contract is for: picked in the form (by Id — quote names repeat), re-verified here.
+    const sourceQuote = formData.sourceQuoteId?.trim() ? await verifyQuoteById(client, formData.sourceQuoteId.trim()) : null;
+    if (formData.sourceQuoteId?.trim() && !sourceQuote) warnings.push("The selected Quote could not be re-verified in Salesforce — it was not linked to the contract.");
+    if (sourceQuote && !schema.sourceQuoteField) warnings.push("This org's Contract has no Quote (Source Quote) field, so the quote couldn't be linked.");
+    if (sourceQuote && account && sourceQuote.accountId && sourceQuote.accountId.slice(0, 15) !== account.id.slice(0, 15)) {
+      warnings.push(`Quote ${sourceQuote.name} belongs to ${sourceQuote.accountName ?? "another account"}, not ${account.name}. It was still linked — check this is the right quote.`);
+    }
+    if (sourceQuote) step(steps, "verify-quote", "success", `Linked Quote ${sourceQuote.name}.`, sourceQuote);
+
     const resolvedLookupIds = {
       accountId: account?.id ?? null,
       pricebookId: pricebook?.id ?? null,
       companySignedById: companySignedBy?.id ?? null,
       customerSignedById: customerSignedBy?.id ?? null,
+      sourceQuoteId: sourceQuote?.id ?? null,
     };
     const payload = buildContractPayload(schema, formData, resolvedLookupIds);
     step(steps, "build-payload", "success", "Generated Contract create payload.", payload);

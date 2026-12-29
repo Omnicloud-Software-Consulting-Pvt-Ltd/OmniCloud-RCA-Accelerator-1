@@ -7,13 +7,15 @@ import { useBillingData, ToolbarButton } from "@/components/data/billing/billing
 import { navTargetForReference, type BillingNavTarget } from "@/lib/billing/client";
 import { getBillingModule } from "@/lib/billing/registry";
 import type { BillingListResponse } from "@/lib/billing/types";
+import { quoteApiDelete, toErrorPanelData, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
+import { Notice } from "@/components/data/ramp/rampUi";
 
 /**
  * Full History for one billing module — Salesforce is the source of truth
  * (no local audit store): up to 200 most recently modified records, filter/
  * sort in the table, or press Enter to search the whole org by name.
  */
-export default function BillingHistory({ isDark, moduleKey, onOpen, onEdit, onAssign, onNavigate, onCreate, canCreate }: {
+export default function BillingHistory({ isDark, moduleKey, onOpen, onEdit, onAssign, onNavigate, onCreate, canCreate, canDelete }: {
   isDark: boolean;
   moduleKey: string;
   onOpen: (id: string) => void;
@@ -22,6 +24,8 @@ export default function BillingHistory({ isDark, moduleKey, onOpen, onEdit, onAs
   onEdit?: (id: string) => void;
   onAssign?: (id: string) => void;
   canCreate: boolean;
+  /** Adds Delete to every row (confirmed first; Salesforce decides whether the record can be deleted). */
+  canDelete?: boolean;
 }) {
   const t = tokens(isDark);
   const def = getBillingModule(moduleKey)!;
@@ -29,6 +33,20 @@ export default function BillingHistory({ isDark, moduleKey, onOpen, onEdit, onAs
   const [showSoql, setShowSoql] = useState(false);
   const path = `/api/billing/${moduleKey}?limit=200${serverSearch ? `&search=${encodeURIComponent(serverSearch)}` : ""}`;
   const { data, error, loading, reload } = useBillingData<BillingListResponse>(`${def.label} history`, path);
+  const [deleteError, setDeleteError] = useState<ErrorPanelDataLike | null>(null);
+  const [deleted, setDeleted] = useState<string | null>(null);
+
+  async function remove(id: string, name: string) {
+    if (!window.confirm(`Delete the ${def.singular} "${name}" from Salesforce? This can't be undone.`)) return;
+    setDeleteError(null); setDeleted(null);
+    try {
+      await quoteApiDelete(`Delete ${def.singular}`, `/api/billing/${moduleKey}/${id}`);
+      setDeleted(name);
+      reload();
+    } catch (e) {
+      setDeleteError(toErrorPanelData(e, `Couldn't delete ${name}`));
+    }
+  }
 
   return (
     <PageShell>
@@ -47,6 +65,8 @@ export default function BillingHistory({ isDark, moduleKey, onOpen, onEdit, onAs
         </div>
 
         {error && <ErrorPanel isDark={isDark} error={error} />}
+        {deleteError && <ErrorPanel isDark={isDark} error={deleteError} />}
+        {deleted && <Notice isDark={isDark} tone="ok">Deleted “{deleted}” from Salesforce.</Notice>}
 
         <BillingRecordsTable
           isDark={isDark}
@@ -57,6 +77,7 @@ export default function BillingHistory({ isDark, moduleKey, onOpen, onEdit, onAs
           onOpen={onOpen}
           onEdit={onEdit}
           onAssign={onAssign}
+          onDelete={canDelete && onEdit ? remove : undefined}
           onOpenLinked={l => onNavigate({ product: { id: l.id } })}
           onOpenReference={ref => { const target = navTargetForReference(ref); if (target) onNavigate(target); }}
           onRefresh={reload}

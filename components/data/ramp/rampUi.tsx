@@ -8,6 +8,8 @@ import AnchoredOverlay from "@/components/ui/AnchoredOverlay";
 import FieldHelp from "@/components/help/FieldHelp";
 import type { FieldHelpEntry } from "@/lib/help/fieldHelp";
 import { overlayPanelStyle } from "@/lib/ui/overlay";
+import { recordFormColors } from "@/components/forms/RecordForm";
+import { RecordSuccessScreen } from "@/components/forms/RecordReview";
 import { quoteApiGet, quoteApiPost, toErrorPanelData } from "@/lib/quotes/client/apiClient";
 import type { RampCapabilities } from "@/lib/ramp/capabilities";
 import type { GeneratedSegment, RampDealDraft, RampExecution } from "@/lib/ramp/types";
@@ -54,14 +56,15 @@ export function SfId({ isDark, id, instanceUrl }: { isDark: boolean; id: string 
 }
 
 export function Panel({ isDark, title, icon, right, children }: { isDark: boolean; title: string; icon?: string; right?: ReactNode; children: ReactNode }) {
-  const t = tokens(isDark);
+  // Record Form kit look (components/forms/RecordForm.tsx RecordSection): card + tinted header strip.
+  const c = recordFormColors(isDark);
   return (
-    <section style={{ border: `1px solid ${t.border}`, borderRadius: 14, background: t.surface, boxShadow: t.shadow }}>
-      <header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "10px 14px", borderBottom: `1px solid ${t.border}`, flexWrap: "wrap" }}>
-        <div style={{ display: "flex", gap: 8, alignItems: "center", fontWeight: 800, fontSize: 13, color: t.heading }}>{icon && <span style={{ color: t.accent, display: "inline-flex" }}><Ic n={icon} s={14} /></span>}{title}</div>
+    <section className="rounded-xl" style={{ background: c.cardBg, border: c.cardBorder, backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)" }}>
+      <header className="rounded-t-xl" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "12px 20px", borderBottom: c.stripBorder, background: c.stripBg, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", fontWeight: 600, fontSize: 12, color: c.sectionLabel }}>{icon && <span style={{ color: c.sectionIcon, display: "inline-flex" }}><Ic n={icon} s={14} /></span>}{title}</div>
         {right}
       </header>
-      <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>{children}</div>
+      <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 12 }}>{children}</div>
     </section>
   );
 }
@@ -69,15 +72,16 @@ export function Panel({ isDark, title, icon, right, children }: { isDark: boolea
 export function Field({ isDark, label, hint, error, children, width, help, required }: { isDark: boolean; label: string; hint?: string | null; error?: string | null; children: ReactNode; width?: number;
   /** ⓘ help (the app's shared FieldHelp / TaxInfoTip) — content from lib/ramp/help.ts RAMP_FIELD_HELP. */
   help?: FieldHelpEntry | null; required?: boolean }) {
-  const t = tokens(isDark);
+  // Record Form kit field label: 11px, medium weight, cyan required star.
+  const c = recordFormColors(isDark);
   return (
-    <label style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: width ?? 180, flex: `1 1 ${width ?? 180}px` }}>
-      <span style={{ fontSize: 10.5, fontWeight: 700, color: t.dim, textTransform: "uppercase", letterSpacing: 0.3, display: "inline-flex", alignItems: "center", gap: 4 }}>
-        {label}{required && <span aria-hidden="true" style={{ color: t.error }}>*</span>}
+    <label style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: width ?? 180, flex: `1 1 ${width ?? 180}px` }}>
+      <span style={{ fontSize: 11, fontWeight: 500, color: c.label, display: "inline-flex", alignItems: "center", gap: 4 }}>
+        {label}{required && <span aria-hidden="true" style={{ color: c.required, marginLeft: 2 }}>*</span>}
         {help && <FieldHelp isDark={isDark} label={label} entry={help} />}
       </span>
       {children}
-      {error ? <span style={{ fontSize: 11, color: t.error }}>{error}</span> : hint ? <span style={{ fontSize: 11, color: t.dim }}>{hint}</span> : null}
+      {error ? <span style={{ fontSize: 10.5, color: c.error }}>{error}</span> : hint ? <span style={{ fontSize: 10.5, color: c.dim }}>{hint}</span> : null}
     </label>
   );
 }
@@ -285,7 +289,17 @@ export function ExecutionPanel({ isDark, executionId, instanceUrl, onChanged }: 
         </div>
       </div>
       {error && <Notice isDark={isDark} tone="error">{error}</Notice>}
-      {done && <Notice isDark={isDark} tone="ok"><b>Completed and verified in Salesforce.</b> Every check below was read back from Salesforce after pricing.</Notice>}
+      {done && (
+        <RecordSuccessScreen
+          isDark={isDark}
+          objectLabel={ex.kind === "group" ? "Group Ramp" : "Ramp Deal"}
+          title={ex.kind === "group" ? "Group Ramp Completed" : "Ramp Deal Completed"}
+          recordId={ex.sf.rampIdentifier}
+          recordName={deal?.name ?? ex.dealId}
+          message={<><b>Completed and verified in Salesforce.</b> Every check below was read back from Salesforce after pricing.</>}
+          salesforceUrl={sfLink(instanceUrl, deal?.quoteId)}
+        />
+      )}
       <ol style={{ margin: 0, padding: 0, listStyle: "none", display: "flex", flexDirection: "column", gap: 6 }}>
         {ex.steps.map((s, i) => (
           <li key={s.id} style={{ border: `1px solid ${t.border}`, borderRadius: 10, padding: "8px 10px", background: t.surfaceAlt }}>

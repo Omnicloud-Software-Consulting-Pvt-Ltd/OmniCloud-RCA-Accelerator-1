@@ -10,6 +10,9 @@ export const MERGE_FIELDS = [
   "CompanyName", "CustomerName", "ContractNumber", "StartDate", "EndDate",
   "Status", "Owner", "QuoteNumber", "AccountName", "Products", "GrandTotal",
   "BillingFrequency", "PaymentTerms", "AuthorizedSigner",
+  // Quote-linked: QuoteLineItems inserts the full line-item table (bundles nested) — put it on its own line.
+  "QuoteName", "QuoteLineItems", "QuoteLineItemCount", "Subtotal", "Tax", "QuoteExpirationDate", "Currency",
+  "ContractTerm", "CustomerAddress", "CompanyAddress",
 ];
 
 function ToolbarButton({ icon, text, label, isDark, onClick, active }: { icon?: string; text?: string; label: string; isDark: boolean; onClick: () => void; active?: boolean }) {

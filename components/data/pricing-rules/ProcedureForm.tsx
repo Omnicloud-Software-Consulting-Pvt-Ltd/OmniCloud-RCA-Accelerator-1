@@ -1,7 +1,7 @@
 "use client";
 
-import { tokens, Field, inputStyle, Section } from "./shared";
 import ProductLookup, { type ProductLookupMatch } from "./ProductLookup";
+import { RecordSection, RecordField, RecordInput, RecordTextarea, recordFormColors } from "@/components/forms/RecordForm";
 import type { ProcedureFormData } from "@/lib/pricing-rules/types";
 
 /**
@@ -9,6 +9,7 @@ import type { ProcedureFormData } from "@/lib/pricing-rules/types";
  * table / Deployment Validation Summary) have been removed along with the rest of that implementation.
  * This is now a plain shared shell — Procedure Details + a "not implemented yet" notice — used
  * identically by all four pricing types until a new implementation is built for one of them.
+ * Laid out with the Record Form kit (same sections/fields as the CRM create form).
  */
 export default function ProcedureForm({
   isDark,
@@ -23,42 +24,36 @@ export default function ProcedureForm({
   onChange: (field: keyof ProcedureFormData, value: string) => void;
   onSelectProduct?: (match: ProductLookupMatch) => void;
 }) {
-  const t = tokens(isDark);
+  const c = recordFormColors(isDark);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <Section title="Procedure Details" icon="sliders" isDark={isDark} defaultOpen>
-        <div style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 10 }}>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
-            <Field label="Procedure Name" isDark={isDark} required>
-              <input value={form.procedureName} onChange={e => onChange("procedureName", e.target.value)} style={inputStyle(t)} placeholder="e.g. Widget Pro Pricing" />
-              {errors.procedureName && <span style={{ color: t.error, fontSize: 11 }}>{errors.procedureName}</span>}
-            </Field>
-            <Field label="API Name" isDark={isDark} hint="Optional — auto-generated from the Procedure Name if left blank.">
-              <input value={form.apiName} onChange={e => onChange("apiName", e.target.value)} style={inputStyle(t)} placeholder="e.g. Widget_Pro_Pricing" />
-            </Field>
-            <Field label="Product Name" isDark={isDark} required>
-              <ProductLookup
-                isDark={isDark}
-                value={form.productName}
-                onChange={value => onChange("productName", value)}
-                onSelect={match => onSelectProduct?.(match)}
-                placeholder="Search for a product…"
-              />
-              {errors.productName && <span style={{ color: t.error, fontSize: 11 }}>{errors.productName}</span>}
-            </Field>
-          </div>
-          <Field label="Description" isDark={isDark}>
-            <textarea value={form.description} onChange={e => onChange("description", e.target.value)} style={{ ...inputStyle(t), minHeight: 60, resize: "vertical" as const }} />
-          </Field>
-        </div>
-      </Section>
+    <>
+      <RecordSection isDark={isDark} icon="sliders" label="Procedure Details" index={0}>
+        <RecordField isDark={isDark} label="Procedure Name" required error={errors.procedureName}>
+          <RecordInput isDark={isDark} value={form.procedureName} onChange={v => onChange("procedureName", v)} placeholder="e.g. Widget Pro Pricing" />
+        </RecordField>
+        <RecordField isDark={isDark} label="API Name" hint="Optional — auto-generated from the Procedure Name if left blank.">
+          <RecordInput isDark={isDark} value={form.apiName} onChange={v => onChange("apiName", v)} placeholder="e.g. Widget_Pro_Pricing" mono />
+        </RecordField>
+        <RecordField isDark={isDark} label="Product Name" required span={2} error={errors.productName}>
+          <ProductLookup
+            isDark={isDark}
+            value={form.productName}
+            onChange={value => onChange("productName", value)}
+            onSelect={match => onSelectProduct?.(match)}
+            placeholder="Search for a product…"
+          />
+        </RecordField>
+        <RecordField isDark={isDark} label="Description" span={2}>
+          <RecordTextarea isDark={isDark} value={form.description} onChange={v => onChange("description", v)} rows={3} />
+        </RecordField>
+      </RecordSection>
 
-      <Section title="Pricing Configuration" icon="info" isDark={isDark} defaultOpen>
-        <div style={{ paddingTop: 10, fontSize: 12.5, color: t.dim }}>
+      <RecordSection isDark={isDark} icon="info" label="Pricing Configuration" index={1} columns={1}>
+        <div style={{ fontSize: 12.5, color: c.dim }}>
           This pricing type&apos;s configuration builder isn&apos;t available yet in this build.
         </div>
-      </Section>
-    </div>
+      </RecordSection>
+    </>
   );
 }

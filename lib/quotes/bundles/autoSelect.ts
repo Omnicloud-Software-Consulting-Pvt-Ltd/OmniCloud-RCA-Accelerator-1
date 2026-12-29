@@ -16,8 +16,10 @@ function selectForGroup(candidates: BundleComponent[], group: BundleComponentGro
   // components since there's no choice to flag. An ungrouped component is
   // therefore always a fixed part of the bundle's structure and must always
   // be included, never gated on those flags.
+  // The one exception: a component Salesforce explicitly marks optional (Is Component Required = false) that isn't a
+  // default component is left for the seller to add in the configurator.
   if (!group) {
-    return candidates;
+    return candidates.filter(c => !(c.isOptional && !c.isDefault));
   }
 
   const flagged = candidates.filter(c => c.isDefault || c.isRequired);
@@ -31,6 +33,9 @@ function selectForGroup(candidates: BundleComponent[], group: BundleComponentGro
     }
     return flagged;
   }
+
+  // A group whose minimum is 0 is optional: nothing flagged default/required means nothing is added until the seller picks it.
+  if (min === 0) return [];
 
   if (candidates.length === 1) return candidates; // no real choice exists
 

@@ -8,6 +8,8 @@ import {
 } from "@/lib/billing/registry";
 import type { BillingFieldMeta, BillingModuleSchema } from "@/lib/billing/types";
 import { TAX_MODULES } from "@/lib/taxes/modules";
+import { USAGE_MODULES } from "@/lib/usage/modules";
+import { DRO_MODULES } from "@/lib/dro/modules";
 
 /**
  * Revenue Cloud Billing objects (UsageResourceBillingPolicy, RateAdjustmentByTier,
@@ -27,15 +29,57 @@ const TAX_MODULE_KEYS = new Set(TAX_MODULES.map(m => m.key));
 /** SObjects of the Taxes section (for lookup searches that target them). */
 export const TAX_SOBJECTS = new Set(TAX_MODULES.flatMap(m => m.candidates));
 
+/**
+ * Usage Management objects: several (ProductUsageResourcePolicy, UsageResourcePolicy, UsageOveragePolicy, UsageCommitmentPolicy)
+ * only exist from API 65.0 — verified 2026-11-16 against the connected org's global describe at v62–v66 — and ProductUsageGrant's
+ * ProductSellingModelId isn't on v64. Used ONLY for Usage Management requests; Billing keeps SF_API_VERSION_BILLING.
+ */
+export const SF_API_VERSION_USAGE = "v66.0";
+const USAGE_MODULE_KEYS = new Set(USAGE_MODULES.map(m => m.key));
+/** Usage objects that don't exist on the billing API version — lookups to them must be searched on the usage version. */
+export const USAGE_ONLY_SOBJECTS = new Set(["ProductUsageResourcePolicy", "UsageResourcePolicy", "UsageOveragePolicy", "UsageCommitmentPolicy"]);
+
+/**
+ * Dynamic Revenue Orchestrator objects: FulfillmentStep has fields on 66.0 that 64.0 doesn't (verified 2026-11-18 on p13: 40 vs 38
+ * fields). Same version as Usage Management, so lookups between the two keep resolving; used ONLY for DRO requests.
+ */
+export const SF_API_VERSION_DRO = "v66.0";
+const DRO_MODULE_KEYS = new Set(DRO_MODULES.map(m => m.key));
+
+/** /api/dro/*, or a generic /api/billing/<dro module>/* request made by the shared record components for a DRO module. */
+export function isDroRequestPath(pathname: string): boolean {
+  const seg = pathname.split("/").filter(Boolean);
+  return seg[0] === "api" && (seg[1] === "dro" || (seg[1] === "billing" && DRO_MODULE_KEYS.has(seg[2] ?? "")));
+}
+
+export const isDroModuleKey = (key: string | null | undefined) => !!key && DRO_MODULE_KEYS.has(key);
+
 /** /api/taxes/*, or a generic /api/billing/<tax module>/* request made by the shared record components for a Taxes module. */
 function isTaxesRequest(req: NextRequest): boolean {
   const seg = req.nextUrl.pathname.split("/").filter(Boolean);
   return seg[0] === "api" && (seg[1] === "taxes" || (seg[1] === "billing" && TAX_MODULE_KEYS.has(seg[2] ?? "")));
 }
 
-/** The existing shared auth guard (session cookie → SalesforceClient with transparent refresh), pinned to the billing API version (Taxes requests: the taxes version). */
-export function requireBillingClient(req: NextRequest, opts: { taxes?: boolean } = {}) {
-  return requireSFClient(req, opts.taxes || isTaxesRequest(req) ? SF_API_VERSION_TAXES : SF_API_VERSION_BILLING);
+/** /api/usage/*, or a generic /api/billing/<usage module>/* request made by the shared record components for a Usage Management module. */
+export function isUsageRequestPath(pathname: string): boolean {
+  const seg = pathname.split("/").filter(Boolean);
+  return seg[0] === "api" && (seg[1] === "usage" || (seg[1] === "billing" && USAGE_MODULE_KEYS.has(seg[2] ?? "")));
+}
+
+export const isUsageModuleKey = (key: string | null | undefined) => !!key && USAGE_MODULE_KEYS.has(key);
+
+/** A Taxes module (tax-rates, tax-treatments…) — its objects/fields exist only on the taxes API version (e.g. TaxRate.LegalEntityId). */
+export const isTaxModuleKey = (key: string | null | undefined) => !!key && TAX_MODULE_KEYS.has(key);
+
+/**
+ * The existing shared auth guard (session cookie → SalesforceClient with transparent refresh), pinned to the billing API version
+ * (Taxes requests: the taxes version; Usage Management requests: the usage version).
+ */
+export function requireBillingClient(req: NextRequest, opts: { taxes?: boolean; usage?: boolean; dro?: boolean } = {}) {
+  if (opts.taxes || isTaxesRequest(req)) return requireSFClient(req, SF_API_VERSION_TAXES);
+  if (opts.dro || isDroRequestPath(req.nextUrl.pathname)) return requireSFClient(req, SF_API_VERSION_DRO);
+  if (opts.usage || isUsageRequestPath(req.nextUrl.pathname)) return requireSFClient(req, SF_API_VERSION_USAGE);
+  return requireSFClient(req, SF_API_VERSION_BILLING);
 }
 
 export class BillingModuleUnavailableError extends Error {
@@ -103,10 +147,22 @@ export async function resolveAllModules(client: SalesforceClient): Promise<Map<s
   return new Map(BILLING_MODULES.map(def => [def.key, resolveModuleFromGlobal(def, global)]));
 }
 
-/** SObject API name → billing module key, for every module this org actually has. */
+/**
+ * SObject API name → billing module key, for every module this org actually has. On the Usage Management API version the usage
+ * modules win (so a usage record's lookups open Usage Management pages); every other version maps exactly as before.
+ */
 export async function moduleKeyBySobject(client: SalesforceClient): Promise<Map<string, string>> {
   const resolved = await resolveAllModules(client);
   const map = new Map<string, string>();
+  if (client.apiVersion === SF_API_VERSION_USAGE || client.apiVersion === SF_API_VERSION_DRO) {
+    const global = await billingDescribeGlobal(client);
+    // DRO objects only exist in DRO modules, so adding them here never changes where a usage lookup opens.
+    for (const def of [...USAGE_MODULES, ...DRO_MODULES]) {
+      if (def.referenceTarget === false) continue;
+      const obj = resolveModuleFromGlobal(def, global);
+      if (obj && !map.has(obj.sobject)) map.set(obj.sobject, def.key);
+    }
+  }
   for (const [key, obj] of resolved) if (obj && !map.has(obj.sobject)) map.set(obj.sobject, key);
   return map;
 }
@@ -180,7 +236,12 @@ export async function getModuleSchema(client: SalesforceClient, moduleKey: strin
     const fields = describe.fields
       // Compound address/geolocation containers aren't writable/readable as one value — their component fields are listed individually.
       .filter(f => f.type !== "address" && f.type !== "location")
-      .map(f => toBillingFieldMeta(f, bySobject));
+      .map(f => toBillingFieldMeta(f, bySobject))
+      // Picklists the app restricts (registry picklistAllow) keep only the allowed values the org actually has.
+      .map(f => {
+        const allow = def.picklistAllow?.[f.name];
+        return allow ? { ...f, picklistValues: f.picklistValues.filter(p => allow.includes(p.value)) } : f;
+      });
 
     const nameField = nameFieldOf(describe);
     const statusField = firstPresentField(describe, def.statusFields);

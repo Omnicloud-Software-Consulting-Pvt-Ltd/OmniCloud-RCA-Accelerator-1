@@ -104,11 +104,13 @@ export default function QuotesModule({
       <div className="flex-1 min-h-0 flex overflow-hidden">
         <div className="flex-1 min-h-0 overflow-hidden" style={{ display: "flex", flexDirection: "column" }}>
           {view.mode === "history" && <QuoteHistoryList isDark={isDark} onOpen={id => setView({ mode: "workspace", quoteId: id })} />}
-          {view.mode === "create" && <CreateQuoteFlow isDark={isDark} />}
+          {view.mode === "create" && <CreateQuoteFlow isDark={isDark} onCancel={() => setView({ mode: "history" })} />}
           {view.mode === "workspace" && (
             <QuoteWorkspace
+              key={view.quoteId}
               isDark={isDark}
               quoteId={view.quoteId}
+              onOpenQuote={id => setView({ mode: "workspace", quoteId: id })}
               initialTab={initialWorkspaceId === view.quoteId ? initialTab : undefined}
               onTabChange={tab => onNavigate?.({ qv: "workspace", qid: view.quoteId, qtab: tab })}
               onBack={() => setView({ mode: "history" })}

@@ -460,3 +460,19 @@ test("integrated: amend → renew → cancel the same asset in sequence; each tr
   const audit = (await ctx.store.load(ORG)).audit;
   assert.ok(audit.filter(x => x.action === "activate" && x.status === "success").length === 3, "full transaction history kept");
 });
+
+test("Lifecycle end — the later of LifecycleEndDate and CurrentLifecycleEndDate (p13 mid-term amendment)", async () => {
+  const { lifecycleEndOf } = await import("./server/reads");
+  assert.equal(lifecycleEndOf({ CurrentLifecycleEndDate: "2026-12-18T23:59:59.000+0000", LifecycleEndDate: "2028-11-18T23:59:59.000+0000" }), "2028-11-18T23:59:59.000+0000");
+  assert.equal(lifecycleEndOf({ CurrentLifecycleEndDate: "2027-11-18T23:59:59.000+0000", LifecycleEndDate: null }), "2027-11-18T23:59:59.000+0000");
+  assert.equal(lifecycleEndOf({ LifecycleEndDate: "2027-01-01T00:00:00.000+0000" }), "2027-01-01T00:00:00.000+0000");
+  assert.equal(lifecycleEndOf({}), null);
+});
+
+test("upgrade / downgrade / swap lines run to the end of the term, not the end of the current price period (p15 2026-11-25)", async () => {
+  const { replacementEnd } = await import("./server/lifecycle");
+  assert.equal(replacementEnd("2026-12-24", "2027-11-24T23:59:59.000+0000"), "2027-11-24");
+  assert.equal(replacementEnd("2027-11-24", "2027-11-24T23:59:59.000+0000"), "2027-11-24");
+  assert.equal(replacementEnd(null, "2027-11-24T23:59:59.000+0000"), "2027-11-24");
+  assert.equal(replacementEnd("2027-05-01", null), "2027-05-01");
+});

@@ -1,6 +1,6 @@
 import type { SalesforceClient, DescribeResult, DescribeField } from "@/lib/salesforce/client";
 import { describeObjectCached } from "@/lib/salesforce/describe";
-import { resolveField, findReferenceFieldByTargetObject, findAllReferenceFieldsToTarget, findRequiredCreateableFields, toFieldRef } from "@/lib/salesforce/describe";
+import { resolveField, findFieldByExactName, findReferenceFieldByTargetObject, findAllReferenceFieldsToTarget, findRequiredCreateableFields, toFieldRef } from "@/lib/salesforce/describe";
 import { createTTLCache } from "@/lib/salesforce/cache";
 import type {
   QuoteLineItemFieldSchema,
@@ -125,6 +125,12 @@ export async function resolveQuoteLineItemFieldSchema(client: SalesforceClient):
     // too so a genuinely differently-API-named field with either label is
     // still found.
     const subscriptionTermField = resolveField(describe, "SubscriptionTerm", /^(subscription|pricing) term$/i);
+    // Salesforce pricing rejects a Term-Defined / Evergreen line without a start proration period ("INVALID_PERIOD_BOUNDARY",
+    // verified p10 2026-11-17); every Salesforce-priced subscription line in p10/p12 carries PeriodBoundary = Anniversary.
+    // Resolved only when the field is createable AND "Anniversary" is an active value, so nothing is sent that the org can't take.
+    const periodBoundaryRaw = findFieldByExactName(describe, "PeriodBoundary", { requireCreateable: true });
+    const startDateField = findFieldByExactName(describe, "StartDate", { requireCreateable: true });
+    const periodBoundaryField = periodBoundaryRaw?.picklistValues?.some(p => p.active && p.value === "Anniversary") ? periodBoundaryRaw : null;
 
     // Self-reference fallback mechanism for bundle hierarchy (§5.5 mechanism B) — also a write target.
     const selfRefs = findAllReferenceFieldsToTarget(describe, "QuoteLineItem", { requireCreateable: true });
@@ -144,7 +150,7 @@ export async function resolveQuoteLineItemFieldSchema(client: SalesforceClient):
       [
         quoteField, productField, pricebookEntryField, quantityField, unitPriceField, listPriceField,
         discountField, totalPriceField, netUnitPriceField, netTotalPriceField, pricingStatusField,
-        sellingModelField, sellingModelOptionField, billingFrequencyField, subscriptionTermField, rootItemField, parentItemField,
+        sellingModelField, sellingModelOptionField, billingFrequencyField, subscriptionTermField, periodBoundaryField, startDateField, rootItemField, parentItemField,
       ]
         .filter((f): f is NonNullable<typeof f> => !!f)
         .map(f => f.name),
@@ -169,6 +175,8 @@ export async function resolveQuoteLineItemFieldSchema(client: SalesforceClient):
       sellingModelOptionField: toFieldRef(sellingModelOptionField),
       billingFrequencyField: toFieldRef(billingFrequencyField),
       subscriptionTermField: toFieldRef(subscriptionTermField),
+      periodBoundaryField: toFieldRef(periodBoundaryField),
+      startDateField: toFieldRef(startDateField),
       rootItemField: toFieldRef(rootItemField),
       parentItemField: toFieldRef(parentItemField),
       pricingModel: pricingModelDiagnosis.model,
@@ -203,6 +211,7 @@ export async function resolveQuoteLineItemAttributeFieldSchema(client: Salesforc
       quoteLineItemField: toFieldRef(quoteLineItemField),
       attributeField: toFieldRef(attributeField),
       valueField: toFieldRef(valueField),
+      picklistValueField: toFieldRef(resolveField(describe, "AttributePicklistValueId", /^attribute picklist value$/i, { requireCreateable: true })),
     };
   });
 }

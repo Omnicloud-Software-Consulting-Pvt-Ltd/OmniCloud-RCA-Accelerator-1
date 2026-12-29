@@ -6,6 +6,7 @@ import type { BrandingConfig, MergeFieldValues } from "@/lib/contracts/types";
 import { substituteMergeFields } from "@/lib/contracts/documents/mergeFields";
 import { parseHtmlToPdfBlocks, type PdfBlock, type PdfTextRun } from "@/lib/contracts/documents/pdfTagConverter";
 import { companyDetailLines, renderFooterElements } from "@/lib/contracts/documents/render";
+import { fontOptionFor, styleFlags } from "@/lib/contracts/documents/fonts";
 
 /**
  * DOCX generation via the `docx` package (§Template Actions "Generate DOCX")
@@ -20,10 +21,12 @@ const HEADING_LEVEL: Record<1 | 2 | 3, (typeof HeadingLevel)[keyof typeof Headin
   3: HeadingLevel.HEADING_3,
 };
 
-function runsToTextRuns(lines: PdfTextRun[][], color: string): (TextRun | Paragraph)[] {
+interface RunLook { font: string; bold: boolean; italic: boolean; color: string; size?: number }
+
+function runsToTextRuns(lines: PdfTextRun[][], look: RunLook): (TextRun | Paragraph)[] {
   const children: TextRun[] = [];
   lines.forEach((line, li) => {
-    line.forEach(run => children.push(new TextRun({ text: run.text, bold: run.bold, italics: run.italic, color })));
+    line.forEach(run => children.push(new TextRun({ text: run.text, bold: run.bold || look.bold, italics: run.italic || look.italic, color: look.color, font: look.font, ...(look.size ? { size: look.size } : {}) })));
     if (li < lines.length - 1) children.push(new TextRun({ break: 1 }));
   });
   return children;
@@ -31,27 +34,48 @@ function runsToTextRuns(lines: PdfTextRun[][], color: string): (TextRun | Paragr
 
 function blockToDocxElements(block: PdfBlock, branding: BrandingConfig): (Paragraph | Table)[] {
   const color = branding.textColor.replace("#", "");
+  // Chosen fonts (real names; Word substitutes if missing), styles and spacing. 1 pt = 20 twips; preview px ≈ pt.
+  const hs = styleFlags(branding.headingFontStyle, true);
+  const ps = styleFlags(branding.paragraphFontStyle, false);
+  const headingLook: RunLook = { font: fontOptionFor(branding.headingFont || branding.fontFamily).docx, bold: hs.bold, italic: hs.italic, color: branding.primaryColor.replace("#", "") };
+  const paraLook: RunLook = { font: fontOptionFor(branding.paragraphFont || branding.fontFamily).docx, bold: ps.bold, italic: ps.italic, color, size: Math.round(branding.fontSize * 2) };
+  const after = Math.round((branding.paragraphSpacing ?? 8) * 20);
+  const before = Math.round((branding.sectionSpacing ?? 18) * 20);
+  const pad = Math.round((branding.tableCellPadding ?? 7) * 20);
   switch (block.kind) {
     case "heading":
-      return [new Paragraph({ heading: HEADING_LEVEL[block.level], children: runsToTextRuns(block.lines, color) as TextRun[] })];
+      return [new Paragraph({ heading: HEADING_LEVEL[block.level], spacing: { before: block.level === 1 ? 0 : before, after }, children: runsToTextRuns(block.lines, headingLook) as TextRun[] })];
     case "paragraph":
-      return [new Paragraph({ children: runsToTextRuns(block.lines, color) as TextRun[], spacing: { after: 160 } })];
+      return [new Paragraph({ children: runsToTextRuns(block.lines, paraLook) as TextRun[], spacing: { after } })];
     case "list":
       return block.items.map(item => new Paragraph({
         bullet: block.ordered ? undefined : { level: 0 },
         numbering: block.ordered ? { reference: "template-numbering", level: 0 } : undefined,
-        children: runsToTextRuns(item, color) as TextRun[],
+        spacing: { after: Math.round(after / 2) },
+        children: runsToTextRuns(item, paraLook) as TextRun[],
       }));
-    case "table":
+    case "table": {
+      const cols = Math.max(...block.rows.map(r => r.cells.length), 1);
+      const weights = block.widths && block.widths.length === cols ? block.widths : Array.from({ length: cols }, () => 1);
+      const total = weights.reduce((a, b) => a + b, 0);
       return [new Table({
         width: { size: 100, type: WidthType.PERCENTAGE },
+        columnWidths: weights.map(w => Math.round((w / total) * 9000)),
         rows: block.rows.map(row => new TableRow({
-          children: row.cells.map(cell => new TableCell({
-            children: [new Paragraph({ children: runsToTextRuns(cell, color) as TextRun[] })],
-            shading: row.header ? { fill: "F2F2F2" } : undefined,
+          cantSplit: true,
+          tableHeader: row.header,
+          children: row.cells.map((cell, ci) => new TableCell({
+            width: { size: Math.round((weights[ci] ?? 1) / total * 100), type: WidthType.PERCENTAGE },
+            margins: { top: Math.round(pad * 0.6), bottom: Math.round(pad * 0.6), left: pad, right: pad },
+            children: [new Paragraph({
+              alignment: row.align?.[ci] === "right" ? AlignmentType.RIGHT : AlignmentType.LEFT,
+              children: runsToTextRuns(cell, { ...paraLook, bold: row.header, italic: false, font: row.header ? headingLook.font : paraLook.font }) as TextRun[],
+            })],
+            shading: row.header ? { fill: "EEF1F5" } : undefined,
           })),
         })),
       })];
+    }
     case "image":
       try {
         const base64 = block.src.startsWith("data:") ? block.src.split(",")[1] : null;

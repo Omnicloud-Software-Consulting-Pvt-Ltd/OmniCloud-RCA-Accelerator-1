@@ -7,7 +7,6 @@ import type { RampDealDraft, RampExecution } from "@/lib/ramp/types";
 import ProductRampSetup from "./ProductRampSetup";
 import RampSchedules from "./RampSchedules";
 import RampDeals from "./RampDeals";
-import RampAiBuilder from "./RampAiBuilder";
 import { RampExecutionCenter, RampHistory } from "./RampActivity";
 import { Notice, StorageBanner, useRampEnv, useRampGet } from "./rampUi";
 
@@ -15,15 +14,15 @@ import { Notice, StorageBanner, useRampEnv, useRampGet } from "./rampUi";
  * RAMP Management workspace — one shell for every RAMP page. Each sidebar item opens it at a view; the homepage cards navigate
  * inside it. All data is per connected org and comes from /api/ramp/* (server-side).
  */
-export const RAMP_VIEWS = ["home", "product-setup", "schedules", "deals", "group-deals", "executions", "history", "ai-builder"] as const;
+export const RAMP_VIEWS = ["home", "product-setup", "schedules", "deals", "group-deals", "executions", "history"] as const;
 export type RampView = (typeof RAMP_VIEWS)[number];
 
 export const RAMP_VIEW_LABELS: Record<RampView, string> = {
   home: "RAMP Management", "product-setup": "Product Ramp Setup", schedules: "Ramp Schedules", deals: "Ramp Deals", "group-deals": "Group Ramp Deals",
-  executions: "Ramp Execution Center", history: "Ramp History", "ai-builder": "AI Ramp Builder",
+  executions: "Ramp Execution Center", history: "Ramp History",
 };
 
-/** The homepage cards (the RAMP modules + the AI builder). `workflow` is the view each card opens. */
+/** The homepage cards (the RAMP modules). `workflow` is the view each card opens. */
 export const RAMP_HOME_CARDS: ActionDef[] = [
   { id: "product-setup", title: "Product Ramp Setup", desc: "Make products rampable: create Product Ramp Segments per selling model", icon: "package", accent: "#00D4FF", workflow: "product-setup" },
   { id: "schedules", title: "Ramp Schedules", desc: "Reusable segment templates — periods, trials, uplifts, quantities", icon: "calendar", accent: "#3AABFF", workflow: "schedules" },
@@ -31,7 +30,6 @@ export const RAMP_HOME_CARDS: ActionDef[] = [
   { id: "group-deals", title: "Group Ramp Deals", desc: "Ramp a whole quote line group with Salesforce group ramp segments", icon: "layers", accent: "#7C83FF", workflow: "group-deals" },
   { id: "executions", title: "Ramp Execution Center", desc: "Resumable server-side runs with read-back verification", icon: "activity", accent: "#F59E0B", workflow: "executions" },
   { id: "history", title: "Ramp History", desc: "Persistent audit trail of every RAMP action and Salesforce call", icon: "clock", accent: "#94A3B8", workflow: "history" },
-  { id: "ai-builder", title: "AI Ramp Builder", desc: "Describe a ramp in plain language — get an editable draft", icon: "sparkles", accent: "#E879F9", workflow: "ai-builder" },
 ];
 
 export function isRampView(v: unknown): v is RampView { return typeof v === "string" && (RAMP_VIEWS as readonly string[]).includes(v); }
@@ -40,9 +38,7 @@ export default function RampWorkspace({ isDark, initialView, onViewChange }: { i
   const t = tokens(isDark);
   const env = useRampEnv();
   const [view, setViewState] = useState<RampView>(isRampView(initialView) ? initialView : "home");
-  const [draft, setDraft] = useState<Partial<RampDealDraft> | null>(null);
   const setView = useCallback((v: RampView) => { setViewState(v); onViewChange?.(v); }, [onViewChange]);
-  const clearDraft = useCallback(() => setDraft(null), []);
   const execs = useRampGet<{ rows: (Omit<RampExecution, "steps"> & { deal: RampDealDraft | null })[] }>("Load ramp executions", view === "home" ? "/api/ramp/executions" : null);
   const caps = env.capabilities;
 
@@ -50,11 +46,10 @@ export default function RampWorkspace({ isDark, initialView, onViewChange }: { i
     switch (view) {
       case "product-setup": return <ProductRampSetup isDark={isDark} caps={caps} instanceUrl={env.instanceUrl} />;
       case "schedules": return <RampSchedules isDark={isDark} />;
-      case "deals": return <RampDeals isDark={isDark} kind="line" caps={caps} instanceUrl={env.instanceUrl} draft={draft?.kind !== "group" ? draft : null} onDraftUsed={clearDraft} />;
-      case "group-deals": return <RampDeals isDark={isDark} kind="group" caps={caps} instanceUrl={env.instanceUrl} draft={draft?.kind === "group" ? draft : null} onDraftUsed={clearDraft} />;
+      case "deals": return <RampDeals isDark={isDark} kind="line" caps={caps} instanceUrl={env.instanceUrl} />;
+      case "group-deals": return <RampDeals isDark={isDark} kind="group" caps={caps} instanceUrl={env.instanceUrl} />;
       case "executions": return <RampExecutionCenter isDark={isDark} instanceUrl={env.instanceUrl} />;
       case "history": return <RampHistory isDark={isDark} instanceUrl={env.instanceUrl} />;
-      case "ai-builder": return <RampAiBuilder isDark={isDark} onOpenDraft={d => { setDraft(d); setView(d.kind === "group" ? "group-deals" : "deals"); }} />;
       default: return null;
     }
   })();
@@ -82,7 +77,7 @@ export default function RampWorkspace({ isDark, initialView, onViewChange }: { i
   return (
     <div data-testid={`ramp-view-${view}`} style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "16px clamp(12px, 3vw, 28px) 32px", display: "flex", flexDirection: "column", gap: 14, background: t.bg }}>
       <nav aria-label="Breadcrumb" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <GhostButton isDark={isDark} label="← RAMP home" onClick={() => setView("home")} />
+        <GhostButton isDark={isDark} label="← RAMP dashboard" onClick={() => setView("home")} />
         <span style={{ fontSize: 12, color: t.dim }}>RAMP /</span>
         <h1 style={{ margin: 0, fontSize: 18, fontWeight: 800, color: t.heading }}>{RAMP_VIEW_LABELS[view]}</h1>
       </nav>

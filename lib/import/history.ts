@@ -5,7 +5,7 @@
  * which now delegates here), generalized with a `module` tag so every
  * importer's runs live in one store, filterable per module.
  */
-export type ImportModule = "product" | "quote" | "contract" | "order" | "bundle" | "attribute";
+export type ImportModule = "product" | "quote" | "contract" | "order" | "bundle" | "attribute" | "account" | "contact" | "lead" | "opportunity" | "case" | "catalog" | "category";
 
 export interface ImportHistoryEntry {
   id: string;

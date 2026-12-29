@@ -90,7 +90,7 @@ export default function DuplicateRecordModal({
           {blocking && result.isDuplicate
             ? kind === "product"
               ? `A product with the exact name "${result.recordName}" already exists in your Salesforce organization. Rename this product${onContinue ? ", or continue to create another product with the same name" : ""}.`
-              : `"${result.recordName}" already exists in your Salesforce organization.`
+              : `A bundle with the same name "${result.recordName}"${result.recordCode ? ` and the same Product Code "${result.recordCode}"` : ""} already exists in your Salesforce organization. Do you want to check it, or rename this bundle?`
             : `We found ${nounCap.toLowerCase()}s with names similar to "${requestedName}" — double-check this isn't a duplicate before continuing.`}
         </p>
 

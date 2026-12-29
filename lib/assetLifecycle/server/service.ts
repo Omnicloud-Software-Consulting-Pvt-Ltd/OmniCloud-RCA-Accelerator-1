@@ -94,6 +94,9 @@ export async function saveTransaction(ctx: LifecycleCtx, input: Record<string, u
   const billing = parseBilling(input.billing);
   const amendSubtype = kind === "amend" && input.amendSubtype === "StartDateAdjustment" ? "StartDateAdjustment" as const : null;
   if (amendSubtype && !(await lifecycleCapabilities(ctx.api)).features.startDateAdjustment) throw new LifecycleInputError("This org's initiateAmendment has no actionSubtype input — start-date adjustments aren't available.");
+  // Failed transactions whose Salesforce quote no longer exists (deleted / abandoned in Salesforce) don't hold their assets any more —
+  // Salesforce's own open-quote check (asset eligibility) still guards every quote that does exist.
+  const goneQuotes = await missingQuotes(ctx, assetIds);
   const now = new Date().toISOString();
   const existingId = str(input.id);
 
@@ -133,7 +136,7 @@ export async function saveTransaction(ctx: LifecycleCtx, input: Record<string, u
       billing, billingResolutions: { policies: [], treatments: [] }, billingNeeds: [], billingLog: [],
     };
     // Duplicate guard: the same assets already in another unfinished lifecycle transaction of this app that reached Salesforce.
-    const clash = d.transactions.find(x => x.id !== nextTx.id && x.status !== "completed" && sent(x) && !x.sf.activatedAt && x.assets.some(a => assetIds.includes(a.id)));
+    const clash = d.transactions.find(x => x.id !== nextTx.id && x.status !== "completed" && sent(x) && !x.sf.activatedAt && !(x.status === "failed" && x.sf.quoteId && goneQuotes.has(x.sf.quoteId)) && x.assets.some(a => assetIds.includes(a.id)));
     if (clash) throw new LifecycleInputError(`Asset(s) ${clash.assets.filter(a => assetIds.includes(a.id)).map(a => a.name).join(", ")} are already in ${KIND_LABEL[clash.kind].toLowerCase()} "${clash.name}" (quote ${clash.sf.quoteNumber ?? clash.sf.quoteId ?? "pending"}) — finish that one first.`);
     if (prev) d.transactions = d.transactions.map(x => (x.id === prev.id ? nextTx : x)); else d.transactions.unshift(nextTx);
     return nextTx;
@@ -166,6 +169,17 @@ export async function executeStep(ctx: LifecycleCtx, transactionId: string, step
 }
 
 /** Delete a transaction that was never sent to Salesforce (sent ones stay as history). */
+/** Quote Ids of this org's unfinished transactions on these assets that Salesforce no longer returns. Errors → none (fail safe). */
+async function missingQuotes(ctx: LifecycleCtx, assetIds: string[]): Promise<Set<string>> {
+  const data = await ctx.store.load(ctx.orgId);
+  const ids = [...new Set(data.transactions.filter(x => x.status === "failed" && !x.sf.activatedAt && x.sf.quoteId && x.assets.some(a => assetIds.includes(a.id))).map(x => x.sf.quoteId!))].filter(q => ID.test(q));
+  if (!ids.length) return new Set();
+  try {
+    const found = new Set((await ctx.api.query<{ Id: string }>(`SELECT Id FROM Quote WHERE Id IN (${ids.map(q => `'${q}'`).join(",")})`)).map(r => r.Id.slice(0, 15)));
+    return new Set(ids.filter(q => !found.has(q.slice(0, 15))));
+  } catch { return new Set(); }
+}
+
 export async function deleteTransaction(ctx: LifecycleCtx, transactionId: string) {
   let kind: LifecycleKind | null = null;
   await ctx.store.update(ctx.orgId, data => {
@@ -176,6 +190,50 @@ export async function deleteTransaction(ctx: LifecycleCtx, transactionId: string
     data.transactions = data.transactions.filter(x => x.id !== transactionId);
   });
   await audit(ctx, { transactionId, kind, action: "delete", status: "info", summary: "Unsent draft deleted.", refs: {} });
+}
+
+/**
+ * "Discard in Salesforce": a sent transaction that will never activate (e.g. Salesforce refused the activation) leaves a Draft order and
+ * its lifecycle quote behind, and that open quote blocks every later amendment / renewal / cancellation of the asset (Salesforce's own
+ * open-quote rule and the app's). Deletes ONLY a Draft (never-activated) order and then the quote — read back first, refused otherwise.
+ * p15 2026-11-25: upgrade order 00000124 refused ("billing frequency and quantity in the same amendment") blocked the DRO V asset.
+ */
+export async function discardInSalesforce(ctx: LifecycleCtx, transactionId: string): Promise<LifecycleTransaction> {
+  const data = await ctx.store.load(ctx.orgId);
+  const t = data.transactions.find(x => x.id === transactionId);
+  if (!t) throw new LifecycleInputError("Transaction not found.");
+  if (!sent(t)) throw new LifecycleInputError("Nothing was sent to Salesforce — use Delete draft instead.");
+  if (t.sf.activatedAt) throw new LifecycleInputError("The order is activated — an activated order can't be discarded.");
+  if (t.sf.discardedAt) throw new LifecycleInputError("Already discarded in Salesforce.");
+  const deleted: string[] = [];
+  const del = async (sobject: "Order" | "Quote", id: string, label: string) => {
+    const r = await ctx.api.call("DELETE", `/sobjects/${sobject}/${id}`);
+    if (r.status >= 300 && r.status !== 404) throw new LifecycleInputError(`Salesforce didn't delete ${label}: ${JSON.stringify(r.body).slice(0, 300)}`);
+    deleted.push(label);
+  };
+  if (t.sf.orderId) {
+    const [o] = await ctx.api.query<Record<string, unknown>>(`SELECT Id, OrderNumber, Status, ActivatedDate FROM Order WHERE Id = '${t.sf.orderId}'`);
+    if (o) {
+      if (o.ActivatedDate || !/^draft$/i.test(String(o.Status ?? ""))) throw new LifecycleInputError(`Order ${o.OrderNumber ?? t.sf.orderId} is ${o.Status} — only a Draft, never-activated order is deleted.`);
+      await del("Order", t.sf.orderId, `order ${o.OrderNumber ?? t.sf.orderId}`);
+    }
+  }
+  if (t.sf.quoteId) {
+    const orders = await ctx.api.query<Record<string, unknown>>(`SELECT Id, OrderNumber FROM Order WHERE QuoteId = '${t.sf.quoteId}'`).catch(() => []);
+    if (orders.length) throw new LifecycleInputError(`The quote still has order ${orders[0].OrderNumber ?? orders[0].Id} — not deleted.`);
+    const [q] = await ctx.api.query<Record<string, unknown>>(`SELECT Id, QuoteNumber FROM Quote WHERE Id = '${t.sf.quoteId}'`);
+    if (q) await del("Quote", t.sf.quoteId, `quote ${q.QuoteNumber ?? t.sf.quoteId}`);
+  }
+  const now = new Date().toISOString();
+  const tx = await ctx.store.update(ctx.orgId, d => {
+    const x = d.transactions.find(y => y.id === transactionId)!;
+    x.sf = { ...x.sf, discardedAt: now };
+    x.status = "failed";
+    x.updatedAt = now;
+    return x;
+  });
+  await audit(ctx, { transactionId, kind: t.kind, action: "discard", status: "success", summary: `Discarded in Salesforce: deleted ${deleted.join(" and ") || "nothing (already gone)"}. The asset can be changed again.`, refs: { quoteId: t.sf.quoteId, orderId: t.sf.orderId } });
+  return tx as LifecycleTransaction;
 }
 
 /**

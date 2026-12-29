@@ -18,7 +18,7 @@ test("every quick example and guide example parses as its own kind, for the name
     for (const ex of all) {
       const x = ruleExtract(ex.prompt, TODAY) as { kind: string; accountName: string; effectiveDate: string | null; renewal: { startDate: string | null; termMonths: number | null }; discount: number | null; cancelReason: string | null; items: Item[]; billTo: string | null };
       assert.equal(x.kind, kind, `kind of "${ex.prompt}"`);
-      assert.equal(x.accountName, "Acme Corporation", `account of "${ex.prompt}"`);
+      assert.ok(["Northwind Traders", "Edge Communications"].includes(x.accountName), `account of "${ex.prompt}" → ${x.accountName}`);
       const it = x.items[0];
       if (kind === "amend") assert.ok(x.effectiveDate, `amendment date of "${ex.prompt}"`);
       if (kind === "amend") assert.ok(it.toQuantity != null || it.quantityChange != null || it.swap || it.billingFrequency || x.discount != null, `amendment change of "${ex.prompt}"`);
@@ -26,11 +26,11 @@ test("every quick example and guide example parses as its own kind, for the name
       if (kind === "cancel") assert.ok(x.effectiveDate, `cancellation date of "${ex.prompt}"`);
     }
   }
-  const [up] = LIFECYCLE_QUICK_EXAMPLES.amend.filter(e => e.label === "Upgrade").map(e => ruleExtract(e.prompt, TODAY) as { items: Item[] });
-  assert.deepEqual(up.items[0].swap && { kind: up.items[0].swap.kind, productName: up.items[0].swap.productName }, { kind: "upgrade", productName: "Laptop Pro" });
+  const [up] = LIFECYCLE_QUICK_EXAMPLES.amend.filter(e => /upgrade/i.test(e.label ?? "")).map(e => ruleExtract(e.prompt, TODAY) as { items: Item[] });
+  assert.deepEqual(up.items[0].swap && { kind: up.items[0].swap.kind, productName: up.items[0].swap.productName }, { kind: "upgrade", productName: "Laptop Pro Bundle" });
   const billing = ruleExtract(assetLifecyclePromptGuides.amend.moreExamples!.at(-1)!.prompt, TODAY) as { billTo: string | null; billingAddress: string | null; shippingSameAsBilling: boolean };
-  assert.equal(billing.billTo, "Jane Doe");
-  assert.ok(billing.billingAddress?.startsWith("1 Market St"));
+  assert.equal(billing.billTo, "Olivia Chen");
+  assert.ok(billing.billingAddress?.startsWith("100 King Street West"));
   assert.equal(billing.shippingSameAsBilling, true);
   const cancel = ruleExtract(LIFECYCLE_QUICK_EXAMPLES.cancel[0].prompt, TODAY) as { cancelReason: string | null };
   assert.equal(cancel.cancelReason, "budget cuts");

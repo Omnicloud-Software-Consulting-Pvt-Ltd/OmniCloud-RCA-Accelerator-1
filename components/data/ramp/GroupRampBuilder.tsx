@@ -2,7 +2,6 @@
 
 import { Fragment, useState, type ReactNode } from "react";
 import { tokens, GhostButton, PrimaryButton, Spinner, CodeBlock } from "@/components/data/quotes/shared";
-import { Modal } from "@/components/data/billing/billingUi";
 import { quoteApiPost, toErrorPanelData } from "@/lib/quotes/client/apiClient";
 import { useNotify } from "@/components/notifications/SalesforceSuccessContext";
 import { RAMP_FIELD_HELP as H } from "@/lib/ramp/help";
@@ -14,7 +13,8 @@ import type { QuoteSearchRow } from "@/lib/ramp/server/reads";
 import type { CatalogOption, CatalogProduct } from "@/lib/ramp/server/catalog";
 import type { AddedLine } from "@/lib/ramp/server/quoteBuilder";
 import { QuoteOption, quoteLabel } from "./RampQuoteOption";
-import { Field, Notice, Panel, RecordPicker, SelectIn, SfId, TextIn, useRampGet } from "./rampUi";
+import { Field, Notice, Panel, RecordPicker, SelectIn, SfId, TextIn, sfLink, useRampGet } from "./rampUi";
+import { RecordPreviewScreen, RecordSuccessScreen, reviewFields } from "@/components/forms/RecordReview";
 
 /**
  * GROUP RAMP BUILDER — the record side of a Group Ramp Deal, in order: Account → Draft Quote (existing or NEW) → Quote Line Group
@@ -174,6 +174,8 @@ export default function GroupRampBuilder({ isDark, instanceUrl, locked, d, set, 
   const [linesRes, setLinesRes] = useState<BuilderResp<AddedLine[]> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [viewRamp, setViewRamp] = useState<string | null>(null);
+  /** Record Created screen for the write that just succeeded (the Preview Record screen is `confirm`). */
+  const [done, setDone] = useState<null | "quote" | "group" | "lines">(null);
 
   const pricebooks = useRampGet<{ rows: { id: string; name: string; isStandard: boolean }[] }>("Load price books", quoteMode === "create" && !locked ? "/api/ramp/lookup?type=pricebooks" : null);
   const opps = useRampGet<{ rows: { id: string; name: string; stage: string | null }[] }>("Load opportunities", quoteMode === "create" && d.accountId && !locked ? `/api/ramp/lookup?type=opportunities&accountId=${encodeURIComponent(d.accountId)}` : null);
@@ -182,7 +184,7 @@ export default function GroupRampBuilder({ isDark, instanceUrl, locked, d, set, 
   const defaultPricebook = nq.pricebookId || pricebooks.data?.rows.find(p => p.isStandard)?.id || "";
 
   const post = async <T,>(label: string, body: Record<string, unknown>): Promise<BuilderResp<T> | null> => {
-    setBusy(true); setError(null); setConfirm(null);
+    setBusy(true); setError(null);
     try { return await quoteApiPost<BuilderResp<T>>(label, "/api/ramp/quote-builder", { ...body, confirmed: true }); }
     catch (e) { setError(toErrorPanelData(e, `${label} failed`).message); return null; }
     finally { setBusy(false); }
@@ -191,6 +193,7 @@ export default function GroupRampBuilder({ isDark, instanceUrl, locked, d, set, 
     const r = await post<QuoteSearchRow>("Create quote", { action: "create-quote", name: nq.name, accountId: d.accountId, opportunityId: nq.opportunityId || null, pricebookId: defaultPricebook || null, expirationDate: nq.expirationDate || null, startDate: nq.startDate || null });
     if (!r) return;
     setQuoteRes(r);
+    if (r.ok) { setConfirm(null); setDone("quote"); }
     if (r.ok && r.record) { set({ quoteId: r.record.id, quoteName: quoteLabel(r.record), groupId: null, groupName: null }); setQuoteMode("existing"); setGroupMode("create"); notify.success("Quote created", r.message, { module: "RAMP" }); }
   };
   const createGroup = async () => {
@@ -198,6 +201,7 @@ export default function GroupRampBuilder({ isDark, instanceUrl, locked, d, set, 
     const r = await post<{ id: string; name: string }>("Create quote line group", { action: "create-group", quoteId: d.quoteId, name: ng.name, description: ng.description || null, parentId: ng.parentId || null });
     if (!r) return;
     setGroupRes(r);
+    if (r.ok) { setConfirm(null); setDone("group"); }
     if (r.ok && r.record) { set({ groupId: r.record.id, groupName: r.record.name }); setGroupMode("existing"); setNg({ name: "", description: "", parentId: "" }); reloadQuote(); notify.success("Quote line group created", r.message, { module: "RAMP" }); }
   };
   const addLines = async () => {
@@ -205,6 +209,7 @@ export default function GroupRampBuilder({ isDark, instanceUrl, locked, d, set, 
     const r = await post<AddedLine[]>("Add products", { action: "add-lines", quoteId: d.quoteId, groupId: d.groupId, items: pending.map(p => ({ productId: p.productId, pricebookEntryId: p.pricebookEntryId, quantity: p.quantity, billingFrequency: p.billingFrequencySource === "user" ? p.billingFrequency : null })), startDate: d.contractStart, endDate: d.contractEnd });
     if (!r) return;
     setLinesRes(r);
+    if (r.ok) { setConfirm(null); setDone("lines"); }
     if (r.ok) { setPending([]); notify.success("Products added", r.message, { module: "RAMP" }); }
     reloadQuote(); reloadDiag();
   };
@@ -215,6 +220,76 @@ export default function GroupRampBuilder({ isDark, instanceUrl, locked, d, set, 
   const qty = Number(pick.quantity);
   const bfNeeded = !!option?.billingFrequencyRequired && !option.billingFrequency;
   const canAdd = !!product && !!option && option.usable && qty > 0 && (!bfNeeded || !!pick.billingFrequency);
+
+  if (confirm) {
+    const pbName = pricebooks.data?.rows.find(p => p.id === defaultPricebook)?.name ?? defaultPricebook;
+    const res: BuilderResp<unknown> | null = confirm === "quote" ? quoteRes : confirm === "group" ? groupRes : linesRes;
+    const failed = res && !res.ok ? res.message : null;
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel={confirm === "quote" ? "Quote" : confirm === "group" ? "Quote Line Group" : "Quote Line Items"}
+        recordName={confirm === "quote" ? nq.name : confirm === "group" ? ng.name : `${pending.length} product(s) for ${d.groupName ?? "the group"}`}
+        icon={confirm === "quote" ? "file-text" : confirm === "group" ? "layers" : "plus"}
+        color="#7C83FF"
+        fields={confirm === "quote" ? reviewFields([
+          ["Quote Name", nq.name], ["Account (Quote Account)", d.accountName], ["Price Book", pbName],
+          ["Opportunity", nq.opportunityId ? opps.data?.rows.find(o => o.id === nq.opportunityId)?.name ?? nq.opportunityId : undefined],
+          ["Expiration Date", nq.expirationDate], ["Start Date", nq.startDate], ["Status", "Draft"],
+        ]) : confirm === "group" ? reviewFields([
+          ["Group Name", ng.name], ["Description", ng.description], ["Quote", d.quoteName],
+          ["Parent Group", ng.parentId ? groups.find(g => g.id === ng.parentId)?.name ?? ng.parentId : undefined],
+        ]) : reviewFields([
+          ["Quote", d.quoteName], ["Quote Line Group", d.groupName], ["Products", pending.length],
+          ["Term-Defined dates", `${d.contractStart ?? "?"} → ${d.contractEnd ?? "?"}`],
+        ])}
+        checks={confirm === "quote" ? [
+          { ok: true, icon: "info", text: <>Inserts one Draft <code>Quote</code> for {d.accountName}{nq.opportunityId ? ", linked to the chosen opportunity" : ""}.</> },
+          { ok: true, text: "The app reads it back and shows its Salesforce Id and Quote Number." },
+        ] : confirm === "group" ? [
+          { ok: true, icon: "info", text: <>Inserts one <code>QuoteLineGroup</code> on {d.quoteName}.</> },
+          { ok: true, text: "The group starts un-ramped; the ramp itself happens only when you Execute." },
+        ] : [
+          { ok: true, icon: "info", text: <>Inserts {pending.length} <code>QuoteLineItem</code>(s) into {d.groupName}, each on the chosen Price Book Entry (which sets its selling model). Evergreen lines start {d.contractStart}; One-Time lines get no dates or billing frequency.</> },
+          { ok: true, text: "Every line is read back and compared field by field." },
+        ]}
+        saving={busy}
+        error={error ?? failed ?? undefined}
+        onBack={() => setConfirm(null)}
+        onCreate={() => void (confirm === "quote" ? createQuote() : confirm === "group" ? createGroup() : addLines())}
+        onCancel={() => setConfirm(null)}
+        createLabel={confirm === "lines" ? "Add to Salesforce" : "Create in Salesforce"}
+      >
+        {confirm === "lines" && (
+          <Panel isDark={isDark} title={`Products (${pending.length})`} icon="list">
+            {pending.map((p, i) => <div key={i} style={{ fontSize: 12, color: t.body }}>• {p.productName} · {p.sellingModelLabel} · qty {p.quantity}{p.billingFrequency ? ` · BillingFrequency ${p.billingFrequency}` : ""} <span style={{ color: p.groupRamp ? "#00C875" : t.warn, fontSize: 11 }}>{p.groupRamp ? "can join the group ramp" : "quote line only"}</span></div>)}
+          </Panel>
+        )}
+        {res && !res.ok && <ResultNotice isDark={isDark} r={res} instanceUrl={instanceUrl} />}
+      </RecordPreviewScreen>
+    );
+  }
+
+  if (done) {
+    const res: BuilderResp<unknown> | null = done === "quote" ? quoteRes : done === "group" ? groupRes : linesRes;
+    const id = done === "quote" ? quoteRes?.record?.id ?? null : done === "group" ? groupRes?.record?.id ?? null : d.groupId;
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel={done === "quote" ? "Quote" : done === "group" ? "Quote Line Group" : "Quote Line Items"}
+        title={done === "lines" ? "Quote Lines Added" : undefined}
+        recordId={id}
+        recordName={done === "quote" ? (quoteRes?.record ? quoteLabel(quoteRes.record) : null) : done === "group" ? groupRes?.record?.name ?? null : d.groupName}
+        message={res?.message}
+        salesforceUrl={sfLink(instanceUrl, done === "lines" ? d.quoteId : id)}
+        onReturn={() => setDone(null)}
+        returnLabel={done === "quote" ? "Continue: Quote Line Group" : done === "group" ? "Continue: Add Products" : "Continue: Group Ramp"}
+      >
+        {done === "lines" && linesRes?.record?.length ? <AddedLinesTable isDark={isDark} lines={linesRes.record} instanceUrl={instanceUrl} /> : null}
+        {res && <ResultNotice isDark={isDark} r={res} instanceUrl={instanceUrl} id={done === "lines" ? undefined : id} />}
+      </RecordSuccessScreen>
+    );
+  }
 
   return (
     <div data-testid="group-ramp-builder" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -243,7 +318,7 @@ export default function GroupRampBuilder({ isDark, instanceUrl, locked, d, set, 
               <Field isDark={isDark} label="Start Date" width={160}><TextIn isDark={isDark} type="date" ariaLabel="Quote start date" value={nq.startDate} onChange={v => setNq({ ...nq, startDate: v })} /></Field>
             </div>
             {(pricebooks.error || opps.error) && <Notice isDark={isDark} tone="error">{pricebooks.error ?? opps.error}</Notice>}
-            <div><PrimaryButton isDark={isDark} label={busy ? "Creating…" : "Create Quote in Salesforce…"} icon="plus" disabled={busy || !nq.name.trim() || !d.accountId || !defaultPricebook} onClick={() => setConfirm("quote")} /></div>
+            <div><PrimaryButton isDark={isDark} label={busy ? "Creating…" : "Preview Quote"} icon="plus" disabled={busy || !nq.name.trim() || !d.accountId || !defaultPricebook} onClick={() => setConfirm("quote")} /></div>
           </div>
         )}
         {quoteRes && <ResultNotice isDark={isDark} r={quoteRes} instanceUrl={instanceUrl} id={quoteRes.record?.id} />}
@@ -293,7 +368,7 @@ export default function GroupRampBuilder({ isDark, instanceUrl, locked, d, set, 
                   <Field isDark={isDark} label="Description"><TextIn isDark={isDark} ariaLabel="New group description" value={ng.description} onChange={v => setNg({ ...ng, description: v })} /></Field>
                   <Field isDark={isDark} label="Parent Group" hint="Optional — an un-ramped group on this quote."><SelectIn isDark={isDark} ariaLabel="Parent group" value={ng.parentId} placeholder="— None —" onChange={v => setNg({ ...ng, parentId: v })} options={groups.filter(g => g.state === "unramped").map(g => ({ value: g.id, label: g.name }))} /></Field>
                 </div>
-                <div><PrimaryButton isDark={isDark} label={busy ? "Creating…" : "Create Group in Salesforce…"} icon="plus" disabled={busy || !ng.name.trim()} onClick={() => setConfirm("group")} /></div>
+                <div><PrimaryButton isDark={isDark} label={busy ? "Creating…" : "Preview Group"} icon="plus" disabled={busy || !ng.name.trim()} onClick={() => setConfirm("group")} /></div>
               </div>
             )}
           {groupRes && <ResultNotice isDark={isDark} r={groupRes} instanceUrl={instanceUrl} id={groupRes.record?.id} />}
@@ -343,7 +418,7 @@ export default function GroupRampBuilder({ isDark, instanceUrl, locked, d, set, 
               {pending.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                   {pending.map((p, i) => <div key={i} style={{ fontSize: 12, color: t.body, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>• {p.productName} · {p.sellingModelLabel} · qty {p.quantity}{p.billingFrequency ? ` · billed ${p.billingFrequency}` : ""} <span style={{ color: p.groupRamp ? "#00C875" : t.warn, fontSize: 11 }}>{p.groupRamp ? "can join the group ramp" : "quote line only"}</span> <GhostButton isDark={isDark} label="Remove" onClick={() => setPending(x => x.filter((_, j) => j !== i))} /></div>)}
-                  <div><PrimaryButton isDark={isDark} label={busy ? "Adding…" : `Add ${pending.length} product(s) to ${d.groupName ?? "the group"}…`} icon="plus" disabled={busy} onClick={() => setConfirm("lines")} /></div>
+                  <div><PrimaryButton isDark={isDark} label={busy ? "Adding…" : `Preview ${pending.length} product(s) for ${d.groupName ?? "the group"}`} icon="plus" disabled={busy} onClick={() => setConfirm("lines")} /></div>
                 </div>
               )}
             </div>
@@ -370,16 +445,6 @@ export default function GroupRampBuilder({ isDark, instanceUrl, locked, d, set, 
         </Panel>
       )}
 
-      {confirm && (
-        <Modal isDark={isDark} tone="warn" title={confirm === "quote" ? "Create this quote in Salesforce?" : confirm === "group" ? "Create this quote line group in Salesforce?" : "Add these products to the quote?"}
-          actions={<><GhostButton isDark={isDark} label="Cancel" onClick={() => setConfirm(null)} /><PrimaryButton isDark={isDark} label="Yes, create" icon="plus" onClick={() => void (confirm === "quote" ? createQuote() : confirm === "group" ? createGroup() : addLines())} /></>}>
-          <div style={{ fontSize: 13, display: "flex", flexDirection: "column", gap: 4 }}>
-            {confirm === "quote" && <><div>Inserts one Draft <code>Quote</code> “{nq.name}” for {d.accountName} (Quote Account), price book {pricebooks.data?.rows.find(p => p.id === defaultPricebook)?.name ?? defaultPricebook}{nq.opportunityId ? ", linked to the chosen opportunity" : ""}.</div><div style={{ color: t.dim }}>The app reads it back and shows its Salesforce Id and Quote Number.</div></>}
-            {confirm === "group" && <><div>Inserts one <code>QuoteLineGroup</code> “{ng.name}” on {d.quoteName}{ng.parentId ? ` under ${groups.find(g => g.id === ng.parentId)?.name}` : ""}.</div><div style={{ color: t.dim }}>The group starts un-ramped; the ramp itself happens only when you Execute.</div></>}
-            {confirm === "lines" && <><div>Inserts {pending.length} <code>QuoteLineItem</code>(s) into {d.groupName}, each on the chosen Price Book Entry (which sets its selling model). Term-Defined lines get {d.contractStart} → {d.contractEnd}; Evergreen lines start {d.contractStart}; One-Time lines get no dates or billing frequency:</div><ul style={{ margin: 0, paddingLeft: 18 }}>{pending.map((p, i) => <li key={i}>{p.productName} · {p.sellingModelLabel} · qty {p.quantity}{p.billingFrequency ? ` · BillingFrequency ${p.billingFrequency}` : ""}</li>)}</ul><div style={{ color: t.dim }}>Every line is read back and compared field by field.</div></>}
-          </div>
-        </Modal>
-      )}
     </div>
   );
 }

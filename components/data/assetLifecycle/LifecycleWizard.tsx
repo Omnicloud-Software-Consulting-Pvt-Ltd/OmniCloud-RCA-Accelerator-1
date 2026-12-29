@@ -17,6 +17,8 @@ import BillingDetailsFields, { effectiveBilling, type BillingEdits } from "./Bil
 import { addressText, validateBillingDetails } from "@/lib/assetLifecycle/billing";
 import type { BillingOptions } from "@/lib/assetLifecycle/server/reads";
 import FieldHelp from "@/components/help/FieldHelp";
+import { JsonPreviewSection, RecordFormFooter, RecordFormHeader } from "@/components/forms/RecordForm";
+import { RecordPreviewScreen } from "@/components/forms/RecordReview";
 import { LIFECYCLE_HELP as LH, LIFECYCLE_SECTION_HELP as SH, sectionHelpFor } from "@/lib/help/lifecycleHelp";
 import { EligibilityBadge, KeyValues, Notice, ReasonList, SECTION_META, TableFrame, fmtDate, fmtMoney, fmtNum, td, th, typeLabel } from "./lifecycleUi";
 
@@ -227,6 +229,8 @@ export default function LifecycleWizard({ isDark, kind, prefill, editing, onSave
   const [billingEdits, setBillingEdits] = useState<BillingEdits>(() => (tx?.billing ? { ...tx.billing } : givenBilling(ai0?.prefill.billing)));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<ErrorPanelDataLike | null>(null);
+  /** "Save & create in Salesforce…" opens the shared Preview Record screen; its Create runs save(true). */
+  const [reviewing, setReviewing] = useState(false);
 
   const caps = useBillingData<{ capabilities: LifecycleCapabilities }>("Load org capabilities", "/api/assets/lookup?type=capabilities").data?.capabilities ?? null;
   const freqs = useBillingData<{ billingFrequencies: { value: string; label: string }[] }>("Load billing frequencies", kind === "amend" ? "/api/assets/lookup?type=fields" : null).data?.billingFrequencies ?? [];
@@ -312,31 +316,101 @@ export default function LifecycleWizard({ isDark, kind, prefill, editing, onSave
   const missing = caps?.missing[kind] ?? [];
   if (billingOnly && tx) {
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: 14 }} data-testid={`wizard-${kind}`} data-form="single-page">
-        <div style={{ fontSize: 15, fontWeight: 700, color: t.heading }}>Billing details — {tx.name}</div>
+      <div className="max-w-3xl w-full mx-auto" style={{ display: "flex", flexDirection: "column", gap: 16 }} data-testid={`wizard-${kind}`} data-form="single-page">
+        <RecordFormHeader isDark={isDark} icon={meta.icon} color={meta.color} title={`Billing details — ${tx.name}`} subtitle="Only who is billed and where can change now" onCancel={onCancel} />
         <Notice isDark={isDark} tone="info">Order {tx.sf.orderNumber ?? tx.sf.orderId ?? "(requested)"} exists — only who is billed and where can change now. Saving re-opens billing readiness, which writes these values to the order (and re-prices it) when execution resumes. Nothing is activated.</Notice>
         <Panel isDark={isDark} title={sections[4]} icon="credit-card" right={<FieldHelp isDark={isDark} label={sections[4]} entry={SH.billing} />}>
           <BillingDetailsFields isDark={isDark} options={billingOpts.data ?? null} loading={billingOpts.loading} value={billing} edits={billingEdits} onEdits={setBillingEdits} />
         </Panel>
         {problems.length > 0 && <Notice isDark={isDark} tone="error"><b>Fix before saving:</b><ReasonList isDark={isDark} reasons={problems.map(m => ({ code: "PLAN", severity: "error", message: m }))} /></Notice>}
         {error && <ErrorPanel isDark={isDark} error={error} />}
-        <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-          <GhostButton label="Cancel" icon="x" isDark={isDark} onClick={onCancel} />
-          <PrimaryButton isDark={isDark} label={saving ? "Saving…" : "Save billing details"} icon="save" disabled={saving || problems.length > 0} onClick={() => void save(false)} />
+        <JsonPreviewSection isDark={isDark} data={{ request: "POST /api/asset-lifecycle", body: { kind, id: tx.id, accountId: account?.id ?? null, billing } }} />
+        <div className="rounded-xl" style={{ overflow: "hidden" }}>
+          <RecordFormFooter isDark={isDark} onCancel={onCancel}>
+            <PrimaryButton isDark={isDark} label={saving ? "Saving…" : "Save billing details"} icon="save" disabled={saving || problems.length > 0} onClick={() => void save(false)} />
+          </RecordFormFooter>
         </div>
       </div>
     );
   }
+  const operationLabel = swapKindOf(draft) ? `${meta.singular} (${swapKindOf(draft)})` : amendSubtype ? `${meta.singular} (start-date adjustment)` : meta.singular;
+  const previewTable = (
+    <TableFrame isDark={isDark}>
+      <thead><tr>{["Asset", "Change", "Qty (Salesforce now)", "Requested change", "Result", "Price (Salesforce now)", "Requested price / discount", "End: now → requested", "Est. impact* (app)"].map((h, i) => <th key={`${h}-${i}`} style={th(t)}>{h}</th>)}</tr></thead>
+      <tbody>{previewRows(draft).map(r => (
+        <tr key={r.assetId}>
+          <td style={td(t)}>{r.name}<div style={{ fontSize: 10.5, color: t.dim }}>{r.fieldChanges.join(" · ")}</div></td><td style={td(t)}>{r.kind}</td>
+          <td style={td(t)}>{fmtNum(r.originalQuantity)}</td><td style={td(t)}>{r.quantityChange > 0 ? `+${r.quantityChange}` : r.quantityChange}</td><td style={td(t)}>{fmtNum(r.resultingQuantity)}</td>
+          <td style={td(t)}>{fmtMoney(r.originalUnitPrice)}{r.originalDiscount ? ` −${r.originalDiscount}%` : ""}</td><td style={td(t)}>{r.newUnitPrice != null ? fmtMoney(r.newUnitPrice) : "—"}{r.newDiscount != null ? ` −${r.newDiscount}%` : ""}</td>
+          <td style={td(t)}>{fmtDate(r.originalEnd)} → {r.newEnd ?? "—"}{r.remainingDays != null ? <div style={{ fontSize: 10.5, color: t.dim }}>{r.remainingDays} day(s) left</div> : null}</td>
+          <td style={td(t)}>{r.estimatedChange != null ? fmtMoney(r.estimatedChange) : "—"}</td>
+        </tr>
+      ))}</tbody>
+    </TableFrame>
+  );
+  const salesforceRequest = ready ? (swapKindOf(draft) ? { action: `POST ${swapRequest(draft)!.path}`, body: swapRequest(draft)!.body } : { action: `POST /actions/standard/${kind === "amend" ? "initiateAmendment" : kind === "renew" ? "initiateRenewal" : "initiateCancellation"}`, body: initiateRequest(draft) }) : null;
+
+  if (reviewing && ready) {
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel={meta.singular}
+        recordName={name.trim() || `${meta.singular} ${today()}`}
+        icon={meta.icon}
+        color={meta.color}
+        fields={[
+          { label: "Operation", value: operationLabel },
+          { label: "Account", value: account?.name ?? "—" },
+          { label: "Contract", value: contractName ?? "None" },
+          { label: "Opportunity", value: opps.find(o => o.id === opportunityId)?.name ?? "None" },
+          kind === "renew"
+            ? { label: "Renewal window", value: `${window?.start ?? "Salesforce default"} → ${window?.end ?? "Salesforce default"}` }
+            : { label: kind === "cancel" ? "Cancellation date" : "Effective date", value: effectiveDate || "—" },
+          { label: "Assets", value: assets.map(a => a.name).join(", ") || "—", span: 2 as const },
+          ...(kind === "amend" && adds.length ? [{ label: "Added products", value: adds.map(a => `${a.productName} × ${a.quantity}`).join(", "), span: 2 as const }] : []),
+          ...(kind === "renew" && ramp ? [{ label: "Ramp", value: `${ramp.segmentType}, ${ramp.durationInMonths} months${ramp.segmentCount ? `, ${ramp.segmentCount} segments` : ""}` }] : []),
+          ...(kind === "cancel" ? [{ label: "Reason", value: reason || "—" }] : []),
+          { label: "Bill-To Contact", value: billing.billToContactName ?? billing.billToContactId ?? "—" },
+          { label: "Billing address", value: addressText(billing.billingAddress) || "—" },
+          { label: "Shipping address", value: addressText(billing.shippingAddress) || "—" },
+        ]}
+        checks={problems.length > 0
+          ? problems.map(m => ({ ok: false, text: m }))
+          : [
+            { ok: true, text: "The plan is valid." },
+            { ok: true, icon: "info", text: `Saving stores the plan and opens the transaction page, which asks you to confirm once before Salesforce runs: ${SALESFORCE_STEPS.join(" → ")}. Activation asks again.` },
+          ]}
+        saving={saving}
+        error={error ? error.message || error.title : undefined}
+        disabled={problems.length > 0}
+        onBack={() => setReviewing(false)}
+        onCreate={() => void save(true)}
+        onCancel={onCancel}
+        createLabel="Save & create in Salesforce"
+        savingLabel="Saving…"
+      >
+        {previewTable}
+        <div style={{ fontSize: 11, color: t.dim }}>* App estimate (unit price × quantity, no proration or tax). Salesforce&apos;s pricing on the {meta.singular.toLowerCase()} quote — including proration, credits and tax — is what counts, and is shown on the transaction page.</div>
+        {error && <ErrorPanel isDark={isDark} error={error} />}
+        <JsonPreviewSection isDark={isDark} data={{
+          request: "POST /api/asset-lifecycle",
+          body: { kind, id: tx?.id, name: name.trim() || undefined, accountId: account?.id ?? null, accountName: account?.name ?? null, contractId: contractId || null, opportunityId: opportunityId || null,
+            effectiveDate, amendSubtype: draft.amendSubtype, assetIds: assets.map(a => a.id), changes: draft.changes, adds: draft.adds, renewal: draft.renewal,
+            cancel: kind === "cancel" ? { reason: reason || null, reasonField: reasonField || null } : null, billing },
+          salesforce: salesforceRequest,
+        }} />
+      </RecordPreviewScreen>
+    );
+  }
+
   const grid = (min: number) => ({ display: "grid", gridTemplateColumns: `repeat(auto-fill, minmax(min(${min}px, 100%), 1fr))`, gap: 12 }) as const;
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }} data-testid={`wizard-${kind}`} data-form="single-page">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span style={{ color: meta.color, display: "inline-flex" }}><Ic n={meta.icon} s={16} /></span>
-          <span style={{ fontSize: 15, fontWeight: 700, color: t.heading }}>{tx ? `Edit ${meta.singular.toLowerCase()} — ${tx.name}` : `New ${meta.singular.toLowerCase()}`}</span>
-        </div>
-        <span style={{ fontSize: 11.5, color: t.dim, display: "inline-flex", alignItems: "center", gap: 4 }}><Ic n="arrow-right" s={11} /> After saving, Salesforce: {SALESFORCE_STEPS.join(" → ")} (activation asks separately)</span>
-      </div>
+    <div className="max-w-3xl w-full mx-auto" style={{ display: "flex", flexDirection: "column", gap: 16 }} data-testid={`wizard-${kind}`} data-form="single-page">
+      <RecordFormHeader isDark={isDark} icon={meta.icon} color={meta.color}
+        title={tx ? `Edit ${meta.singular.toLowerCase()} — ${tx.name}` : `New ${meta.singular.toLowerCase()}`}
+        subtitle={<span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}><Ic n="arrow-right" s={10} /> After saving, Salesforce: {SALESFORCE_STEPS.join(" → ")} (activation asks separately)</span>}
+        onCancel={onCancel}
+        progress={{ filled: [!!account, assets.length > 0, kind === "renew" || isIsoDate(effectiveDate)].filter(Boolean).length, total: 3 }} />
       {missing.length > 0 && <Notice isDark={isDark} tone="error"><b>This org can&apos;t run {meta.label.toLowerCase()} yet:</b> {missing.join(" ")}</Notice>}
       {locked && <Notice isDark={isDark} tone="info">Salesforce already created quote {tx?.sf.quoteNumber ?? tx?.sf.quoteId ?? "(pending)"} for these assets and dates — only the line changes can be edited. They are re-applied to the quote, then re-priced.</Notice>}
 
@@ -539,7 +613,7 @@ export default function LifecycleWizard({ isDark, kind, prefill, editing, onSave
       <Panel isDark={isDark} title={`${sections[5]} — Salesforce now vs requested`} icon="eye" right={<FieldHelp isDark={isDark} label={sections[5]} entry={SH.preview} />}>
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }} data-testid="lifecycle-preview">
           <KeyValues isDark={isDark} rows={[
-            ["Operation", swapKindOf(draft) ? `${meta.singular} (${swapKindOf(draft)})` : amendSubtype ? `${meta.singular} (start-date adjustment)` : meta.singular],
+            ["Operation", operationLabel],
             ["Account", account?.name ?? "—"],
             ["Contract", contractName ?? "None"],
             ["Opportunity", opps.find(o => o.id === opportunityId)?.name ?? "None"],
@@ -554,18 +628,7 @@ export default function LifecycleWizard({ isDark, kind, prefill, editing, onSave
           ]} />
           {!ready ? <Notice isDark={isDark} tone="info">Choose an account and at least one asset — or describe the transaction in the prompt above — and the preview fills in as you go.</Notice> : (
             <>
-              <TableFrame isDark={isDark}>
-                <thead><tr>{["Asset", "Change", "Qty (Salesforce now)", "Requested change", "Result", "Price (Salesforce now)", "Requested price / discount", "End: now → requested", "Est. impact* (app)"].map((h, i) => <th key={`${h}-${i}`} style={th(t)}>{h}</th>)}</tr></thead>
-                <tbody>{previewRows(draft).map(r => (
-                  <tr key={r.assetId}>
-                    <td style={td(t)}>{r.name}<div style={{ fontSize: 10.5, color: t.dim }}>{r.fieldChanges.join(" · ")}</div></td><td style={td(t)}>{r.kind}</td>
-                    <td style={td(t)}>{fmtNum(r.originalQuantity)}</td><td style={td(t)}>{r.quantityChange > 0 ? `+${r.quantityChange}` : r.quantityChange}</td><td style={td(t)}>{fmtNum(r.resultingQuantity)}</td>
-                    <td style={td(t)}>{fmtMoney(r.originalUnitPrice)}{r.originalDiscount ? ` −${r.originalDiscount}%` : ""}</td><td style={td(t)}>{r.newUnitPrice != null ? fmtMoney(r.newUnitPrice) : "—"}{r.newDiscount != null ? ` −${r.newDiscount}%` : ""}</td>
-                    <td style={td(t)}>{fmtDate(r.originalEnd)} → {r.newEnd ?? "—"}{r.remainingDays != null ? <div style={{ fontSize: 10.5, color: t.dim }}>{r.remainingDays} day(s) left</div> : null}</td>
-                    <td style={td(t)}>{r.estimatedChange != null ? fmtMoney(r.estimatedChange) : "—"}</td>
-                  </tr>
-                ))}</tbody>
-              </TableFrame>
+              {previewTable}
               <div style={{ fontSize: 11, color: t.dim }}>* App estimate (unit price × quantity, no proration or tax). Salesforce&apos;s pricing on the {meta.singular.toLowerCase()} quote — including proration, credits and tax — is what counts, and is shown on the transaction page.</div>
               {problems.length > 0 ? <Notice isDark={isDark} tone="error"><b>Fix before sending to Salesforce:</b><ReasonList isDark={isDark} reasons={problems.map(m => ({ code: "PLAN", severity: "error", message: m }))} /></Notice>
                 : <Notice isDark={isDark} tone="success">The plan is valid. Saving stores it in the app only; &quot;Save &amp; create in Salesforce&quot; asks you to confirm once before anything is sent, and activation asks again.</Notice>}
@@ -575,13 +638,19 @@ export default function LifecycleWizard({ isDark, kind, prefill, editing, onSave
         </div>
       </Panel>
 
+      <JsonPreviewSection isDark={isDark} data={{
+        request: "POST /api/asset-lifecycle",
+        body: { kind, id: tx?.id, name: name.trim() || undefined, accountId: account?.id ?? null, accountName: account?.name ?? null, contractId: contractId || null, opportunityId: opportunityId || null,
+          effectiveDate, amendSubtype: draft.amendSubtype, assetIds: assets.map(a => a.id), changes: draft.changes, adds: draft.adds, renewal: draft.renewal,
+          cancel: kind === "cancel" ? { reason: reason || null, reasonField: reasonField || null } : null, billing },
+        salesforce: salesforceRequest,
+      }} />
       {error && <ErrorPanel isDark={isDark} error={error} />}
-      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-        <GhostButton label="Cancel" icon="x" isDark={isDark} onClick={onCancel} />
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+      <div className="rounded-xl" style={{ overflow: "hidden" }}>
+        <RecordFormFooter isDark={isDark} onCancel={onCancel}>
           <GhostButton isDark={isDark} label={saving ? "Saving…" : tx ? "Save changes" : `Save ${meta.singular.toLowerCase()} plan`} icon="save" disabled={saving || !ready || (kind === "cancel" && cancelMode === "partial")} onClick={() => void save(false)} />
-          <PrimaryButton isDark={isDark} label="Save & create in Salesforce…" icon="send" disabled={saving || !ready || problems.length > 0} onClick={() => void save(true)} />
-        </div>
+          <PrimaryButton isDark={isDark} label="Save & create in Salesforce…" icon="send" disabled={saving || !ready || problems.length > 0} onClick={() => { setError(null); setReviewing(true); }} />
+        </RecordFormFooter>
       </div>
     </div>
   );

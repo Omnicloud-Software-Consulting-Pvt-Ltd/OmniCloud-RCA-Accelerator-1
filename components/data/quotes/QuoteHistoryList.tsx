@@ -2,7 +2,10 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { Ic, tokens, inputStyle, formatCurrency, PageShell, EmptyState, Spinner, ErrorPanel, CodeBlock, GhostButton } from "@/components/data/quotes/shared";
-import { quoteApiGet, toErrorPanelData, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
+import { quoteApiGet, quoteApiPost, toErrorPanelData, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
+import QuoteOrderActions from "@/components/data/quotes/QuoteOrderActions";
+import CloneRecordButton from "@/components/data/quotes/CloneRecordButton";
+import type { QuoteOrderStatus } from "@/lib/quotes/server/createOrder";
 import type { QuoteListItem } from "@/lib/quotes/types";
 
 interface QuoteHistoryResponse {
@@ -21,13 +24,22 @@ export default function QuoteHistoryList({ isDark, onOpen }: { isDark: boolean; 
   const [soql, setSoql] = useState<string | null>(null);
   const [relationshipNames, setRelationshipNames] = useState<QuoteHistoryResponse["relationshipNames"] | null>(null);
   const [showSoql, setShowSoql] = useState(false);
+  /** Orders per quote (undefined while loading) — drives Create Order / Open Order / Create New Order. */
+  const [currency, setCurrency] = useState<string | null>(null);
+  const [orderStatus, setOrderStatus] = useState<Record<string, QuoteOrderStatus> | null>(null);
 
   useEffect(() => {
+    quoteApiGet<{ currency: string | null }>("Resolve currency", "/api/quotes/currency").then(r => setCurrency(r.currency)).catch(() => setCurrency(null));
     quoteApiGet<QuoteHistoryResponse>("List quotes", "/api/quotes")
       .then(res => {
         setQuotes(res.quotes);
         setSoql(res.soql);
         setRelationshipNames(res.relationshipNames);
+        if (res.quotes.length) {
+          quoteApiPost<{ statuses: Record<string, QuoteOrderStatus> }>("Orders for quotes", "/api/quotes/order-status", { quoteIds: res.quotes.map(q => q.id).slice(0, 200) })
+            .then(r => setOrderStatus(r.statuses))
+            .catch(() => setOrderStatus({}));
+        }
       })
       .catch(err => setError(toErrorPanelData(err, "Could not load quote history")))
       .finally(() => setLoading(false));
@@ -77,9 +89,12 @@ export default function QuoteHistoryList({ isDark, onOpen }: { isDark: boolean; 
 
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {filtered.map(q => (
-            <button
+            <div
               key={q.id}
+              role="button"
+              tabIndex={0}
               onClick={() => onOpen(q.id)}
+              onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(q.id); } }}
               style={{
                 display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 14px", gap: 10,
                 borderRadius: 12, border: `1px solid ${t.border}`, background: t.surface, cursor: "pointer", textAlign: "left",
@@ -97,11 +112,19 @@ export default function QuoteHistoryList({ isDark, onOpen }: { isDark: boolean; 
                   {q.quoteNumber ? `${q.quoteNumber} · ` : ""}{q.accountName ?? "No account"} {q.lineItemCount != null ? `· ${q.lineItemCount} line item(s)` : ""}
                 </div>
               </div>
-              <div style={{ textAlign: "right", flexShrink: 0 }}>
-                <div style={{ fontSize: 13, fontWeight: 700, color: t.heading }}>{q.grandTotal != null ? formatCurrency(q.grandTotal) : "—"}</div>
-                <div style={{ fontSize: 10.5, color: t.dim }}>{new Date(q.lastModifiedDate).toLocaleDateString()}</div>
+              <div style={{ display: "flex", alignItems: "center", gap: 14, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                <CloneRecordButton isDark={isDark} kind="quote" id={q.id} label={q.quoteNumber ? `quote ${q.quoteNumber}` : q.name} onOpen={onOpen} align="end" />
+                <QuoteOrderActions
+                  isDark={isDark} compact quoteId={q.id} quoteLabel={q.quoteNumber ? `quote ${q.quoteNumber}` : q.name} lineCount={q.lineItemCount ?? null}
+                  status={orderStatus === null ? undefined : (orderStatus[q.id] ?? { orders: [], changedSinceOrder: false, reason: null })}
+                  onChanged={s => setOrderStatus(prev => ({ ...(prev ?? {}), [q.id]: s }))}
+                />
+                <div style={{ textAlign: "right" }}>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: t.heading }}>{q.grandTotal != null ? formatCurrency(q.grandTotal, currency) : "—"}</div>
+                  <div style={{ fontSize: 10.5, color: t.dim }}>{new Date(q.lastModifiedDate).toLocaleDateString()}</div>
+                </div>
               </div>
-            </button>
+            </div>
           ))}
         </div>
       </div>
