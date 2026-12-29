@@ -25,6 +25,8 @@ export interface ParsedProduct {
   category?: string;
   attributes?: BundleImportAttribute[];
   isRequired?: boolean;
+  /** ProductRelatedComponent.Quantity — how many of this component one bundle contains; absent = 1. */
+  quantity?: number;
 }
 
 export interface ParsedBundle {

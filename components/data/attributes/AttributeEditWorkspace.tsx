@@ -1,10 +1,15 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Ic, tokens, inputStyle, PageShell, Spinner, ErrorPanel, GhostButton } from "@/components/data/quotes/shared";
+import { Ic, tokens, Spinner, ErrorPanel, GhostButton } from "@/components/data/quotes/shared";
+import {
+  RecordFormShell, RecordFormHeader, RecordFormBody, RecordFormFooter, RecordSection, RecordField, RecordInput, RecordSelect,
+  RecordTextarea, RecordToggle, RecordNotice, RecordPrimaryButton, RecordOutlineButton, RecordGhostButton, JsonPreviewSection, recordFormColors,
+} from "@/components/forms/RecordForm";
 import { quoteApiGet, toErrorPanelData, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
 import { loadSession } from "@/lib/auth/session";
-import { toCreatedSalesforceRecord } from "@/lib/salesforce/recordUrl";
+import { toCreatedSalesforceRecord, buildSalesforceRecordUrl } from "@/lib/salesforce/recordUrl";
+import { RecordPreviewScreen, RecordSuccessScreen } from "@/components/forms/RecordReview";
 import { useSalesforceSuccess } from "@/components/notifications/SalesforceSuccessContext";
 import type { AttributeDetail, AttributePicklistValueRow, AttributeProductConfig } from "@/lib/attributes/types";
 import { Z } from "@/lib/ui/overlay";
@@ -91,6 +96,24 @@ function computeChanges(original: AttributeDetail, fields: EditFields, values: E
   return { modified, added, removed, renamed };
 }
 
+/** The PATCH /api/sf/attributes/[id] body — only what changed. Used by Save and shown in the JSON Preview. */
+function buildSaveBody(original: AttributeDetail, fields: EditFields, values: EditableValue[], configs: EditableConfig[]) {
+  const patch: Record<string, unknown> = {};
+  if (fields.name !== original.name) patch.name = fields.name;
+  if (fields.description !== (original.description ?? "")) patch.description = fields.description;
+  if (fields.isActive !== original.isActive) patch.isActive = fields.isActive;
+  if (fields.dataType !== (original.dataType ?? "") && original.dataTypeEditable) patch.dataType = fields.dataType;
+  if (fields.defaultValue !== (original.defaultValue ?? "")) patch.defaultValue = fields.defaultValue.trim();
+  const productConfigs = configPatches(original, configs);
+
+  const addValues = values.filter(v => v.status === "pendingAdd").map(v => v.editedDisplayValue);
+  const removeValueIds = values.filter(v => v.status === "pendingRemove" && !v.id.startsWith("pending-")).map(v => v.id);
+  const updateValues = values
+    .filter(v => v.status === "existing" && v.editedDisplayValue !== v.displayValue)
+    .map(v => ({ id: v.id, displayValue: v.editedDisplayValue }));
+  return { patch: Object.keys(patch).length ? patch : undefined, addValues, removeValueIds, updateValues, productConfigs };
+}
+
 function hasAnyChanges(c: Changes): boolean {
   return c.modified.length > 0 || c.added.length > 0 || c.removed.length > 0 || c.renamed.length > 0;
 }
@@ -128,6 +151,9 @@ export default function AttributeEditWorkspace({ isDark, attributeId, onCancel, 
   const [showChangesPanel, setShowChangesPanel] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState<EditableValue | null>(null);
+  // Core CRM-style flow: form → Preview Record → Save Changes → "Attribute Updated".
+  const [previewing, setPreviewing] = useState(false);
+  const [savedChanges, setSavedChanges] = useState<Changes | null>(null);
 
   /** Applies a fresh, canonical Salesforce read into local state — the ONLY thing that decides what's shown, never an optimistic guess. Reused for the initial load and for re-syncing after a save. */
   const applyAttribute = (attribute: AttributeDetail) => {
@@ -195,28 +221,15 @@ export default function AttributeEditWorkspace({ isDark, attributeId, onCancel, 
 
   const handleSave = async () => {
     if (!original || !fields || !dirty) return;
+    const changesBeingSaved = changes; // the canonical re-read below resets the diff, so keep what was sent for the "Attribute Updated" screen
     setSaving(true);
     setSaveError(null);
     setSaveWarning(null);
 
-    const patch: Record<string, unknown> = {};
-    if (fields.name !== original.name) patch.name = fields.name;
-    if (fields.description !== (original.description ?? "")) patch.description = fields.description;
-    if (fields.isActive !== original.isActive) patch.isActive = fields.isActive;
-    if (fields.dataType !== (original.dataType ?? "") && original.dataTypeEditable) patch.dataType = fields.dataType;
-    if (fields.defaultValue !== (original.defaultValue ?? "")) patch.defaultValue = fields.defaultValue.trim();
-    const productConfigs = configPatches(original, configs);
-
-    const addValues = values.filter(v => v.status === "pendingAdd").map(v => v.editedDisplayValue);
-    const removeValueIds = values.filter(v => v.status === "pendingRemove" && !v.id.startsWith("pending-")).map(v => v.id);
-    const updateValues = values
-      .filter(v => v.status === "existing" && v.editedDisplayValue !== v.displayValue)
-      .map(v => ({ id: v.id, displayValue: v.editedDisplayValue }));
-
     try {
       const res = await fetch(`/api/sf/attributes/${attributeId}`, {
         method: "PATCH", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ patch: Object.keys(patch).length ? patch : undefined, addValues, removeValueIds, updateValues, productConfigs }),
+        body: JSON.stringify(buildSaveBody(original, fields, values, configs)),
       });
       const data: {
         success: boolean;
@@ -254,7 +267,8 @@ export default function AttributeEditWorkspace({ isDark, attributeId, onCancel, 
           records: [record],
         });
       }
-      onSaved();
+      // onSaved (back to Attribute History + refresh) now runs from the "Attribute Updated" screen's Back button.
+      setSavedChanges(changesBeingSaved);
     } catch {
       setSaveError("Network error — could not reach Salesforce. Your changes were not saved — please try again.");
     } finally {
@@ -281,238 +295,237 @@ export default function AttributeEditWorkspace({ isDark, attributeId, onCancel, 
     );
   }
 
-  const header = (
-    <div style={{ padding: "20px 24px 0", flexShrink: 0 }}>
-      <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div>
-          <div className="flex items-center gap-2">
-            <Ic n="edit" s={16} />
-            <h2 style={{ fontSize: 18, fontWeight: 800, color: t.heading, letterSpacing: "-0.02em" }}>Edit Attribute</h2>
-            {dirty && <span style={{ fontSize: 9, fontWeight: 700, padding: "2px 8px", borderRadius: 999, color: "#F59E0B", border: "1px solid #F59E0B55" }}>UNSAVED CHANGES</span>}
+  const c = recordFormColors(isDark);
+  const requestPreview = {
+    request: `PATCH /api/sf/attributes/${attributeId}`,
+    body: buildSaveBody(original, fields, values, configs),
+    salesforce: { sobject: "AttributeDefinition", id: attributeId },
+  };
+
+  const changeLines = (ch: Changes) => [
+    ...ch.modified.map(m => ({ icon: "edit", text: `Modified: ${m}` })),
+    ...ch.renamed.map(r => ({ icon: "edit", text: `Renamed value: ${r.from} → ${r.to}` })),
+    ...ch.added.map(a => ({ icon: "plus", text: `Adds value: ${a}` })),
+    ...ch.removed.map(r => ({ icon: "trash", text: `Removes value: ${r}` })),
+  ];
+
+  /* ── Attribute Updated ── */
+  if (savedChanges) {
+    const instanceUrl = loadSession()?.instanceUrl;
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Attribute"
+        title="Attribute Updated"
+        recordId={attributeId}
+        recordName={fields.name}
+        message={saveWarning ? <span style={{ color: "#F59E0B" }}>Updated and verified in Salesforce — note: {saveWarning}</span> : "Updated and verified in Salesforce (re-read after saving)."}
+        salesforceUrl={instanceUrl ? buildSalesforceRecordUrl(instanceUrl, "AttributeDefinition", attributeId) : null}
+        onReturn={onSaved}
+        returnLabel="Back to Attribute History"
+      >
+        <RecordSection isDark={isDark} icon="activity" label="What was changed" columns={0}>
+          <div className="text-[12px] flex flex-col gap-1" style={{ color: c.text }}>
+            {changeLines(savedChanges).map(l => <div key={l.text} className="flex items-center gap-1.5"><span style={{ color: "#22C55E" }}><Ic n="check-circle" s={12} /></span>{l.text}</div>)}
           </div>
-          <p style={{ fontSize: 12, color: t.dim, marginTop: 4 }}>{original.name} — editing the existing Salesforce attribute, not creating a new one.</p>
-        </div>
-        <GhostButton label="Cancel" icon="x" isDark={isDark} onClick={requestLeave} />
-      </div>
-    </div>
-  );
+        </RecordSection>
+      </RecordSuccessScreen>
+    );
+  }
+
+  /* ── Preview Record ── */
+  if (previewing) {
+    const show = (v: unknown) => typeof v === "boolean" ? (v ? "Active" : "Inactive") : (v === "" || v == null ? "—" : String(v));
+    const diff = (label: string, before: unknown, after: unknown, span: 1 | 2 = 1) =>
+      before === after ? [] : [{ label, value: <span>{show(before)} → <b>{show(after)}</b></span>, span }];
+    const fieldRows = [
+      ...diff("Attribute Name", original.name, fields.name),
+      ...(original.dataTypeEditable ? diff("Data Type", original.dataType ?? "", fields.dataType) : []),
+      ...diff("Status", original.isActive, fields.isActive),
+      ...diff("Default Value", original.defaultValue ?? "", fields.defaultValue),
+      ...diff("Description", original.description ?? "", fields.description, 2),
+      ...configPatches(original, configs).map(p => {
+        const cfg = configs.find(x => x.id === p.id);
+        const o = original.productConfigs.find(x => x.id === p.id);
+        const parts = CONFIG_KEYS.filter(k => k in p).map(k => `${CONFIG_LABEL[k]}: ${o?.[k] ?? "—"} → ${p[k] || "—"}`);
+        return { label: `${cfg?.productName ?? p.id} configuration`, value: parts.join(" · "), span: 2 as const };
+      }),
+    ];
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Attribute Update"
+        recordName={fields.name || original.name}
+        icon="edit"
+        color="#7C83FF"
+        fields={[{ label: "API Name", value: original.apiName ?? "—" }, ...fieldRows]}
+        checks={[
+          ...changeLines(changes).filter(l => l.icon !== "edit" || l.text.startsWith("Renamed")).map(l => ({ ok: l.icon !== "trash", icon: l.icon, text: l.text })),
+          ...(original.isPicklist && original.picklistSharedCount > 1 && (changes.added.length + changes.removed.length + changes.renamed.length) > 0
+            ? [{ ok: false, text: `This picklist is shared by ${original.picklistSharedCount} attributes — value changes apply to all of them.` }] : []),
+          { ok: true, icon: "info", text: "Only the changed fields are sent; the existing AttributeDefinition is updated and re-read from Salesforce — never duplicated." },
+        ]}
+        saving={saving}
+        savingLabel="Deploying Changes…"
+        error={saveError ?? undefined}
+        disabled={!dirty}
+        onBack={() => { setPreviewing(false); setSaveError(null); }}
+        onCancel={requestLeave}
+        onCreate={() => { void handleSave(); }}
+        createLabel="Deploy Changes"
+      >
+        <JsonPreviewSection isDark={isDark} data={requestPreview} description="Only the changed fields are sent; Salesforce is re-read after saving." />
+      </RecordPreviewScreen>
+    );
+  }
 
   return (
-    <PageShell header={header}>
-      <div style={{ padding: 24, display: "flex", flexDirection: "column", gap: 24, maxWidth: 900 }}>
-
+    <RecordFormShell
+      header={
+        <RecordFormHeader
+          isDark={isDark} icon="edit" color="#7C83FF" title="Edit Attribute" onCancel={requestLeave}
+          subtitle={`${original.name} — editing the existing Salesforce attribute, not creating a new one.`}
+          badges={<>
+            <span className="text-[9px] font-bold px-2 py-0.5 rounded-full" style={{ color: isDark ? "#00D4FF" : "#0047AB", border: "1px solid rgba(0,212,255,0.3)" }}>EDITING</span>
+            {dirty && <span className="text-[9px] font-bold px-2 py-0.5 rounded-full" style={{ color: "#F59E0B", border: "1px solid #F59E0B55" }}>UNSAVED CHANGES</span>}
+          </>}
+          progress={{ filled: fields.name.trim() ? 1 : 0, total: 1 }}
+        />
+      }
+      footer={
+        <RecordFormFooter isDark={isDark} onCancel={requestLeave} note={!dirty ? "No changes to save yet." : undefined}>
+          <RecordPrimaryButton isDark={isDark} icon="eye" label="Preview Changes" disabled={!dirty} onClick={() => { setSaveError(null); setPreviewing(true); }} />
+        </RecordFormFooter>
+      }
+    >
+      <RecordFormBody>
         {saveError && <ErrorPanel isDark={isDark} error={{ title: "Could not save attribute changes", message: saveError }} />}
-        {saveWarning && !saveError && (
-          <div className="flex items-start gap-2" style={{ padding: "10px 14px", borderRadius: 10, border: "1px solid #F59E0B55", background: "rgba(245,158,11,0.08)", fontSize: 12, color: "#F59E0B" }}>
-            <Ic n="alert" s={14} /> <span>{saveWarning}</span>
-          </div>
-        )}
+        {saveWarning && !saveError && <RecordNotice isDark={isDark} tone="warn">{saveWarning}</RecordNotice>}
 
-        {/* Basic Information */}
-        <section>
-          <p style={{ fontSize: 10, fontWeight: 700, letterSpacing: 1, textTransform: "uppercase", color: t.dim, marginBottom: 12 }}>Basic Information</p>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))", gap: 12 }}>
-            <EditField label="Attribute Name" value={fields.name} onChange={v => setField("name", v)} t={t} />
-            <label style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-              <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim }}>Data Type</span>
-              {original.dataTypeEditable && original.validDataTypes.length > 0 ? (
-                <select value={fields.dataType} onChange={e => setField("dataType", e.target.value)} style={inputStyle(t)}>
-                  {original.validDataTypes.map(dt => <option key={dt} value={dt}>{dt}</option>)}
-                </select>
-              ) : (
-                <>
-                  <input value={fields.dataType} disabled style={{ ...inputStyle(t), opacity: 0.6, cursor: "not-allowed" }} />
-                  <span style={{ fontSize: 10.5, color: t.dim }}>This org does not allow changing an existing attribute&apos;s data type.</span>
-                </>
-              )}
-            </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-              <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim }}>Status</span>
-              <div className="flex gap-2">
-                {["Active", "Inactive"].map(v => (
-                  <button key={v} onClick={() => setField("isActive", v === "Active")}
-                    style={{
-                      flex: 1, padding: "8px 0", borderRadius: 8, fontSize: 11.5, fontWeight: 600, cursor: "pointer",
-                      background: (fields.isActive ? "Active" : "Inactive") === v ? `${t.accent}1E` : "transparent",
-                      border: `1px solid ${(fields.isActive ? "Active" : "Inactive") === v ? t.accent + "60" : t.border}`,
-                      color: (fields.isActive ? "Active" : "Inactive") === v ? t.accent : t.dim,
-                    }}>{v}</button>
-                ))}
-              </div>
-            </label>
-            <InfoStatic label="API Name" value={original.apiName ?? "—"} t={t} />
-            {!original.isPicklist && original.defaultValueEditable && (
-              (fields.dataType ?? "").toLowerCase() === "checkbox" ? (
-                <label style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                  <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim }}>Default Value</span>
-                  <select value={fields.defaultValue} onChange={e => setField("defaultValue", e.target.value)} style={inputStyle(t)}>
-                    <option value="">— none —</option><option value="true">true</option><option value="false">false</option>
-                  </select>
-                </label>
-              ) : (
-                <EditField label="Default Value" value={fields.defaultValue} onChange={v => setField("defaultValue", v)} t={t} />
-              )
-            )}
-          </div>
-          <div style={{ marginTop: 12 }}>
-            <label style={{ display: "block", fontSize: 10, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim, marginBottom: 6 }}>Description</label>
-            <textarea value={fields.description} onChange={e => setField("description", e.target.value)} rows={2} style={{ ...inputStyle(t), resize: "vertical" }} />
-          </div>
-        </section>
+        <RecordSection isDark={isDark} icon="cube" label="Basic Information" index={0}>
+          <RecordField isDark={isDark} label="Attribute Name" required apiName="Name">
+            <RecordInput isDark={isDark} value={fields.name} onChange={v => setField("name", v)} />
+          </RecordField>
+          <RecordField isDark={isDark} label="Data Type" apiName="DataType"
+            hint={original.dataTypeEditable && original.validDataTypes.length > 0 ? undefined : "This org does not allow changing an existing attribute's data type."}>
+            {original.dataTypeEditable && original.validDataTypes.length > 0
+              ? <RecordSelect isDark={isDark} value={fields.dataType} onChange={v => setField("dataType", v)} options={original.validDataTypes} />
+              : <RecordInput isDark={isDark} value={fields.dataType} onChange={() => {}} disabled />}
+          </RecordField>
+          <RecordField isDark={isDark} label="Status" apiName="IsActive">
+            <RecordToggle isDark={isDark} value={fields.isActive} options={[{ label: "Active", value: true }, { label: "Inactive", value: false }]} onChange={v => setField("isActive", v)} />
+          </RecordField>
+          <RecordField isDark={isDark} label="API Name" apiName="DeveloperName" help={false}>
+            <RecordInput isDark={isDark} value={original.apiName ?? "—"} onChange={() => {}} disabled mono />
+          </RecordField>
+          {!original.isPicklist && original.defaultValueEditable && (
+            <RecordField isDark={isDark} label="Default Value" apiName="DefaultValue">
+              {(fields.dataType ?? "").toLowerCase() === "checkbox"
+                ? <RecordSelect isDark={isDark} value={fields.defaultValue} onChange={v => setField("defaultValue", v)} placeholder="— none —" options={["true", "false"]} />
+                : <RecordInput isDark={isDark} value={fields.defaultValue} onChange={v => setField("defaultValue", v)} />}
+            </RecordField>
+          )}
+          <RecordField isDark={isDark} label="Description" apiName="Description" span={2}>
+            <RecordTextarea isDark={isDark} value={fields.description} onChange={v => setField("description", v)} rows={2} />
+          </RecordField>
+        </RecordSection>
 
-        {/* Picklist values */}
         {original.isPicklist && (
-          <section>
-            <div className="flex items-center justify-between mb-3">
-              <p style={{ fontSize: 10, fontWeight: 700, letterSpacing: 1, textTransform: "uppercase", color: t.dim }}>
-                Picklist Values ({values.filter(v => v.status !== "pendingRemove").length})
-              </p>
+          <RecordSection isDark={isDark} icon="list" index={1} columns={0}
+            label={`Picklist Values (${values.filter(v => v.status !== "pendingRemove").length})`}
+            description={original.picklistSharedCount > 1 ? <span style={{ color: "#F59E0B" }}>This picklist is shared by {original.picklistSharedCount} attributes — changing its values changes them for all of them.</span> : undefined}>
+            <div className="flex gap-2" style={{ marginBottom: addValueError ? 6 : 12 }}>
+              <div className="flex-1">
+                <RecordInput isDark={isDark} value={newValueText} placeholder="New picklist value…"
+                  onChange={v => { setNewValueText(v); if (addValueError) setAddValueError(null); }}
+                  onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); handleAddValue(); } }} />
+              </div>
+              <RecordOutlineButton isDark={isDark} icon="plus" label="Add Value" onClick={handleAddValue} disabled={!newValueText.trim()} />
             </div>
-
-            {original.picklistSharedCount > 1 && (
-              <p style={{ fontSize: 11.5, color: "#F59E0B", marginBottom: 10 }}>
-                This picklist is shared by {original.picklistSharedCount} attributes — changing its values changes them for all of them.
-              </p>
-            )}
-            <div style={{ display: "flex", gap: 8, marginBottom: addValueError ? 6 : 12 }}>
-              <input
-                value={newValueText}
-                onChange={e => { setNewValueText(e.target.value); if (addValueError) setAddValueError(null); }}
-                onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); handleAddValue(); } }}
-                placeholder="New picklist value…"
-                style={{ ...inputStyle(t), flex: 1 }}
-              />
-              <button onClick={handleAddValue} disabled={!newValueText.trim()}
-                style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "9px 16px", borderRadius: 9, fontSize: 12, fontWeight: 700, cursor: newValueText.trim() ? "pointer" : "not-allowed", color: t.accent, border: `1px solid ${t.accent}55`, background: "transparent", opacity: newValueText.trim() ? 1 : 0.5 }}>
-                <Ic n="plus" s={13} /> Add Value
-              </button>
-            </div>
-            {addValueError && (
-              <p style={{ fontSize: 11.5, color: "#FF4066", marginBottom: 12 }}>{addValueError}</p>
-            )}
+            {addValueError && <p className="text-[11px] mb-3" style={{ color: c.error }}>{addValueError}</p>}
 
             {confirmRemove && (
-              <div style={{ marginBottom: 12, padding: 14, borderRadius: 10, border: "1px solid #FF406655", background: "rgba(255,64,102,0.06)" }}>
-                <p style={{ fontSize: 13, fontWeight: 600, color: t.heading, marginBottom: 10 }}>Remove &quot;{confirmRemove.displayValue}&quot; from this attribute?</p>
-                <div className="flex gap-2">
-                  <GhostButton label="Cancel" isDark={isDark} onClick={() => setConfirmRemove(null)} />
-                  <button onClick={handleConfirmRemove} style={{ padding: "8px 16px", borderRadius: 9, border: "none", background: "#FF4066", color: "white", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
-                    Remove Value
-                  </button>
-                </div>
+              <div className="mb-3">
+                <RecordNotice isDark={isDark} tone="error" action={<>
+                  <RecordGhostButton isDark={isDark} small label="Cancel" onClick={() => setConfirmRemove(null)} />
+                  <button onClick={handleConfirmRemove} className="text-[11px] font-bold px-3 py-1.5 rounded-lg" style={{ border: "none", background: "#FF4066", color: "white", cursor: "pointer" }}>Remove Value</button>
+                </>}>
+                  Remove &quot;{confirmRemove.displayValue}&quot; from this attribute?
+                </RecordNotice>
               </div>
             )}
 
-            <div style={{ borderRadius: 12, border: `1px solid ${t.border}`, overflow: "hidden" }}>
-              <div style={{ display: "grid", gridTemplateColumns: "0.5fr 2fr 0.9fr", padding: "9px 14px", background: t.surfaceAlt, fontSize: 10, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim }}>
+            <div className="rounded-lg overflow-hidden" style={{ border: c.cardBorder }}>
+              <div className="text-[10.5px] font-semibold" style={{ display: "grid", gridTemplateColumns: "0.5fr 2fr 0.9fr", padding: "8px 14px", background: c.stripBg, color: c.label }}>
                 <span>Seq</span><span>Display Value</span><span>Actions</span>
               </div>
-              {values.length === 0 && <div style={{ padding: 16, fontSize: 12, color: t.dim }}>No picklist values yet.</div>}
+              {values.length === 0 && <div className="text-[12px]" style={{ padding: 16, color: c.dim }}>No picklist values yet.</div>}
               {values.map((v, i) => {
                 const removed = v.status === "pendingRemove";
                 return (
-                  <div key={v.id} style={{ display: "grid", gridTemplateColumns: "0.5fr 2fr 0.9fr", padding: "9px 14px", borderTop: i > 0 ? `1px solid ${t.border}` : undefined, fontSize: 12, color: t.body, alignItems: "center", opacity: removed ? 0.55 : 1 }}>
-                    <span style={{ fontFamily: "ui-monospace, monospace", color: t.dim }}>{v.sequence}</span>
-                    {removed ? (
-                      <span style={{ fontWeight: 600, color: t.heading, textDecoration: "line-through" }}>{v.displayValue}</span>
-                    ) : (
-                      <input
-                        value={v.editedDisplayValue}
-                        onChange={e => handleRenameValue(v.id, e.target.value)}
-                        style={{ ...inputStyle(t), padding: "6px 10px", fontWeight: v.status === "pendingAdd" ? 700 : 500 }}
-                      />
-                    )}
-                    <span className="flex items-center gap-2">
+                  <div key={v.id} className="text-[12px]" style={{ display: "grid", gridTemplateColumns: "0.5fr 2fr 0.9fr", padding: "8px 14px", borderTop: i > 0 ? c.stripBorder : undefined, color: c.text, alignItems: "center", opacity: removed ? 0.55 : 1 }}>
+                    <span className="font-mono" style={{ color: c.dim }}>{v.sequence}</span>
+                    {removed
+                      ? <span style={{ fontWeight: 600, textDecoration: "line-through" }}>{v.displayValue}</span>
+                      : <RecordInput isDark={isDark} value={v.editedDisplayValue} onChange={text => handleRenameValue(v.id, text)} style={{ padding: "6px 10px", fontWeight: v.status === "pendingAdd" ? 700 : 500 }} />}
+                    <span className="flex items-center gap-2 pl-2">
                       {v.status === "pendingAdd" && <span style={{ fontSize: 9, color: "#22C55E" }}>NEW</span>}
-                      {removed ? (
-                        <button onClick={() => handleUndoRemove(v.id)} style={{ fontSize: 11, fontWeight: 600, color: t.accent, background: "transparent", border: "none", cursor: "pointer" }}>Undo</button>
-                      ) : (
-                        <button onClick={() => setConfirmRemove(v)} title="Remove Value" style={{ color: "#FF4066", background: "transparent", border: "none", cursor: "pointer" }}><Ic n="x" s={13} /></button>
-                      )}
+                      {removed
+                        ? <button onClick={() => handleUndoRemove(v.id)} className="text-[11px] font-semibold" style={{ color: isDark ? "#00D4FF" : "#0047AB", background: "transparent", border: "none", cursor: "pointer" }}>Undo</button>
+                        : <button onClick={() => setConfirmRemove(v)} title="Remove Value" style={{ color: "#FF4066", background: "transparent", border: "none", cursor: "pointer" }}><Ic n="x" s={13} /></button>}
                     </span>
                   </div>
                 );
               })}
             </div>
-          </section>
+          </RecordSection>
         )}
 
-        {/* Per-product configuration (ProductAttributeDefinition) */}
         {configs.length > 0 && original.productConfigFields.length > 0 && (
-          <section>
-            <p style={{ fontSize: 10, fontWeight: 700, letterSpacing: 1, textTransform: "uppercase", color: t.dim, marginBottom: 6 }}>
-              Product Configuration ({configs.length})
-            </p>
-            <p style={{ fontSize: 11.5, color: t.dim, marginBottom: 10 }}>
-              The value/range this attribute has on each product it&apos;s assigned to (Product Attribute Definition).
-            </p>
+          <RecordSection isDark={isDark} icon="package" index={2} columns={0} label={`Product Configuration (${configs.length})`}
+            description="The value/range this attribute has on each product it's assigned to (Product Attribute Definition).">
             {(() => {
               const keys = CONFIG_KEYS.filter(k => original.productConfigFields.includes(CONFIG_FIELD[k]) && (k === "defaultValue" || ["number", "currency", "percent"].includes((original.dataType ?? "").toLowerCase())));
               const cols = `1.6fr ${keys.map(() => "1fr").join(" ")}`;
               return (
-                <div style={{ borderRadius: 12, border: `1px solid ${t.border}`, overflow: "hidden" }}>
-                  <div style={{ display: "grid", gridTemplateColumns: cols, gap: 8, padding: "9px 14px", background: t.surfaceAlt, fontSize: 10, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim }}>
+                <div className="rounded-lg overflow-hidden" style={{ border: c.cardBorder }}>
+                  <div className="text-[10.5px] font-semibold" style={{ display: "grid", gridTemplateColumns: cols, gap: 8, padding: "8px 14px", background: c.stripBg, color: c.label }}>
                     <span>Product</span>{keys.map(k => <span key={k}>{CONFIG_LABEL[k]}</span>)}
                   </div>
-                  {configs.map((c, i) => (
-                    <div key={c.id} style={{ display: "grid", gridTemplateColumns: cols, gap: 8, padding: "8px 14px", borderTop: i > 0 ? `1px solid ${t.border}` : undefined, alignItems: "center", fontSize: 12, color: t.body }}>
-                      <span style={{ fontWeight: 600, color: t.heading }}>{c.productName ?? c.id}</span>
+                  {configs.map((cfg, i) => (
+                    <div key={cfg.id} className="text-[12px]" style={{ display: "grid", gridTemplateColumns: cols, gap: 8, padding: "8px 14px", borderTop: i > 0 ? c.stripBorder : undefined, alignItems: "center", color: c.text }}>
+                      <span style={{ fontWeight: 600 }}>{cfg.productName ?? cfg.id}</span>
                       {keys.map(k => (
-                        <input key={k} value={c[k]}
-                          onChange={e => setConfigs(prev => prev.map(x => x.id === c.id ? { ...x, [k]: e.target.value } : x))}
-                          style={{ ...inputStyle(t), padding: "6px 8px" }} />
+                        <RecordInput key={k} isDark={isDark} value={cfg[k]} style={{ padding: "6px 8px" }}
+                          onChange={val => setConfigs(prev => prev.map(x => x.id === cfg.id ? { ...x, [k]: val } : x))} />
                       ))}
                     </div>
                   ))}
                 </div>
               );
             })()}
-          </section>
+          </RecordSection>
         )}
 
-        {/* Change detection */}
         {dirty && (
-          <section>
-            <button onClick={() => setShowChangesPanel(v => !v)}
-              style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, fontWeight: 700, color: t.accent, background: "transparent", border: "none", cursor: "pointer", marginBottom: 10 }}>
-              <Ic n={showChangesPanel ? "chevron-down" : "chevron-right"} s={12} /> Attribute Changes
-            </button>
-            {showChangesPanel && (
-              <div style={{ borderRadius: 10, border: `1px solid ${t.border}`, background: t.surface, padding: 14, fontSize: 12.5, display: "flex", flexDirection: "column", gap: 8 }}>
-                {changes.modified.length > 0 && (
-                  <div><span style={{ color: t.dim, fontWeight: 700 }}>Modified:</span> {changes.modified.map(m => <span key={m} style={{ marginLeft: 6, color: "#F59E0B" }}>• {m}</span>)}</div>
-                )}
-                {changes.renamed.length > 0 && (
-                  <div><span style={{ color: t.dim, fontWeight: 700 }}>Renamed:</span> {changes.renamed.map(r => <span key={`${r.from}-${r.to}`} style={{ marginLeft: 6, color: t.accentBlue }}>{r.from} → {r.to}</span>)}</div>
-                )}
-                {changes.added.length > 0 && (
-                  <div><span style={{ color: t.dim, fontWeight: 700 }}>Added:</span> {changes.added.map(a => <span key={a} style={{ marginLeft: 6, color: "#22C55E" }}>+ {a}</span>)}</div>
-                )}
-                {changes.removed.length > 0 && (
-                  <div><span style={{ color: t.dim, fontWeight: 700 }}>Removed:</span> {changes.removed.map(r => <span key={r} style={{ marginLeft: 6, color: "#FF4066" }}>− {r}</span>)}</div>
-                )}
+          <RecordSection isDark={isDark} icon="activity" index={3} columns={0} label="Attribute Changes"
+            right={<button onClick={() => setShowChangesPanel(v => !v)} className="text-[10.5px] font-semibold flex items-center gap-1" style={{ color: isDark ? "#00D4FF" : "#0047AB", background: "transparent", border: "none", cursor: "pointer" }}>
+              <Ic n={showChangesPanel ? "chevron-down" : "chevron-right"} s={12} />{showChangesPanel ? "Hide" : "Show"}
+            </button>}>
+            {showChangesPanel ? (
+              <div className="text-[12px] flex flex-col gap-2" style={{ color: c.text }}>
+                {changes.modified.length > 0 && <div><span style={{ color: c.dim, fontWeight: 700 }}>Modified:</span> {changes.modified.map(m => <span key={m} style={{ marginLeft: 6, color: "#F59E0B" }}>• {m}</span>)}</div>}
+                {changes.renamed.length > 0 && <div><span style={{ color: c.dim, fontWeight: 700 }}>Renamed:</span> {changes.renamed.map(r => <span key={`${r.from}-${r.to}`} style={{ marginLeft: 6, color: "#1E90FF" }}>{r.from} → {r.to}</span>)}</div>}
+                {changes.added.length > 0 && <div><span style={{ color: c.dim, fontWeight: 700 }}>Added:</span> {changes.added.map(a => <span key={a} style={{ marginLeft: 6, color: "#22C55E" }}>+ {a}</span>)}</div>}
+                {changes.removed.length > 0 && <div><span style={{ color: c.dim, fontWeight: 700 }}>Removed:</span> {changes.removed.map(r => <span key={r} style={{ marginLeft: 6, color: "#FF4066" }}>− {r}</span>)}</div>}
               </div>
-            )}
-          </section>
+            ) : <p className="text-[11px]" style={{ color: c.dim }}>{changes.modified.length + changes.renamed.length + changes.added.length + changes.removed.length} pending change(s).</p>}
+          </RecordSection>
         )}
 
-        {/* Save */}
-        <div className="flex items-center gap-3">
-          <button
-            onClick={handleSave}
-            disabled={!dirty || saving}
-            style={{
-              display: "inline-flex", alignItems: "center", gap: 8, padding: "10px 20px", borderRadius: 10, border: "none",
-              fontSize: 13, fontWeight: 700, color: "#04101F", cursor: !dirty || saving ? "not-allowed" : "pointer",
-              background: !dirty || saving ? t.dim : `linear-gradient(135deg, ${t.accent}, ${t.accentBlue})`, opacity: !dirty || saving ? 0.5 : 1,
-            }}>
-            {saving ? <><Spinner isDark={isDark} /> Deploying Changes…</> : <><Ic n="zap" s={14} /> Deploy Changes</>}
-          </button>
-          {!dirty && <span style={{ fontSize: 11.5, color: t.dim }}>No changes to save yet.</span>}
-        </div>
-      </div>
+        <JsonPreviewSection isDark={isDark} data={requestPreview} description="Only the changed fields are sent; Salesforce is re-read after saving." />
+      </RecordFormBody>
 
-      {/* Unsaved changes guard */}
       {confirmLeave && (
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: Z.dialog }}>
           <div style={{ width: 380, borderRadius: 14, background: t.surface, border: `1px solid ${t.border}`, padding: 20 }}>
@@ -527,24 +540,6 @@ export default function AttributeEditWorkspace({ isDark, attributeId, onCancel, 
           </div>
         </div>
       )}
-    </PageShell>
-  );
-}
-
-function EditField({ label, value, onChange, t }: { label: string; value: string; onChange: (v: string) => void; t: ReturnType<typeof tokens> }) {
-  return (
-    <label style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-      <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim }}>{label}</span>
-      <input value={value} onChange={e => onChange(e.target.value)} style={inputStyle(t)} />
-    </label>
-  );
-}
-
-function InfoStatic({ label, value, t }: { label: string; value: string; t: ReturnType<typeof tokens> }) {
-  return (
-    <div>
-      <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim }}>{label}</div>
-      <div style={{ fontSize: 13, fontWeight: 600, color: t.heading, marginTop: 6, fontFamily: "ui-monospace, monospace" }}>{value}</div>
-    </div>
+    </RecordFormShell>
   );
 }

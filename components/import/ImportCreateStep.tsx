@@ -6,6 +6,7 @@ import { Ic, tokens, GhostButton } from "@/components/data/quotes/shared";
 import { loadSession } from "@/lib/auth/session";
 import { toCreatedSalesforceRecord } from "@/lib/salesforce/recordUrl";
 import { useSalesforceSuccess } from "@/components/notifications/SalesforceSuccessContext";
+import { RecordSuccessScreen } from "@/components/forms/RecordReview";
 
 type CreationStatus = "pending" | "creating" | "created" | "failed";
 
@@ -143,7 +144,7 @@ export default function ImportCreateStep({
     if (failedIdx.length > 0) { completedRef.current = false; runQueue(failedIdx); }
   };
 
-  return (
+  const details = (
     <div style={{ padding: 24, maxWidth: 880 }}>
       {running ? (
         <>
@@ -209,6 +210,30 @@ export default function ImportCreateStep({
       )}
     </div>
   );
+
+  // Finished with at least one record created → the same "Record Created" screen as every other create flow,
+  // with the per-row results (and Retry / Back) underneath.
+  if (!running && createdCount > 0) {
+    const createdOne = items.find(it => it.status === "created");
+    const instanceUrl = loadSession()?.instanceUrl;
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel={nounSingular}
+        title={createdCount === 1 ? `${nounSingular} Created` : `${createdCount} ${nounPlural} Created`}
+        recordName={createdCount === 1 ? createdOne?.name : null}
+        recordId={createdCount === 1 ? createdOne?.salesforceId ?? null : null}
+        salesforceUrl={createdCount === 1 && instanceUrl && createdOne?.salesforceId ? toCreatedSalesforceRecord(instanceUrl, objectApiName, createdOne.salesforceId, createdOne.name).salesforceUrl : null}
+        message={failedCount > 0 ? `${createdCount} of ${total} ${nounPlural.toLowerCase()} created in Salesforce · ${failedCount} failed — see below.` : `${createdCount === 1 ? "Record" : "All records"} created in Salesforce.`}
+        extraActions={failedCount > 0 ? <GhostButton label={`Retry Failed ${nounPlural}`} icon="refresh" isDark={isDark} onClick={retryFailed} /> : undefined}
+        onReturn={onBack}
+        returnLabel="Back to Dashboard"
+      >
+        {details}
+      </RecordSuccessScreen>
+    );
+  }
+  return details;
 }
 
 function ResultStat({ label, value, color, t }: { label: string; value: number; color: string; t: ReturnType<typeof tokens> }) {

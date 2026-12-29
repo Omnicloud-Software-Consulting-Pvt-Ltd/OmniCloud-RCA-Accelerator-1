@@ -138,14 +138,15 @@ export function parseRetrieveStatus(xml: string): RetrieveStatusInfo {
 }
 
 /* ── Deploy ── */
-export async function metadataDeploy(client: SalesforceClient, zipBase64: string): Promise<AsyncResultInfo> {
+/** `checkOnly: true` validates the package in Salesforce without saving anything (default false). */
+export async function metadataDeploy(client: SalesforceClient, zipBase64: string, opts: { checkOnly?: boolean } = {}): Promise<AsyncResultInfo> {
   const body =
     `<deploy xmlns="http://soap.sforce.com/2006/04/metadata">` +
     `<zipFile>${zipBase64}</zipFile>` +
     `<deployOptions>` +
     `<allowMissingFiles>false</allowMissingFiles>` +
     `<autoUpdatePackage>false</autoUpdatePackage>` +
-    `<checkOnly>false</checkOnly>` +
+    `<checkOnly>${opts.checkOnly === true}</checkOnly>` +
     `<ignoreWarnings>true</ignoreWarnings>` +
     `<purgeOnDelete>false</purgeOnDelete>` +
     `<rollbackOnError>true</rollbackOnError>` +

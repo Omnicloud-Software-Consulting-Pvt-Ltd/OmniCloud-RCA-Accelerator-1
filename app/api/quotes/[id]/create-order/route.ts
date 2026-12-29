@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireSFClient, sfErrorResponse } from "@/lib/salesforce/serverSession";
 import { latestApiVersion } from "@/lib/billing/server/billingDocuments";
 import { rampApiFor } from "@/lib/ramp/server/api";
-import { createOrderFromQuote, ensureQuotePriced, ordersFromQuote, withQuoteLock } from "@/lib/quotes/server/createOrder";
+import { createOrderFromQuote, ensureQuotePriced, quoteOrderStatus, stalePricingForQuote, withQuoteLock } from "@/lib/quotes/server/createOrder";
+import { describeRefresh, refreshPricingTables } from "@/lib/pricing/pricingDataFreshness";
 
 type Params = { params: Promise<{ id: string }> };
 const ID = /^[a-zA-Z0-9]{15}(?:[a-zA-Z0-9]{3})?$/;
@@ -25,7 +26,8 @@ export async function GET(req: NextRequest, { params }: Params) {
   try {
     const a = await apiFor(req);
     if ("unauthorized" in a) return a.unauthorized;
-    return NextResponse.json({ success: true, instanceUrl: a.instanceUrl, orders: await ordersFromQuote(a.api, id) });
+    const status = await quoteOrderStatus(a.api, id);
+    return NextResponse.json({ success: true, instanceUrl: a.instanceUrl, orders: status.orders, changedSinceOrder: status.changedSinceOrder, changeReason: status.reason });
   } catch (err) { return sfErrorResponse(err, "Couldn't read the quote's orders"); }
 }
 
@@ -47,13 +49,23 @@ export async function POST(req: NextRequest, { params }: Params) {
     const a = await apiFor(req);
     if ("unauthorized" in a) return a.unauthorized;
     const out = await withQuoteLock(`${a.instanceUrl}|${id}`, async () => {
+      if (body.step === "refresh-pricing-data") {
+        // Full refresh of the Price Book Entry decision tables that predate this quote's prices (org-wide pricing data sync).
+        const stale = await stalePricingForQuote(a.api, id);
+        if (!stale.tables.length) return { ok: true as const, refreshed: [], message: "Pricing data is already current for this quote's products — nothing to refresh." };
+        const r = await refreshPricingTables(a.api, stale.tables, deps);
+        if (r.failed.length && !r.refreshed.length) return { ok: false as const, status: 502, code: "PRICING_REFRESH_FAILED", error: `Salesforce didn't refresh the pricing data: ${describeRefresh(r)}` };
+        return { ok: true as const, ...r, message: `${describeRefresh(r)}. Create the order again.` };
+      }
       if (body.step === "prepare") {
-        const existing = await ordersFromQuote(a.api, id);
-        if (existing.length) return { ok: true as const, prepared: true, alreadyOrdered: true, message: "This quote already has an order — no repricing needed." };
-        const p = await ensureQuotePriced(a.api, id, deps);
+        const existing = (await quoteOrderStatus(a.api, id)).orders;
+        if (existing.length && body.newOrder !== true) return { ok: true as const, prepared: true, alreadyOrdered: true, message: "This quote already has an order — no repricing needed." };
+        // force: the user explicitly asked Salesforce to price the quote ("Price in Salesforce") — price even if it looks fresh
+        // (e.g. after its Pricing Procedure changed, which no line change reveals).
+        const p = await ensureQuotePriced(a.api, id, deps, { force: body.force === true });
         return p.ok ? { ok: true as const, prepared: true, repriced: p.repriced, message: p.message, pricing: p } : p;
       }
-      return createOrderFromQuote(a.api, id, deps);
+      return createOrderFromQuote(a.api, id, deps, { newOrder: body.newOrder === true });
     });
     if (!out.ok) return NextResponse.json({ success: false, error: out.error, code: out.code, ...("pricing" in out && out.pricing ? { pricing: out.pricing } : {}) }, { status: out.status });
     return NextResponse.json({ success: true, instanceUrl: a.instanceUrl, ...out });

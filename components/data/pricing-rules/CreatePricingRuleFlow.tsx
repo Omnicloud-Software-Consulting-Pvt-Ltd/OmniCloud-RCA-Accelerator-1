@@ -1,7 +1,9 @@
 "use client";
 
-import { useState } from "react";
-import { Ic, tokens, PageShell, FooterBar, PrimaryButton, GhostButton } from "./shared";
+import { useState, type ReactNode } from "react";
+import { Ic, tokens } from "./shared";
+import { RecordFormShell, RecordFormHeader, RecordFormBody, RecordFormFooter, RecordSection, RecordPrimaryButton, JsonPreviewSection, recordInputStyle } from "@/components/forms/RecordForm";
+import { RecordPreviewScreen, RecordSuccessScreen, reviewFields } from "@/components/forms/RecordReview";
 import ProcedureForm from "./ProcedureForm";
 import AttributeBasedPricingCreate from "./AttributeBasedPricingCreate";
 import BundleBasedPricingCreate from "./BundleBasedPricingCreate";
@@ -75,7 +77,7 @@ export default function CreatePricingRuleFlow({
   const t = tokens(isDark);
   const notifySalesforceSuccess = useSalesforceSuccess();
 
-  const [step, setStep] = useState<"select-type" | "form" | "success">(lockedPricingType ? "form" : "select-type");
+  const [step, setStep] = useState<"select-type" | "form" | "preview" | "success">(lockedPricingType ? "form" : "select-type");
   const [form, setForm] = useState<ProcedureFormData>(() =>
     lockedPricingType ? { ...emptyProcedureForm(), pricingType: lockedPricingType } : emptyProcedureForm(),
   );
@@ -105,6 +107,13 @@ export default function CreatePricingRuleFlow({
     if (!form.productName.trim()) next.productName = "Product name is required";
     setErrors(next);
     return Object.keys(next).length === 0;
+  }
+
+  /** "Preview Record" — validate the form, then show what will be created before anything is sent. */
+  function openPreview() {
+    if (!validate()) return;
+    setCreateError(null);
+    setStep("preview");
   }
 
   async function handleCreate() {
@@ -156,16 +165,37 @@ export default function CreatePricingRuleFlow({
   }
 
   /* ── Render ── */
+  // Request preview for the JSON Preview card — the exact body handleCreate() sends (built from the same form state).
+  const requestPreview = {
+    request: "POST /api/pricing-rules/create-procedure",
+    body: {
+      payload: {
+        procedureName: form.procedureName,
+        apiName: form.apiName,
+        description: form.description,
+        productName: form.productName,
+        pricingType: form.pricingType,
+        productId: form.productId,
+        productCode: form.productCode,
+      },
+    },
+  };
+  const typeLabel = PRICING_TYPE_LABELS[form.pricingType as PricingType];
+  const typeIcon = PRICING_TYPE_ICONS[form.pricingType as PricingType] ?? "sliders";
+  const steps = lockedPricingType ? FLOW_STEPS.filter(s => s.id !== "select-type") : FLOW_STEPS;
+  const goBack = () => (lockedPricingType ? onBack?.() : setStep("select-type"));
+
   if (step === "select-type") {
     return (
-      <PageShell>
-        <div style={{ padding: "28px clamp(16px, 4vw, 56px)", maxWidth: 1560, margin: "0 auto", width: "100%", display: "flex", flexDirection: "column", gap: 18 }}>
-          <div>
-            <div style={{ fontSize: 16, fontWeight: 700, color: t.heading }}>Create Pricing Rule</div>
-            <div style={{ fontSize: 12.5, color: t.dim, marginTop: 4 }}>Choose a pricing type to get started.</div>
-          </div>
-
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 12 }}>
+      <RecordFormShell
+        header={
+          <RecordFormHeader isDark={isDark} icon="sliders" title="Create Pricing Rule" subtitle="Choose a pricing type to get started"
+            onCancel={onDone} steps={steps} activeStep="select-type" />
+        }
+        footer={onDone ? <RecordFormFooter isDark={isDark} onCancel={onDone} note="Pick a pricing type to continue" /> : undefined}
+      >
+        <RecordFormBody>
+          <RecordSection isDark={isDark} icon="layers" label="Pricing Type" description="Each type opens its own guided form — describe it with an AI prompt or fill the fields manually.">
             {(Object.keys(PRICING_TYPE_LABELS) as PricingType[]).map(pt => {
               const implemented = IMPLEMENTED_PRICING_TYPES.includes(pt);
               const isAttributeBased = pt === "attribute-based";
@@ -176,18 +206,19 @@ export default function CreatePricingRuleFlow({
               return (
                 <button
                   key={pt}
+                  type="button"
                   onClick={() => selectPricingType(pt)}
                   style={{
-                    textAlign: "left", padding: 16, borderRadius: 14, cursor: "pointer",
-                    background: t.surface, border: `1px solid ${t.border}`, color: t.heading,
+                    ...recordInputStyle(isDark),
+                    textAlign: "left", padding: 14, borderRadius: 10, cursor: "pointer", height: "100%",
                     display: "flex", flexDirection: "column", gap: 8, position: "relative",
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, color: t.accent }}>
-                    <Ic n={PRICING_TYPE_ICONS[pt]} s={18} />
-                    <span style={{ fontSize: 14, fontWeight: 700 }}>{PRICING_TYPE_LABELS[pt]}</span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, color: t.accent, paddingRight: 84 }}>
+                    <Ic n={PRICING_TYPE_ICONS[pt]} s={16} />
+                    <span style={{ fontSize: 13, fontWeight: 700, color: t.heading }}>{PRICING_TYPE_LABELS[pt]}</span>
                   </div>
-                  <span style={{ fontSize: 11.5, color: t.dim }}>
+                  <span style={{ fontSize: 11.5, color: t.dim, lineHeight: 1.5 }}>
                     {isAttributeBased
                       ? "Describe your pricing in plain English — Salesforce automation is coming in the next phase."
                       : isBundleBased
@@ -212,119 +243,115 @@ export default function CreatePricingRuleFlow({
                 </button>
               );
             })}
-          </div>
-        </div>
-      </PageShell>
+          </RecordSection>
+        </RecordFormBody>
+      </RecordFormShell>
     );
   }
 
   if (step === "success" && createResult) {
+    const sfUrl = createResult.procedureId ? salesforceRecordUrl(createResult.procedureId) : null;
     return (
-      <PageShell footer={<FooterBar isDark={isDark}><GhostButton label="Create Another" icon="plus" isDark={isDark} onClick={handleReset} /><PrimaryButton label="Done" isDark={isDark} onClick={() => onDone?.()} /></FooterBar>}>
-        <div style={{ padding: "28px clamp(16px, 4vw, 56px)", display: "flex", flexDirection: "column", gap: 14, maxWidth: 960, margin: "0 auto", width: "100%" }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, color: "#22C55E", fontSize: 16, fontWeight: 700 }}>
-              <Ic n="check-circle" s={20} /> Pricing procedure created
-            </div>
-            {createResult.procedureId && salesforceRecordUrl(createResult.procedureId) && (
-              <a
-                href={salesforceRecordUrl(createResult.procedureId)!}
-                target="_blank"
-                rel="noopener noreferrer"
-                style={{ display: "flex", alignItems: "center", gap: 6, padding: "7px 14px", borderRadius: 9, border: `1px solid ${t.border}`, color: t.body, fontSize: 12.5, fontWeight: 600, textDecoration: "none" }}
-              >
-                <Ic n="external-link" s={13} /> Open in Salesforce
-              </a>
-            )}
-          </div>
-          <div style={{ fontSize: 12.5, color: t.body }}>
-            <strong style={{ color: t.heading }}>Procedure Name:</strong> {form.procedureName}
-          </div>
-        </div>
-      </PageShell>
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Pricing Procedure"
+        recordId={createResult.procedureId ?? null}
+        recordName={createResult.apiName ?? form.procedureName}
+        message={`${typeLabel} pricing procedure for ${form.productName || "the selected product"} was created in Salesforce.`}
+        salesforceUrl={sfUrl}
+        onCreateAnother={handleReset}
+        onReturn={onDone}
+        returnLabel="Back to Pricing Rules"
+      />
     );
   }
 
-  const isAttributeBasedForm = form.pricingType === "attribute-based";
-  const isBundleBasedForm = form.pricingType === "bundle-based";
-  const isVolumeBasedForm = form.pricingType === "volume-based";
-  const isTierBasedForm = form.pricingType === "tier-based";
-  const backButton = <GhostButton label="Back" icon="arrow-left" isDark={isDark} onClick={() => (lockedPricingType ? onBack?.() : setStep("select-type"))} />;
-
-  // §Attribute-Based Pricing — its own AI-prompt-driven creation surface (see
-  // AttributeBasedPricingCreate.tsx) rather than the generic name/product form
-  // the other (still unimplemented) pricing types use. It owns its own inline
-  // "Create Pricing Procedure"/"Clear" actions, so the shared footer here only
-  // needs Back.
-  if (isAttributeBasedForm) {
+  if (step === "preview") {
     return (
-      <PageShell footer={<FooterBar isDark={isDark}>{backButton}</FooterBar>}>
-        <div style={{ padding: "28px clamp(16px, 4vw, 56px)", maxWidth: 1000, margin: "0 auto", width: "100%" }}>
-          <AttributeBasedPricingCreate isDark={isDark} />
-        </div>
-      </PageShell>
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Pricing Procedure"
+        recordName={form.procedureName}
+        icon={typeIcon}
+        fields={reviewFields([
+          ["Procedure Name", form.procedureName],
+          ["API Name", form.apiName],
+          ["Pricing Type", typeLabel],
+          ["Product", form.productName],
+          ["Product Code", form.productCode],
+          ["Description", form.description],
+        ])}
+        checksTitle="THIS IS THE PREVIEW OF YOUR PRICING PROCEDURE"
+        checks={[
+          { ok: true, icon: "info", text: "Do you want to create it in Salesforce? Nothing has been created yet — click Create Record to continue." },
+          { ok: !!form.productId, text: form.productId ? "Product selected from Salesforce." : "Product was typed in, not picked from the Salesforce product search." },
+        ]}
+        saving={creating}
+        error={createError}
+        onBack={() => setStep("form")}
+        onCancel={goBack}
+        onCreate={handleCreate}
+      >
+        <JsonPreviewSection isDark={isDark} data={requestPreview} />
+      </RecordPreviewScreen>
     );
   }
 
-  // §Bundle-Based Pricing — mirrors the Attribute-Based branch above exactly: its own AI-prompt-driven
-  // creation surface (see BundleBasedPricingCreate.tsx), owning its own inline actions.
-  if (isBundleBasedForm) {
-    return (
-      <PageShell footer={<FooterBar isDark={isDark}>{backButton}</FooterBar>}>
-        <div style={{ padding: "28px clamp(16px, 4vw, 56px)", maxWidth: 1000, margin: "0 auto", width: "100%" }}>
-          <BundleBasedPricingCreate isDark={isDark} />
-        </div>
-      </PageShell>
+  // §AI-guided pricing types — each owns its own AI-prompt-driven creation surface (prompt → review →
+  // create, with its own inline actions). The frame (header, centred body, footer with Back) is shared here.
+  const AiGuided =
+    form.pricingType === "attribute-based" ? AttributeBasedPricingCreate
+      : form.pricingType === "bundle-based" ? BundleBasedPricingCreate
+        : form.pricingType === "volume-based" ? VolumeBasedPricingCreate
+          : form.pricingType === "tier-based" ? TierBasedPricingCreate
+            : null;
+
+  if (AiGuided) {
+    const meta = AI_GUIDED_META[form.pricingType as PricingType];
+    // The AI-guided form renders inside this frame; its Preview Record / Record Created screens replace the whole frame.
+    const frame = (body: ReactNode) => (
+      <RecordFormShell
+        header={<RecordFormHeader isDark={isDark} icon={typeIcon} title={meta?.title ?? `Create ${typeLabel} Pricing Procedure`} subtitle={meta?.subtitle} onCancel={goBack} cancelLabel="Back" steps={steps} activeStep="form" />}
+        footer={<RecordFormFooter isDark={isDark} onCancel={goBack} cancelLabel="Back" note="Analyze and preview actions are inside the form" />}
+      >
+        <RecordFormBody>{body}</RecordFormBody>
+      </RecordFormShell>
     );
+    return <AiGuided isDark={isDark} frame={frame} onDone={onDone ?? onBack} />;
   }
 
-  // §Volume-Based Pricing — mirrors the Bundle-Based branch above exactly: its own AI-prompt-driven
-  // creation surface plus an editable tier-rows form (see VolumeBasedPricingCreate.tsx), owning its own
-  // inline actions.
-  if (isVolumeBasedForm) {
-    return (
-      <PageShell footer={<FooterBar isDark={isDark}>{backButton}</FooterBar>}>
-        <div style={{ padding: "28px clamp(16px, 4vw, 56px)", maxWidth: 1000, margin: "0 auto", width: "100%" }}>
-          <VolumeBasedPricingCreate isDark={isDark} />
-        </div>
-      </PageShell>
-    );
-  }
-
-  // §Tier-Based (Slab) Pricing — mirrors the Volume-Based branch above exactly: its own AI-prompt-driven
-  // creation surface plus an editable tier-rows form (see TierBasedPricingCreate.tsx), owning its own
-  // inline actions. Shares the same VolumeTier[] wire shape as Volume-Based but deploys a distinct
-  // VolumeTierDiscount BKM action type with its own AdjustmentMethod resolution rule.
-  if (isTierBasedForm) {
-    return (
-      <PageShell footer={<FooterBar isDark={isDark}>{backButton}</FooterBar>}>
-        <div style={{ padding: "28px clamp(16px, 4vw, 56px)", maxWidth: 1000, margin: "0 auto", width: "100%" }}>
-          <TierBasedPricingCreate isDark={isDark} />
-        </div>
-      </PageShell>
-    );
-  }
-
+  const requiredFilled = [form.procedureName, form.productName].filter(v => v.trim()).length;
   return (
-    <PageShell
+    <RecordFormShell
+      header={
+        <RecordFormHeader isDark={isDark} icon={typeIcon} title={`Create ${typeLabel} Pricing`} subtitle="2 sections · 2 required fields"
+          onCancel={goBack} cancelLabel="Back" progress={{ filled: requiredFilled, total: 2 }} steps={steps} activeStep="form" />
+      }
       footer={
-        <FooterBar isDark={isDark}>
-          {backButton}
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            {createError && <span style={{ color: t.error, fontSize: 11.5 }}>{createError}</span>}
-            <PrimaryButton label={creating ? "Creating…" : "Create Procedure"} icon="check" isDark={isDark} disabled={creating} onClick={handleCreate} />
-          </div>
-        </FooterBar>
+        <RecordFormFooter isDark={isDark} onCancel={goBack} cancelLabel="Back"
+          note={createError ? <span style={{ color: t.error }}>{createError}</span> : undefined}>
+          <RecordPrimaryButton isDark={isDark} label="Preview Record" icon="arrow-right" onClick={openPreview} />
+        </RecordFormFooter>
       }
     >
-      <div style={{ padding: "28px clamp(16px, 4vw, 56px)", maxWidth: 1560, margin: "0 auto", width: "100%", display: "flex", flexDirection: "column", gap: 20 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span style={{ color: t.accent, display: "inline-flex" }}><Ic n={PRICING_TYPE_ICONS[form.pricingType as PricingType]} s={18} /></span>
-          <span style={{ fontSize: 15, fontWeight: 700, color: t.heading }}>{PRICING_TYPE_LABELS[form.pricingType as PricingType]} Pricing</span>
-        </div>
-
+      <RecordFormBody>
         <ProcedureForm isDark={isDark} form={form} errors={errors} onChange={updateForm} onSelectProduct={handleProductSelect} />
-      </div>
-    </PageShell>
+        <JsonPreviewSection isDark={isDark} data={requestPreview} />
+      </RecordFormBody>
+    </RecordFormShell>
   );
 }
+
+const FLOW_STEPS = [
+  { id: "select-type", label: "Pricing Type" },
+  { id: "form", label: "Details" },
+  { id: "preview", label: "Preview" },
+  { id: "success", label: "Done" },
+];
+
+const AI_GUIDED_META: Partial<Record<PricingType, { title: string; subtitle: string }>> = {
+  "attribute-based": { title: "Create Attribute-Based Pricing Procedure", subtitle: "Describe the product and attribute-based prices in plain English, or fill the fields manually." },
+  "bundle-based": { title: "Create Bundle-Based Pricing Procedure", subtitle: "Describe the bundle and component prices in plain English, or edit the rows directly." },
+  "volume-based": { title: "Create Volume-Based Pricing Procedure", subtitle: "Describe the product and quantity discount bands in plain English, or edit the tier rows directly." },
+  "tier-based": { title: "Create Tier-Based (Slab) Pricing Procedure", subtitle: "Describe the product and slab bands in plain English, or edit the tier rows directly." },
+};

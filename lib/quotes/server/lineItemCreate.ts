@@ -5,6 +5,7 @@ import { resolveQuoteLineItemFieldSchema, resolveQuoteLineItemAttributeFieldSche
 import { resolveQuoteFieldSchema } from "@/lib/quotes/metadata/quoteFields";
 import { resolveBundleObjectDiscovery, resolveQuoteLineRelationshipSchema } from "@/lib/quotes/metadata/relationshipFields";
 import { expandBundle } from "@/lib/quotes/bundles/expansion";
+import { applyProportionalQuantities, readComponentRules } from "@/lib/quotes/bundles/proportionalQuantity";
 import { validateDraftForest, type DraftValidationProductInfo } from "@/lib/quotes/bundles/validate";
 import {
   flattenForestWithParentIndex,
@@ -21,9 +22,9 @@ import {
 import { fetchCatalogProductsByIds } from "@/lib/quotes/catalog/search";
 import { choosePricebookEntry, fetchActivePricebookEntries } from "@/lib/quotes/catalog/pricebookEntries";
 import { resolveSellingModelsBatch } from "@/lib/quotes/catalog/sellingModel";
-import { resolveProductAttributesBatch } from "@/lib/quotes/catalog/attributes";
+import { applyAttributeDefaults, picklistValueId, resolveProductAttributesBatch } from "@/lib/quotes/catalog/attributes";
 import { validateBillingTreatment } from "@/lib/quotes/billing/treatment";
-import { resolveBillingFrequency } from "@/lib/quotes/billing/frequency";
+import { resolveBillingFrequency, resolveSubscriptionTerm } from "@/lib/quotes/billing/frequency";
 import { applyListPriceFallback } from "@/lib/quotes/pricing/applyListPrice";
 import { netUnitPrice as computeNetUnitPrice } from "@/lib/quotes/pricing/calc";
 import { repriceQuote } from "@/lib/quotes/pricing/reprice";
@@ -279,6 +280,8 @@ export async function createQuoteLineItems(
   }
   const quoteRecord = await client.getRecord("Quote", quoteId);
   const persistedQuotePricebookId = (quoteRecord[quoteFieldSchema.pricebookField.apiName] as string | null | undefined) ?? null;
+  // Subscription lines start on the Quote's own start date (today when the quote has none) — Salesforce pricing requires a StartDate.
+  const lineDefaults = { startDate: (typeof quoteRecord.StartDate === "string" && quoteRecord.StartDate) ? quoteRecord.StartDate : new Date().toISOString().slice(0, 10) };
   console.log(`[QUOTE PRICEBOOK]\nquoteId: ${quoteId}\nquotePricebook2Id: ${persistedQuotePricebookId ?? "null"}`);
   if (!persistedQuotePricebookId) {
     return fail({
@@ -304,6 +307,9 @@ export async function createQuoteLineItems(
   const flatItems = flattenForestWithParentIndex(draftRoots);
   const dependencyGraph = flatItems.map(i => ({ index: i.index, product: i.draft.product.name, parentIndex: i.parentIndex, depth: i.path.length - 1 }));
   logStep("Dependency Graph", "success", { draftRootCount: draftRoots.length }, dependencyGraph, `${flatItems.length} line item(s) flattened; ${flatItems.filter(i => i.parentIndex === null).length} root (parent) line(s), ${flatItems.filter(i => i.parentIndex !== null).length} child line(s).`);
+  // Proportional bundle components follow the bundle's quantity (else Salesforce's price refresh fails on a fractional multiplier).
+  const proportional = applyProportionalQuantities(flatItems, await readComponentRules(client, flatItems.map(i => i.draft.relatedComponentId ?? "").filter(Boolean)));
+  if (proportional.length) logStep("Bundle Component Quantities", "success", null, proportional, `${proportional.length} component line(s) scaled to their bundle's quantity (Proportional): ${proportional.map(c => `${c.product} ${c.from} → ${c.to}`).join(", ")}.`);
   // §TEMP DIAGNOSTIC (remove once Antivirus-class Billing Frequency
   // failures are confirmed resolved): the EXACT request payload this server
   // call received, per line, before any server-side re-resolution.
@@ -567,11 +573,22 @@ export async function createQuoteLineItems(
   }
   logStep("Resolve Billing Frequency", "success", null, billingFrequencyValidation, `Billing Frequency validated as already configured for every line that requires one (${Object.keys(billingFrequencyValidation).length} product(s)).`);
 
+  // Subscription term safety net: a term-based line that reached the server without one (any client path) gets the term Salesforce
+  // would use (product / selling model). Without it Salesforce can't price the quote — p15 2026-11-25 quote 00000030 END_DATE_MISSING.
+  for (const item of flatItems) {
+    if (item.draft.sellingModelType === "TermDefined" && item.draft.subscriptionTerm == null && item.draft.sellingModelId) {
+      const term = await resolveSubscriptionTerm(client, item.draft.productId, item.draft.sellingModelId).catch(() => null);
+      if (term?.value != null) item.draft.subscriptionTerm = term.value;
+    }
+  }
+
   // Resolve Attributes.
   logStep("Resolve Attributes", "start", { productIds: distinctProductIds }, null, "Re-fetching required product attributes.");
   const attributesByProduct = await resolveProductAttributesBatch(client, distinctProductIds);
   for (const item of flatItems) {
     const attrs = attributesByProduct.get(item.draft.productId) ?? [];
+    // Empty attributes take their default (incl. ones inherited from the product classification), so the line carries a value.
+    applyAttributeDefaults(item.draft.attributeValues, attrs);
     for (const attr of attrs) {
       if (attr.required && (item.draft.attributeValues[attr.attributeId] == null || item.draft.attributeValues[attr.attributeId] === "")) {
         return fail({
@@ -723,7 +740,7 @@ export async function createQuoteLineItems(
 
   // Build Payload + Validate Payload.
   logStep("Build Payload", "start", { itemCount: flatItems.length }, null, "Building the QuoteLineItem create payload for every line via buildQLIPayload() — the one and only serializer.");
-  const builtPayloads = flatItems.map(item => ({ item, payload: { ...qliExtraFields, ...buildQLIPayload(item, quoteId, qliSchema, null, null) } }));
+  const builtPayloads = flatItems.map(item => ({ item, payload: { ...qliExtraFields, ...buildQLIPayload(item, quoteId, qliSchema, null, null, lineDefaults) } }));
 
   // §Sales Price double-discount investigation (Phase 3): print, per line,
   // exactly what is about to be sent as the Sales Price input vs. the
@@ -929,7 +946,7 @@ export async function createQuoteLineItems(
 
   // Create Parent Lines + Create Child Lines (dependency-ordered passes).
   logStep("Create Parent Lines", "start", { rootCount: flatItems.filter(i => i.parentIndex === null).length }, null, "Creating line items in dependency order (parents first, then children).");
-  const creation = await createInDependencyOrderedPasses(client, flatItems, quoteId, qliSchema, s => steps.push(s), qliExtraFields);
+  const creation = await createInDependencyOrderedPasses(client, flatItems, quoteId, qliSchema, s => steps.push(s), qliExtraFields, lineDefaults);
   if (!creation.success) {
     const failedItem = creation.failedIndex != null ? flatItems[creation.failedIndex] : null;
     const failedSellingModel = failedItem ? sellingModels.get(failedItem.draft.productId) ?? null : null;
@@ -1065,6 +1082,8 @@ export async function createQuoteLineItems(
           [qliAttrSchema.quoteLineItemField.apiName]: qliId,
           [qliAttrSchema.attributeField.apiName]: attributeId,
           [qliAttrSchema.valueField.apiName]: value,
+          ...(qliAttrSchema.picklistValueField && picklistValueId(attributesByProduct.get(item.draft.productId) ?? [], attributeId, value)
+            ? { [qliAttrSchema.picklistValueField.apiName]: picklistValueId(attributesByProduct.get(item.draft.productId) ?? [], attributeId, value) } : {}),
         });
       }
     }
@@ -1142,33 +1161,15 @@ export async function createQuoteLineItems(
   // engine compute and persist the authoritative NetUnitPrice/NetTotalPrice
   // from that same field, exactly as a manual UI edit would.
   //
-  // Scoped strictly to requests that actually have a discounted, non-
-  // included line: a 0%-discount request (standalone or bundle) never
-  // reaches this block at all — the "Apply List Price" write above already
-  // produces the correct price for it, and it is left completely untouched
-  // (§Phase 6 regression protection).
+  // Previously scoped to discounted, bundle and price-impacting-attribute lines only; now every request is repriced
+  // (see below). Discounted lines are still counted for the log.
   const discountedLines = flatItems.filter(i => i.draft.discountPercent > 0 && !i.draft.pricingInclusion);
-  // §Bundle configuration validation: Salesforce's native "Refresh Prices"
-  // button validates a bundle's configuration as PART OF running its own
-  // Revenue Cloud pricing engine. A bundle created by this app but never
-  // actually processed by that engine (a 0%-discount bundle previously
-  // skipped straight to the local "Apply List Price" write above, which is a
-  // raw field write, not a Salesforce pricing run) reaches the user's later
-  // native Refresh Prices click having NEVER been priced by Salesforce at
-  // all — a leading, testable explanation for "We couldn't retrieve the
-  // product and price information... Ensure Product Discovery is set up
-  // correctly." Bundles are therefore always repriced via the SAME existing
-  // Instant Pricing call (never a new/invented pricing path), even at 0%
-  // discount. A plain NON-bundle 0%-discount line keeps its exact prior
-  // behavior — the existing regression protection for that case is
-  // unchanged.
-  const hasBundleForRepricing = flatItems.some(i => i.draft.isBundleParent || i.parentIndex !== null);
   let adjustmentDiscovery: Awaited<ReturnType<typeof resolveQuoteLineAdjustmentDiscovery>> | null = null;
-  if (discountedLines.length === 0 && !hasBundleForRepricing) {
-    logStep(
-      "Repricing", "info", { discountedLineCount: 0, hasBundleForRepricing }, { called: false },
-      "SKIPPED — no line in this request has a non-zero discount percentage and this request has no bundle structure; the List Price write above already produces the correct (undiscounted) price and Salesforce repricing is not needed.",
-    );
+  // Every new line is priced by Salesforce, not only discounted/bundle/attribute lines: tier, volume and formula pricing
+  // (and any other step of the quote's pricing procedure) apply to plain lines too, and only a Salesforce pricing run
+  // applies them. The List Price write above stays as the fallback if that run fails.
+  if (creation.idByIndex.size === 0) {
+    logStep("Repricing", "info", { createdCount: 0 }, { called: false }, "SKIPPED — no line was created.");
   } else {
     // §Phase 2 — diagnostic-only discovery of a possible DISTINCT Revenue
     // Cloud manual-adjustment object, purely to report evidence (never used
@@ -1199,6 +1200,10 @@ export async function createQuoteLineItems(
         ? `Salesforce repriced ${repricing.lines.length} line(s). The subsequent "Verification" re-query below will reflect whatever Salesforce's engine actually persisted.`
         : `Repricing did not succeed: ${repricing.message ?? "unknown reason"}. Discounted line(s) keep the local List-Price-fallback estimate written above — NOT confirmed to match Salesforce's own Calculation Details.`,
     );
+    if (repricing.saved) {
+      logStep("Save Prices on Quote", repricing.saved.ok ? "success" : "error", { quoteId }, repricing.saved,
+        `${repricing.saved.message}${repricing.saved.refreshedPricingData ? ` Pricing data refreshed first: ${repricing.saved.refreshedPricingData}.` : ""}`);
+    }
   }
 
   // Verification.

@@ -39,7 +39,7 @@ export interface ParsedRCAData {
   attributes: ParsedAttribute[];
 }
 
-export type AttributeDataTypeKind = "Picklist" | "Checkbox" | "Text" | "Number" | "Decimal" | "Currency" | "Date" | "DateTime" | "Unknown";
+export type AttributeDataTypeKind = "Picklist" | "Checkbox" | "Text" | "Number" | "Decimal" | "Currency" | "Percent" | "Date" | "DateTime" | "Unknown";
 
 /**
  * Client-side (validation-only) classification of the raw Data Type cell —
@@ -60,6 +60,7 @@ export function classifyDataType(raw: string): AttributeDataTypeKind {
   if (["number", "num", "integer", "int", "float"].includes(v)) return "Number";
   if (v === "decimal") return "Decimal";
   if (["currency", "curr"].includes(v)) return "Currency";
+  if (["percent", "percentage", "pct"].includes(v)) return "Percent";
   if (v === "date") return "Date";
   if (["datetime", "date time"].includes(v)) return "DateTime";
   return "Unknown";
@@ -206,7 +207,7 @@ export async function validateAttributeImportRows(
 
       if (!input.attributeName) rowIssues.push({ level: "error", message: `Row ${rowIndex + 1}: Attribute Name is required.` });
       if (!input.dataType) rowIssues.push({ level: "error", message: `Row ${rowIndex + 1}: Data Type is required.` });
-      else if (dataTypeKind === "Unknown") rowIssues.push({ level: "error", message: `Row ${rowIndex + 1}: "${input.dataType}" is not a supported Data Type. Use Picklist, Checkbox, Text, Number, Decimal, Currency, or Date.` });
+      else if (dataTypeKind === "Unknown") rowIssues.push({ level: "error", message: `Row ${rowIndex + 1}: "${input.dataType}" is not a supported Data Type. Use Picklist, Checkbox, Text, Number, Decimal, Currency, Percent, Date, or DateTime.` });
 
       if (dataTypeKind === "Picklist" && parsedValues.length === 0) {
         rowIssues.push({ level: "error", message: `Row ${rowIndex + 1}: "${input.attributeName}" attribute for "${productName}" is Picklist but no Values were provided.` });
@@ -238,7 +239,8 @@ export async function validateAttributeImportRows(
       description: `Attributes imported for ${productName}`,
       isActive: true,
       unitOfMeasure: "Each",
-      sellingModel: "One Time",
+      // Attributes are imported onto an EXISTING product: never add a selling model or price to it.
+      sellingModel: "",
       classificationName: `${productName} Attributes`,
       categoryName: `${productName} Specifications`,
       attributes: creatableRows.map(r => {

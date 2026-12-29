@@ -1,21 +1,25 @@
 "use client";
 
 import { useEffect, useState, type ReactNode } from "react";
-import { AnimatePresence } from "framer-motion";
 import { Ic } from "@/components/data/dashboardShell";
+import BillingDocCards from "@/components/data/billing/BillingDocCards";
 import { tokens, inputStyle, PrimaryButton, GhostButton, PageShell, FooterBar, Spinner, ErrorPanel, CodeBlock } from "@/components/data/quotes/shared";
+import {
+  RecordFormShell, RecordFormHeader, RecordFormBody, RecordFormFooter, RecordAiPrompt, RecordNotice, JsonPreviewSection,
+  RecordPrimaryButton, recordFormColors,
+} from "@/components/forms/RecordForm";
 import ReferenceLookup from "@/components/data/shared/ReferenceLookup";
 import { BILLING_SEARCH_ENDPOINT } from "@/components/data/billing/BillingFieldInput";
-import { Panel, StatusPill, Modal, Row, LoadingRow, StatTile, useBillingData } from "@/components/data/billing/billingUi";
+import { Panel, StatusPill, Row, LoadingRow, StatTile, useBillingData } from "@/components/data/billing/billingUi";
 import { useSalesforceSuccess } from "@/components/notifications/SalesforceSuccessContext";
 import { quoteApiGet, quoteApiPost, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
 import { toBillingErrorPanel } from "@/lib/billing/client";
 import type { PaymentAiResult, PaymentDetail, PaymentInvoice, PaymentListResponse, PaymentModel, PaymentPreview } from "@/lib/billing/server/payments";
 import { WarningsDisclosure } from "@/components/ui/Disclosure";
-import PromptGuide from "@/components/ai/PromptGuide";
 import { billingPromptGuides } from "@/lib/ai/promptGuides/billing";
+import { RecordPreviewScreen, RecordSuccessScreen } from "@/components/forms/RecordReview";
 
-export type PaymentsView = { mode: "dashboard" } | { mode: "record"; invoiceId?: string | null } | { mode: "settle"; invoiceId?: string | null; paymentId?: string | null } | { mode: "detail"; id: string };
+export type PaymentsView = { mode: "dashboard" } | { mode: "history" } | { mode: "record"; invoiceId?: string | null } | { mode: "settle"; invoiceId?: string | null; paymentId?: string | null } | { mode: "detail"; id: string };
 
 interface Nav {
   onNavigate: (view: PaymentsView) => void;
@@ -58,7 +62,8 @@ function PermissionNote({ isDark, model }: { isDark: boolean; model: PaymentMode
 
 /* ───────────────────────── Dashboard + history ───────────────────────── */
 
-function PaymentsDashboard({ isDark, nav }: { isDark: boolean; nav: Nav }) {
+/** Payments dashboard ("cards": stats + Settle / Record / History cards) and Payment History ("history": the full list). */
+function PaymentsDashboard({ isDark, nav, section }: { isDark: boolean; nav: Nav; section: "cards" | "history" }) {
   const t = tokens(isDark);
   const model = useBillingData<PaymentModel>("Discover payment model", "/api/billing/payments/model");
   const [search, setSearch] = useState("");
@@ -82,23 +87,21 @@ function PaymentsDashboard({ isDark, nav }: { isDark: boolean; nav: Nav }) {
 
   const footer = (
     <FooterBar isDark={isDark}>
+      {section === "history" ? <GhostButton label="Back to Payments" icon="arrow-left" isDark={isDark} onClick={() => nav.onNavigate({ mode: "dashboard" })} /> : <span />}
       <GhostButton label="Refresh" icon="refresh" isDark={isDark} onClick={() => { list.reload(); model.reload(); }} />
-      <div style={{ display: "flex", gap: 8 }}>
-        <GhostButton label="Record Payment" icon="plus" isDark={isDark} disabled={!m?.available} onClick={() => nav.onNavigate({ mode: "record" })} />
-        <PrimaryButton label="Settle Payment" icon="check-circle" isDark={isDark} disabled={!m} onClick={() => nav.onNavigate({ mode: "settle" })} />
-      </div>
     </FooterBar>
   );
+  const settleOff = m && !m.capabilities.find(c => c.id === "settle")?.available;
 
   return (
     <PageShell footer={footer}>
       <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
         <div>
-          <div style={{ fontSize: 16, fontWeight: 800, color: t.heading, letterSpacing: "-0.02em" }}>Payments</div>
-          <div style={{ fontSize: 11.5, color: t.dim }}>Salesforce Payment records and their applications to invoices — read live from the connected org.</div>
+          <div style={{ fontSize: 16, fontWeight: 800, color: t.heading, letterSpacing: "-0.02em" }}>{section === "history" ? "Payment History" : "Payments"}</div>
+          <div style={{ fontSize: 11.5, color: t.dim }}>{section === "history" ? "Every Salesforce Payment with its invoice applications — search, filter, sort and open one." : "Settle or record payments against invoices, and see every payment in the org — read live from Salesforce."}</div>
         </div>
         {model.error && <ErrorPanel isDark={isDark} error={model.error} />}
-        {data && (
+        {section === "cards" && data && (
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <StatTile isDark={isDark} label={filtered ? "Payments (filtered)" : "Total Payments"} value={String(data.stats.count)} />
             {(data.statusValues.length ? data.statusValues : data.stats.byStatus.map(s => s.status)).map(st => <StatTile key={st} isDark={isDark} label={st} value={String(data.stats.byStatus.find(s => s.status === st)?.count ?? 0)} color={statusColor(st)} />)}
@@ -107,21 +110,17 @@ function PaymentsDashboard({ isDark, nav }: { isDark: boolean; nav: Nav }) {
             {data.stats.unapplied !== null && <StatTile isDark={isDark} label="Unapplied Amount" value={money(data.stats.unapplied, data.currency)} color={t.warn} />}
           </div>
         )}
-        {m && <PermissionNote isDark={isDark} model={m} />}
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 10 }}>
-          <button type="button" onClick={() => nav.onNavigate({ mode: "settle" })} disabled={!m} style={{ textAlign: "left", padding: 14, borderRadius: 14, border: `1px solid ${t.accent}55`, background: `${t.accent}0d`, cursor: "pointer", color: t.body }}>
-            <div style={{ fontSize: 13.5, fontWeight: 800, color: t.heading, display: "flex", gap: 6, alignItems: "center" }}><Ic n="check-circle" s={15} /> Settle Payment</div>
-            <div style={{ fontSize: 12, marginTop: 4 }}>Guided: pick an eligible invoice, allocate the amount across its lines, create the payment and apply it in Salesforce.</div>
-            {m && !m.capabilities.find(c => c.id === "settle")?.available && <div style={{ fontSize: 11.5, marginTop: 6, color: t.warn, fontWeight: 600 }}>⚠ Payment settlement is not currently enabled for this Salesforce user.</div>}
-          </button>
-          <button type="button" onClick={() => nav.onNavigate({ mode: "record" })} disabled={!m?.available} style={{ textAlign: "left", padding: 14, borderRadius: 14, border: `1px solid ${t.border}`, background: t.surface, cursor: m?.available ? "pointer" : "not-allowed", color: t.body, opacity: m?.available ? 1 : 0.6 }}>
-            <div style={{ fontSize: 13.5, fontWeight: 800, color: t.heading, display: "flex", gap: 6, alignItems: "center" }}><Ic n="plus" s={15} /> Record Payment</div>
-            <div style={{ fontSize: 12, marginTop: 4 }}>Record a Salesforce Payment received against an invoice.</div>
-          </button>
-        </div>
-        {m && <Panel isDark={isDark} title="Org capabilities" icon="database"><Capabilities isDark={isDark} model={m} /></Panel>}
+        {section === "cards" && m && <PermissionNote isDark={isDark} model={m} />}
+        {section === "cards" && (
+          <BillingDocCards isDark={isDark} onLaunch={id => nav.onNavigate(id === "settle" ? { mode: "settle" } : id === "record" ? { mode: "record" } : { mode: "history" })} cards={[
+            { id: "settle", title: "Settle Payment", desc: settleOff ? "Payment settlement is not currently enabled for this Salesforce user." : "Guided: pick an eligible invoice, allocate the amount across its lines, create the payment and apply it in Salesforce.", icon: "check-circle", accent: "#00D4FF", workflow: m ? "settle" : undefined, badge: settleOff ? "Not enabled" : undefined },
+            { id: "record", title: "Record Payment", desc: "Record a Salesforce Payment received against an invoice (AI prompt or form).", icon: "plus", accent: "#3AABFF", workflow: m?.available ? "record" : undefined, badge: m && !m.available ? "Not available" : undefined },
+            { id: "history", title: "Payment History", desc: "Every payment in the org with its invoice applications — search, filter by status, account or date, and open one.", icon: "list", accent: "#7C83FF", workflow: "history", badge: data ? String(data.stats.count) : undefined },
+          ]} />
+        )}
+        {section === "cards" && m && <Panel isDark={isDark} title="Org capabilities" icon="database"><Capabilities isDark={isDark} model={m} /></Panel>}
 
-        <Panel isDark={isDark} title="Payment History" icon="list" right={list.loading ? <Spinner isDark={isDark} size={13} /> : null}>
+        {section === "history" && <Panel isDark={isDark} title="Payment History" icon="list" right={list.loading ? <Spinner isDark={isDark} size={13} /> : null}>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 8, marginBottom: 12 }}>
             <input value={search} onChange={e => { setSearch(e.target.value); setPage(1); }} placeholder="Search payment number or account…" style={{ ...inputStyle(t), fontSize: 12.5 }} />
             <select value={status} onChange={e => { setStatus(e.target.value); setPage(1); }} style={{ ...inputStyle(t), fontSize: 12.5 }}>
@@ -175,7 +174,7 @@ function PaymentsDashboard({ isDark, nav }: { isDark: boolean; nav: Nav }) {
               </div>
             </div>
           )}
-        </Panel>
+        </Panel>}
       </div>
     </PageShell>
   );
@@ -297,12 +296,21 @@ function RecordPayment({ isDark, nav, initialInvoiceId }: { isDark: boolean; nav
   if (done) {
     const p = done.payment.payment;
     return (
-      <PageShell>
-        <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
-          <div style={{ borderRadius: 16, padding: 18, border: "1px solid rgba(0,200,117,0.35)", background: "rgba(0,200,117,0.06)" }}>
-            <div style={{ fontSize: 16, fontWeight: 800, color: t.heading }}>✓ {done.duplicate ? "Payment already exists / has already been applied" : "Payment recorded in Salesforce"}</div>
-            <div style={{ fontSize: 12, color: t.dim }}>{done.message} Values below were re-read from Salesforce.</div>
-          </div>
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Payment"
+        title={done.duplicate ? "Payment Already Recorded" : "Payment Recorded"}
+        recordId={p.id}
+        recordName={p.number}
+        salesforceUrl={p.salesforceUrl}
+        message={<>{done.duplicate ? "Payment already exists / has already been applied. " : ""}{done.message} Values below were re-read from Salesforce.</>}
+        onReturn={() => nav.onNavigate({ mode: "dashboard" })}
+        returnLabel="Back to Payments"
+        extraActions={<>
+          <GhostButton label="View Payment" icon="eye" isDark={isDark} onClick={() => nav.onNavigate({ mode: "detail", id: p.id })} />
+          <GhostButton label="View Invoice" icon="file-text" isDark={isDark} onClick={() => nav.onOpenInvoice(done.invoice.id)} />
+        </>}
+      >
           <Panel isDark={isDark} title="Result" icon="credit-card">
             <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
               <Row isDark={isDark} label="Payment">{p.number} <StatusPill status={p.status} isDark={isDark} /></Row>
@@ -315,59 +323,106 @@ function RecordPayment({ isDark, nav, initialInvoiceId }: { isDark: boolean; nav
               <Row isDark={isDark} label="Applications">{done.payment.applications.map(a => `${a.number} ${a.type} ${a.amount}${a.invoiceLine ? ` (${a.invoiceLine.name})` : ""}`).join(" · ") || "—"}</Row>
             </div>
           </Panel>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <PrimaryButton label="View Payment" icon="eye" isDark={isDark} onClick={() => nav.onNavigate({ mode: "detail", id: p.id })} />
-            <GhostButton label="View Invoice" icon="file-text" isDark={isDark} onClick={() => nav.onOpenInvoice(done.invoice.id)} />
-            <GhostButton label="Payments" icon="list" isDark={isDark} onClick={() => nav.onNavigate({ mode: "dashboard" })} />
-          </div>
-        </div>
-      </PageShell>
+      </RecordSuccessScreen>
     );
   }
 
   const pv = preview?.data;
+
+  /* ── Preview Record (Review Payment) ── */
+  if (pv && preview) {
+    const cur = pv.preview?.currency ?? invoice?.currency;
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Payment"
+        recordName={`${money(pv.preview?.amount ?? Number(amountValue), cur)} → ${pv.invoice.number}`}
+        icon="credit-card"
+        fields={pv.preview ? [
+          { label: "Invoice", value: pv.invoice.number },
+          { label: "Account", value: pv.preview.account?.name ?? "—" },
+          { label: "Invoice Amount", value: money(pv.invoice.total, cur) },
+          { label: "Outstanding", value: money(pv.preview.balanceBefore, cur) },
+          { label: "Payment", value: `${money(pv.preview.amount, cur)}${pv.preview.partial ? " (partial)" : ""}` },
+          { label: "Payment Date", value: pv.preview.paymentDate },
+          { label: "Status / Type", value: `${pv.preview.status} · ${pv.preview.type} · ${pv.preview.processingMode}` },
+          { label: "Payment Method", value: pv.preview.paymentMethod?.name ?? "None" },
+          { label: "Applied", value: pv.preview.allocation.map(a => `${a.label} ${money(a.amount)}`).join(" · ") || "—", span: 2 },
+          { label: "After: Invoice Balance", value: <span style={{ color: "#00C875" }}>{money(pv.preview.balanceAfter, cur)}</span> },
+          ...(comments ? [{ label: "Comments", value: comments }] : []),
+        ] : [{ label: "Invoice", value: pv.invoice.number }]}
+        checks={[
+          ...(m && !m.available ? [{ ok: false, text: "Confirming is disabled: payments can't be applied for your user in this org." }] : []),
+          ...(pv.valid ? [{ ok: true, text: "Payment validated against the invoice in Salesforce." }] : []),
+          { ok: true, icon: "info", text: "Nothing is written until you confirm. On confirm the server re-reads the invoice; if it changed, nothing is recorded." },
+        ]}
+        checksTitle="PRE-SAVE CHECKS"
+        saving={busy === "confirm"}
+        savingLabel="Recording…"
+        createLabel="Confirm & Record Payment"
+        disabled={!pv.valid || !m?.available || (!!busy && busy !== "confirm") || (pv.similar.length > 0 && !allowSimilar)}
+        error={error ? <><strong>{error.title}:</strong> {error.message}</> : undefined}
+        onBack={() => { setPreview(null); setError(null); }}
+        onCancel={() => nav.onNavigate({ mode: "dashboard" })}
+        onCreate={() => { void confirm(); }}
+      >
+        {pv.similar.length > 0 && (
+          <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12.5, color: t.warn }}>
+            <input type="checkbox" checked={allowSimilar} onChange={e => setAllowSimilar(e.target.checked)} /> This is a separate payment, not a duplicate.
+          </label>
+        )}
+        {error && <ErrorPanel isDark={isDark} error={error} />}
+        {pv.errors.map((e, i) => <div key={i} style={{ color: t.error, fontWeight: 600 }}>✗ {e}</div>)}
+        <WarningsDisclosure isDark={isDark} warnings={pv.warnings} />
+      </RecordPreviewScreen>
+    );
+  }
   const footer = (
-    <FooterBar isDark={isDark}>
-      <GhostButton label="Cancel" icon="x" isDark={isDark} onClick={() => nav.onNavigate({ mode: "dashboard" })} />
-      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-        {busy && <Spinner isDark={isDark} size={13} />}
-        <PrimaryButton label={busy === "review" ? "Validating…" : "Review Payment"} icon="check-circle" isDark={isDark} disabled={!invoice || !m || !!busy || !amountValue} onClick={review} />
-      </div>
-    </FooterBar>
+    <RecordFormFooter isDark={isDark} onCancel={() => nav.onNavigate({ mode: "dashboard" })} note={busy && busy !== "review" ? <Spinner isDark={isDark} size={13} /> : undefined}>
+      <RecordPrimaryButton isDark={isDark} label="Review Payment" busyLabel="Validating…" busy={busy === "review"} icon="check-circle" disabled={!invoice || !m || !!busy || !amountValue} onClick={review} />
+    </RecordFormFooter>
+  );
+  const header = (
+    <RecordFormHeader
+      isDark={isDark}
+      icon={<Ic n="credit-card" s={12} />}
+      title="Record Payment"
+      subtitle="Creates a Salesforce Payment and applies it to the invoice (applyPayment). The invoice is re-read and re-validated on the server before anything is written."
+      onCancel={() => nav.onNavigate({ mode: "dashboard" })}
+      progress={{ filled: [invoice, amountValue, date, statusValue, typeValue].filter(Boolean).length, total: 5 }}
+    />
   );
 
   return (
-    <PageShell footer={footer}>
-      <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
-        <div>
-          <div style={{ fontSize: 16, fontWeight: 800, color: t.heading }}>Record Payment</div>
-          <div style={{ fontSize: 11.5, color: t.dim }}>Creates a Salesforce Payment and applies it to the invoice (applyPayment). The invoice is re-read and re-validated on the server before anything is written.</div>
-        </div>
+    <RecordFormShell header={header} footer={footer}>
+      <RecordFormBody>
         {model.error && <ErrorPanel isDark={isDark} error={model.error} />}
         {m && <PermissionNote isDark={isDark} model={m} />}
 
         {/* AI (optional) */}
-        <div style={{ borderRadius: 16, padding: 16, border: `1px solid ${t.accent}45`, background: isDark ? "linear-gradient(135deg, rgba(0,212,255,0.08), rgba(30,144,255,0.04))" : "linear-gradient(135deg, rgba(0,152,204,0.07), rgba(9,104,211,0.03))" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, fontWeight: 800, color: t.heading }}>
-            <span style={{ color: t.accent, display: "inline-flex" }}><Ic n="sparkles" s={15} /></span> Describe the payment
-            <span style={{ fontSize: 10.5, fontWeight: 700, color: t.dim, border: `1px solid ${t.border}`, borderRadius: 999, padding: "1px 8px" }}>OPTIONAL</span>
-          </div>
-          <div style={{ fontSize: 12, color: t.dim, margin: "4px 0 10px" }}>The AI only fills this form — the invoice is looked up by its number in Salesforce, and nothing is recorded until you review and confirm.</div>
-          <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
-            <textarea value={prompt} onChange={e => setPrompt(e.target.value)} rows={2} placeholder='e.g. "Record a payment of 39.97 against the posted invoice DOC-000000001."' style={{ ...inputStyle(t), flex: "1 1 380px", resize: "vertical", fontSize: 13.5 }} />
-            <PrimaryButton label={busy === "ai" ? "Analyzing…" : "Analyze & Fill"} icon="sparkles" isDark={isDark} disabled={!prompt.trim() || !!busy} onClick={analyze} />
-          </div>
+        <RecordAiPrompt
+          isDark={isDark}
+          subject="payment"
+          prompt={prompt}
+          onPromptChange={setPrompt}
+          onGenerate={() => { if (!busy) void analyze(); }}
+          generating={busy === "ai"}
+          generateLabel="Analyze & Fill"
+          rows={2}
+          placeholder='e.g. "Record a payment of 39.97 against the posted invoice DOC-000000001."'
+          guide={billingPromptGuides.recordPayment}
+          status={<span style={{ fontSize: 10.5, color: t.dim }}>The AI only fills this form — nothing is recorded until you review and confirm.</span>}
+        >
           {ai && (
-            <div style={{ marginTop: 10, fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
+            <div style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
               <span style={{ color: ai.invoice ? "#00C875" : t.error, fontWeight: 700 }}>{ai.invoice ? `✓ Invoice ${ai.invoice.number} found in Salesforce` : `✗ ${ai.invoiceMessage}`}</span>
               <WarningsDisclosure isDark={isDark} warnings={ai.warnings} />
             </div>
           )}
-          <div style={{ marginTop: 10 }}><PromptGuide isDark={isDark} config={billingPromptGuides.recordPayment} onUseExample={setPrompt} /></div>
-        </div>
+        </RecordAiPrompt>
 
         {error && <ErrorPanel isDark={isDark} error={error} />}
-        {notice && <div style={{ fontSize: 12.5, color: t.warn, fontWeight: 600, padding: "8px 12px", borderRadius: 10, border: `1px solid ${t.warn}55`, background: `${t.warn}0c` }}>⚠ {notice}</div>}
+        {notice && <RecordNotice isDark={isDark} tone="warn">{notice}</RecordNotice>}
 
         <Panel isDark={isDark} title="Invoice" icon="file-text" right={invoice ? <div style={{ display: "flex", gap: 6 }}><GhostButton label="Refresh" icon="refresh" isDark={isDark} onClick={refreshInvoice} /><GhostButton label="Change" icon="edit" isDark={isDark} onClick={() => choose(null)} /></div> : null}>
           {initialInvoiceId && prefill.loading && picked === undefined && <LoadingRow isDark={isDark} label="Loading the invoice from Salesforce…" />}
@@ -414,44 +469,27 @@ function RecordPayment({ isDark, nav, initialInvoiceId }: { isDark: boolean; nav
             </div>
           </Panel>
         )}
-      </div>
 
-      <AnimatePresence>
-        {pv && preview && (
-          <Modal isDark={isDark} title="Payment Preview" tone={pv.valid ? "accent" : "warn"} actions={<>
-            <GhostButton label="Back to form" isDark={isDark} onClick={() => setPreview(null)} />
-            <PrimaryButton label={busy === "confirm" ? "Recording…" : "Confirm & Record Payment"} icon="check" isDark={isDark} disabled={!pv.valid || !m?.available || !!busy || (pv.similar.length > 0 && !allowSimilar)} onClick={confirm} />
-          </>}>
-            {pv.preview && <>
-              <Row isDark={isDark} label="Invoice">{pv.invoice.number}</Row>
-              <Row isDark={isDark} label="Account">{pv.preview.account?.name ?? "—"}</Row>
-              <Row isDark={isDark} label="Invoice Amount">{money(pv.invoice.total, pv.preview.currency)}</Row>
-              <Row isDark={isDark} label="Outstanding">{money(pv.preview.balanceBefore, pv.preview.currency)}</Row>
-              <Row isDark={isDark} label="Payment">{money(pv.preview.amount, pv.preview.currency)}{pv.preview.partial ? " (partial)" : ""}</Row>
-              <Row isDark={isDark} label="Applied">{pv.preview.allocation.map(a => `${a.label} ${money(a.amount)}`).join(" · ") || "—"}</Row>
-              <Row isDark={isDark} label="Payment Date">{pv.preview.paymentDate}</Row>
-              <Row isDark={isDark} label="Status / Type">{pv.preview.status} · {pv.preview.type} · {pv.preview.processingMode}</Row>
-              <Row isDark={isDark} label="Payment Method">{pv.preview.paymentMethod?.name ?? "None"}</Row>
-              <Row isDark={isDark} label="After: Invoice Balance"><span style={{ color: "#00C875" }}>{money(pv.preview.balanceAfter, pv.preview.currency)}</span></Row>
-            </>}
-            {pv.errors.map((e, i) => <div key={i} style={{ color: t.error, fontWeight: 600 }}>✗ {e}</div>)}
-            <WarningsDisclosure isDark={isDark} warnings={pv.warnings} />
-            {pv.similar.length > 0 && (
-              <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12.5, color: t.warn }}>
-                <input type="checkbox" checked={allowSimilar} onChange={e => setAllowSimilar(e.target.checked)} /> This is a separate payment, not a duplicate.
-              </label>
-            )}
-            {m && !m.available && <div style={{ color: t.warn, fontWeight: 600 }}>⚠ Confirming is disabled: payments can&apos;t be applied for your user in this org (see the notice above).</div>}
-            <div style={{ fontSize: 11.5, color: t.dim }}>Nothing is written until you confirm. On confirm the server re-reads the invoice; if it changed, nothing is recorded.</div>
-          </Modal>
-        )}
-      </AnimatePresence>
-    </PageShell>
+        {/* ── JSON Preview — the request Confirm & Record Payment sends (hidden by default) ── */}
+        <JsonPreviewSection
+          isDark={isDark}
+          data={{ request: "POST /api/billing/payments", body: { ...body(), invoiceToken: preview?.data.invoice.token ?? "(set by Review Payment)", idempotencyKey: preview?.key ?? "(set by Review Payment)", allowSimilar } }}
+          description={<>Review Payment first sends the same fields to <code>POST /api/billing/payments/validate</code>; the invoice token and idempotency key come from that review.</>}
+        />
+      </RecordFormBody>
+    </RecordFormShell>
   );
 }
 
 export function Field({ t, label, children }: { t: ReturnType<typeof tokens>; label: string; children: ReactNode }) {
-  return <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, fontWeight: 700, color: t.dim }}>{label}{children}</label>;
+  const c = recordFormColors(t.dark);
+  const required = label.endsWith(" *");
+  return (
+    <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 11, fontWeight: 500, color: c.label }}>
+      <span>{required ? label.slice(0, -2) : label}{required && <span style={{ color: c.required, marginLeft: 3 }}>*</span>}</span>
+      {children}
+    </label>
+  );
 }
 
 /* ───────────────────────── Payment details ───────────────────────── */
@@ -699,13 +737,21 @@ function SettlePayment({ isDark, nav, initialInvoiceId, paymentId }: { isDark: b
     const confirmed = appliedHere.length > 0;
     const full = confirmed && (inv.balance ?? 0) <= 0;
     return (
-      <PageShell>
-        <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
-          <Stepper isDark={isDark} current={5} />
-          <div style={{ borderRadius: 16, padding: 18, border: `1px solid ${confirmed ? "rgba(0,200,117,0.35)" : t.warn + "55"}`, background: confirmed ? "rgba(0,200,117,0.06)" : `${t.warn}0c` }}>
-            <div style={{ fontSize: 16, fontWeight: 800, color: t.heading }}>{!confirmed ? "⚠ Salesforce returned no payment application for this invoice" : full ? "Payment Settled Successfully ✓" : "Payment Partially Applied"}</div>
-            <div style={{ fontSize: 12, color: t.dim }}>{done.message} Everything below was re-read from Salesforce after the payment was applied.</div>
-          </div>
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Payment"
+        title={!confirmed ? "Payment Recorded — No Application Returned" : full ? "Payment Settled" : "Payment Partially Applied"}
+        recordId={p.id}
+        recordName={p.number}
+        salesforceUrl={p.salesforceUrl}
+        message={<>{!confirmed ? "Salesforce returned no payment application for this invoice. " : ""}{done.message} Everything below was re-read from Salesforce after the payment was applied.</>}
+        onReturn={() => nav.onNavigate({ mode: "dashboard" })}
+        returnLabel="Back to Payments"
+        extraActions={<>
+          <GhostButton label="View Payment" icon="eye" isDark={isDark} onClick={() => nav.onNavigate({ mode: "detail", id: p.id })} />
+          <GhostButton label="View Invoice" icon="file-text" isDark={isDark} onClick={() => nav.onOpenInvoice(inv.id)} />
+        </>}
+      >
           <Panel isDark={isDark} title="Settlement result" icon="credit-card">
             <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
               <Row isDark={isDark} label="Payment">{p.number} <StatusPill status={p.status} isDark={isDark} /></Row>
@@ -719,62 +765,108 @@ function SettlePayment({ isDark, nav, initialInvoiceId, paymentId }: { isDark: b
               <Row isDark={isDark} label="Payment → Application → Invoice Line">{appliedHere.map(a => `${a.number} → ${a.invoiceLine?.name ?? inv.number} ${money(a.amount)}`).join(" · ") || "—"}</Row>
             </div>
           </Panel>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <PrimaryButton label="View Payment" icon="eye" isDark={isDark} onClick={() => nav.onNavigate({ mode: "detail", id: p.id })} />
-            <GhostButton label="View Invoice" icon="file-text" isDark={isDark} onClick={() => nav.onOpenInvoice(inv.id)} />
-            <GhostButton label="Back to Payments" icon="list" isDark={isDark} onClick={() => nav.onNavigate({ mode: "dashboard" })} />
-          </div>
-        </div>
-      </PageShell>
+      </RecordSuccessScreen>
     );
   }
 
   const pv = preview?.data;
+
+  /* ── Preview Record (Review Settlement) ── */
+  if (pv && preview) {
+    const cur = pv.preview?.currency ?? invoice?.currency;
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel={pay ? "Payment Settlement" : "Payment"}
+        recordName={`${money(pv.preview?.amount ?? amountNum, cur)} → ${pv.invoice.number}`}
+        icon="credit-card"
+        fields={pv.preview ? [
+          { label: "Invoice", value: pv.invoice.number },
+          { label: "Account", value: pv.preview.account?.name ?? "—" },
+          { label: "Current Balance", value: money(pv.preview.balanceBefore, cur) },
+          { label: pay ? `Apply from ${pay.number}` : "Payment", value: `${money(pv.preview.amount, cur)}${pv.preview.partial ? " (partial)" : ""}` },
+          ...(!pay ? [{ label: "Type / Processing Mode / Date", value: `${pv.preview.status} · ${pv.preview.type} · ${pv.preview.processingMode} · ${pv.preview.paymentDate}${pv.preview.paymentMethod ? ` · ${pv.preview.paymentMethod.name}` : ""}`, span: 2 as const }] : []),
+          { label: "Allocation", value: pv.preview.allocation.map(a => `${a.label}: ${money(a.amount)}`).join(" · ") || "—", span: 2 },
+          { label: "Expected Remaining Balance", value: <span style={{ color: "#00C875" }}>{money(pv.preview.balanceAfter, cur)}</span> },
+          { label: "Expected Payment Applied", value: money(pv.preview.applied, cur) },
+        ] : [{ label: "Invoice", value: pv.invoice.number }]}
+        checks={[
+          ...pv.checks.filter(c => !isPermissionCheck(c)).map(c => ({ ok: c.status !== "failed", text: c.detail ?? c.id })),
+          ...(blockedByPermission ? [{ ok: false, icon: "lock", text: "Payment settlement is unavailable for your Salesforce user." }] : []),
+          { ok: true, icon: "info", text: "“Expected” values are a preview. After confirming, the server re-reads the invoice, lines and your permissions, applies the payment in Salesforce, then shows Salesforce's actual values." },
+        ]}
+        checksTitle="PRE-SAVE CHECKS"
+        saving={busy === "confirm"}
+        savingLabel="Settling…"
+        createLabel="Confirm & Settle Payment"
+        disabled={!canConfirm && busy !== "confirm"}
+        error={error ? <><strong>{error.title}:</strong> {error.message}</> : undefined}
+        onBack={() => { setPreview(null); setError(null); }}
+        onCancel={() => nav.onNavigate({ mode: "dashboard" })}
+        onCreate={() => { void confirm(); }}
+      >
+        {blockedByPermission && <SettlementUnavailable isDark={isDark} compact />}
+        {blockedByPermission && (
+          <div>
+            <button type="button" onClick={() => setShowTech(v => !v)} style={{ background: "none", border: "none", padding: 0, color: t.dim, fontSize: 11, cursor: "pointer", textDecoration: "underline" }}>{showTech ? "Hide technical details" : "Technical details"}</button>
+            {showTech && <div style={{ marginTop: 6 }}><CodeBlock open isDark={isDark} data={{ capabilityCheck: m?.applicationProbe ?? null, failedChecks: pv.checks.filter(isPermissionCheck) }} /></div>}
+          </div>
+        )}
+        {error && <ErrorPanel isDark={isDark} error={error} />}
+        <WarningsDisclosure isDark={isDark} warnings={pv.warnings} />
+      </RecordPreviewScreen>
+    );
+  }
   const footer = (
-    <FooterBar isDark={isDark}>
-      <GhostButton label="Cancel" icon="x" isDark={isDark} onClick={() => nav.onNavigate({ mode: "dashboard" })} />
-      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-        {busy && <Spinner isDark={isDark} size={13} />}
-        <PrimaryButton label={busy === "review" ? "Validating…" : "Review Settlement"} icon="check-circle" isDark={isDark} disabled={!invoice || !m || !!busy || !amountOk || allocMismatch} onClick={review} />
-      </div>
-    </FooterBar>
+    <RecordFormFooter isDark={isDark} onCancel={() => nav.onNavigate({ mode: "dashboard" })} note={busy && busy !== "review" ? <Spinner isDark={isDark} size={13} /> : undefined}>
+      <RecordPrimaryButton isDark={isDark} label="Review Settlement" busyLabel="Validating…" busy={busy === "review"} icon="check-circle" disabled={!invoice || !m || !!busy || !amountOk || allocMismatch} onClick={review} />
+    </RecordFormFooter>
+  );
+  const header = (
+    <RecordFormHeader
+      isDark={isDark}
+      icon={<Ic n="credit-card" s={12} />}
+      title="Settle Payment"
+      subtitle={<>{pay ? `Applies the unapplied balance of ${pay.number} to an invoice's lines.` : "Creates a Salesforce Payment and applies it to the invoice's lines (applyPayment → PaymentLineInvoiceLine)."} Nothing is written until you confirm.</>}
+      onCancel={() => nav.onNavigate({ mode: "dashboard" })}
+      steps={SETTLE_STEPS.map((label, i) => ({ id: String(i), label }))}
+      activeStep={String(Math.min(step, SETTLE_STEPS.length - 1))}
+    />
   );
 
   return (
-    <PageShell footer={footer}>
-      <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
-        <div>
-          <div style={{ fontSize: 16, fontWeight: 800, color: t.heading }}>Settle Payment</div>
-          <div style={{ fontSize: 11.5, color: t.dim }}>{pay ? `Applies the unapplied balance of ${pay.number} to an invoice's lines.` : "Creates a Salesforce Payment and applies it to the invoice's lines (applyPayment → PaymentLineInvoiceLine)."} Nothing is written until you confirm; the server re-reads the invoice, its lines and your permissions first.</div>
-        </div>
+    <RecordFormShell header={header} footer={footer}>
+      <RecordFormBody>
         <Stepper isDark={isDark} current={step} />
         {m && !settleEnabled && <SettlementUnavailable isDark={isDark} />}
         {model.error && <ErrorPanel isDark={isDark} error={model.error} />}
         {existing.error && <ErrorPanel isDark={isDark} error={existing.error} />}
 
         {!pay && (
-          <div style={{ borderRadius: 16, padding: 16, border: `1px solid ${t.accent}45`, background: isDark ? "linear-gradient(135deg, rgba(0,212,255,0.08), rgba(30,144,255,0.04))" : "linear-gradient(135deg, rgba(0,152,204,0.07), rgba(9,104,211,0.03))" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, fontWeight: 800, color: t.heading }}>
-              <span style={{ color: t.accent, display: "inline-flex" }}><Ic n="sparkles" s={15} /></span> Describe the settlement
-              <span style={{ fontSize: 10.5, fontWeight: 700, color: t.dim, border: `1px solid ${t.border}`, borderRadius: 999, padding: "1px 8px" }}>OPTIONAL</span>
-            </div>
-            <div style={{ fontSize: 12, color: t.dim, margin: "4px 0 10px" }}>The AI only fills this form. The invoice is resolved by its number and lines are allocated against the real Salesforce invoice lines — you review and confirm.</div>
-            <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
-              <textarea value={prompt} onChange={e => setPrompt(e.target.value)} rows={2} placeholder='e.g. "Settle invoice DOC-000000001 for the full outstanding amount."' style={{ ...inputStyle(t), flex: "1 1 380px", resize: "vertical", fontSize: 13.5 }} />
-              <PrimaryButton label={busy === "ai" ? "Analyzing…" : "Analyze & Fill"} icon="sparkles" isDark={isDark} disabled={!prompt.trim() || !!busy} onClick={analyze} />
-            </div>
+          <RecordAiPrompt
+            isDark={isDark}
+            subject="settlement"
+            prompt={prompt}
+            onPromptChange={setPrompt}
+            onGenerate={() => { if (!busy) void analyze(); }}
+            generating={busy === "ai"}
+            generateLabel="Analyze & Fill"
+            rows={2}
+            placeholder='e.g. "Settle invoice DOC-000000001 for the full outstanding amount."'
+            guide={billingPromptGuides.settlePayment}
+            status={<span style={{ fontSize: 10.5, color: t.dim }}>The AI only fills this form — lines are allocated against the real Salesforce invoice lines; you review and confirm.</span>}
+          >
             {ai && (
-              <div style={{ marginTop: 10, fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
+              <div style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
                 <span style={{ color: ai.invoice ? "#00C875" : t.error, fontWeight: 700 }}>{ai.invoice ? `✓ Invoice ${ai.invoice.number} found in Salesforce · ${ai.invoice.lines.length} line(s) · allocation ${ai.extraction.allocationMode}` : `✗ ${ai.invoiceMessage}`}</span>
                 <WarningsDisclosure isDark={isDark} warnings={ai.warnings} />
               </div>
             )}
-            <div style={{ marginTop: 10 }}><PromptGuide isDark={isDark} config={billingPromptGuides.settlePayment} onUseExample={setPrompt} /></div>
-          </div>
+          </RecordAiPrompt>
         )}
 
         {error && <ErrorPanel isDark={isDark} error={error} />}
-        {notice && <div style={{ fontSize: 12.5, color: t.warn, fontWeight: 600, padding: "8px 12px", borderRadius: 10, border: `1px solid ${t.warn}55`, background: `${t.warn}0c` }}>⚠ {notice}</div>}
+        {notice && <RecordNotice isDark={isDark} tone="warn">{notice}</RecordNotice>}
 
         {/* Step 1 — invoice */}
         <Panel isDark={isDark} title="1. Invoice" icon="file-text" right={invoice ? <div style={{ display: "flex", gap: 6 }}><GhostButton label="Refresh" icon="refresh" isDark={isDark} onClick={refreshInvoice} /><GhostButton label="Change" icon="edit" isDark={isDark} onClick={() => choose(null)} /></div> : null}>
@@ -863,40 +955,17 @@ function SettlePayment({ isDark, nav, initialInvoiceId, paymentId }: { isDark: b
 
           </>
         )}
-      </div>
 
-      <AnimatePresence>
-        {pv && preview && (
-          <Modal isDark={isDark} title="Settlement Preview" tone={pv.valid && !blockedByPermission ? "accent" : "warn"} actions={<>
-            <GhostButton label="Cancel" isDark={isDark} onClick={() => setPreview(null)} />
-            <span title={blockedByPermission ? "Payment settlement is unavailable for your Salesforce user" : !pv.valid ? "Fix the issues above first" : undefined} aria-disabled={!canConfirm} style={{ display: "inline-flex" }}>
-              <PrimaryButton label={busy === "confirm" ? "Settling…" : "Confirm & Settle Payment"} icon={blockedByPermission ? "lock" : "check"} isDark={isDark} disabled={!canConfirm} onClick={confirm} />
-            </span>
-          </>}>
-            {pv.preview && <>
-              <Row isDark={isDark} label="Invoice">{pv.invoice.number}</Row>
-              <Row isDark={isDark} label="Account">{pv.preview.account?.name ?? "—"}</Row>
-              <Row isDark={isDark} label="Current Balance">{money(pv.preview.balanceBefore, pv.preview.currency)}</Row>
-              <Row isDark={isDark} label={pay ? `Apply from ${pay.number}` : "Payment"}>{money(pv.preview.amount, pv.preview.currency)}{pv.preview.partial ? " (partial)" : ""}</Row>
-              <Row isDark={isDark} label="Allocation">{pv.preview.allocation.map(a => `${a.label}: ${money(a.amount)}`).join(" · ") || "—"}</Row>
-              {!pay && <Row isDark={isDark} label="Type / Processing Mode / Date">{pv.preview.status} · {pv.preview.type} · {pv.preview.processingMode} · {pv.preview.paymentDate}{pv.preview.paymentMethod ? ` · ${pv.preview.paymentMethod.name}` : ""}</Row>}
-              <Row isDark={isDark} label="Expected Remaining Balance"><span style={{ color: "#00C875" }}>{money(pv.preview.balanceAfter, pv.preview.currency)}</span></Row>
-              <Row isDark={isDark} label="Expected Payment Applied">{money(pv.preview.applied, pv.preview.currency)}</Row>
-            </>}
-            {blockedByPermission && <SettlementUnavailable isDark={isDark} compact />}
-            {pv.checks.filter(c => c.status === "failed" && !isPermissionCheck(c)).map(c => <div key={c.id} style={{ color: t.error, fontWeight: 600 }}>✗ {c.detail}</div>)}
-            <WarningsDisclosure isDark={isDark} warnings={pv.warnings} />
-            {blockedByPermission && (
-              <div>
-                <button type="button" onClick={() => setShowTech(v => !v)} style={{ background: "none", border: "none", padding: 0, color: t.dim, fontSize: 11, cursor: "pointer", textDecoration: "underline" }}>{showTech ? "Hide technical details" : "Technical details"}</button>
-                {showTech && <div style={{ marginTop: 6 }}><CodeBlock open isDark={isDark} data={{ capabilityCheck: m?.applicationProbe ?? null, failedChecks: pv.checks.filter(isPermissionCheck) }} /></div>}
-              </div>
-            )}
-            <div style={{ fontSize: 11.5, color: t.dim }}>&ldquo;Expected&rdquo; values are a preview. After confirming, the server re-reads the invoice, lines and your permissions, applies the payment in Salesforce, then shows Salesforce&apos;s actual values.</div>
-          </Modal>
-        )}
-      </AnimatePresence>
-    </PageShell>
+        {/* ── JSON Preview — the request Confirm & Settle Payment sends (hidden by default) ── */}
+        <JsonPreviewSection
+          isDark={isDark}
+          data={pay
+            ? { request: `POST /api/billing/payments/${pay.id}/apply`, body: { invoiceId: invoice?.id, amount: amountNum, invoiceToken: preview?.data.invoice.token ?? "(set by Review Settlement)", level: "lines", allocation: allocationRows() } }
+            : { request: "POST /api/billing/payments", body: { ...body(), invoiceToken: preview?.data.invoice.token ?? "(set by Review Settlement)", idempotencyKey: preview?.key ?? "(set by Review Settlement)" } }}
+          description={<>Review Settlement first sends the payment fields to <code>POST /api/billing/payments/validate</code>; the invoice token comes from that review.</>}
+        />
+      </RecordFormBody>
+    </RecordFormShell>
   );
 }
 
@@ -909,5 +978,6 @@ export default function BillingPaymentsWorkspace({ isDark, view, ...nav }: { isD
   if (view.mode === "settle") return <SettlePayment isDark={isDark} nav={nav} initialInvoiceId={view.invoiceId} paymentId={view.paymentId} />;
   if (view.mode === "record") return <RecordPayment isDark={isDark} nav={nav} initialInvoiceId={view.invoiceId} />;
   if (view.mode === "detail") return <PaymentDetailView isDark={isDark} nav={nav} id={view.id} />;
-  return <PaymentsDashboard isDark={isDark} nav={nav} />;
+  if (view.mode === "history") return <PaymentsDashboard isDark={isDark} nav={nav} section="history" />;
+  return <PaymentsDashboard isDark={isDark} nav={nav} section="cards" />;
 }

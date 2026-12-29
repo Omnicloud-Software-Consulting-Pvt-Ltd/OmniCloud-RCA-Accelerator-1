@@ -28,7 +28,7 @@ function sortValue(r: BillingRecordRow, key: SortKey): string | number {
  * concepts resolved to in THIS org (never a fixed list of assumed fields).
  */
 export default function BillingRecordsTable({
-  isDark, data, loading, singular, icon, onOpen, onEdit, onAssign, onOpenLinked, onOpenReference, onRefresh, maxRows, compact, onServerSearch,
+  isDark, data, loading, singular, icon, onOpen, onEdit, onAssign, onDelete, onOpenLinked, onOpenReference, onRefresh, maxRows, compact, onServerSearch,
 }: {
   isDark: boolean;
   data: BillingListResponse | null;
@@ -40,6 +40,8 @@ export default function BillingRecordsTable({
   onEdit?: (id: string) => void;
   /** Adds an Assign action (e.g. assign this Billing Policy to a Product). */
   onAssign?: (id: string) => void;
+  /** Adds a Delete action (the caller confirms and deletes). */
+  onDelete?: (id: string, name: string) => void;
   /** Opens a linked record from the Product column. */
   onOpenLinked?: (linked: { id: string; name: string }) => void;
   onOpenReference?: (ref: BillingReferenceValue) => void;
@@ -171,6 +173,10 @@ export default function BillingRecordsTable({
                       {onAssign && (<>
                         <span style={{ color: t.dim, margin: "0 6px" }}>|</span>
                         <button onClick={e => { e.stopPropagation(); onAssign(r.id); }} style={{ background: "transparent", border: "none", cursor: "pointer", color: t.accent, fontWeight: 700, fontSize: 12 }}>Assign</button>
+                      </>)}
+                      {onDelete && (<>
+                        <span style={{ color: t.dim, margin: "0 6px" }}>|</span>
+                        <button onClick={e => { e.stopPropagation(); onDelete(r.id, r.name); }} style={{ background: "transparent", border: "none", cursor: "pointer", color: t.error, fontWeight: 700, fontSize: 12 }}>Delete</button>
                       </>)}
                     </td>
                   )}

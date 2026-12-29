@@ -22,6 +22,7 @@ JSON STRUCTURE
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 {
   "bundleName": "string — root bundle name (NEVER append _Bundle/_Base/_Component)",
+  "bundleCode": "string — OPTIONAL: the bundle's product code exactly as the user wrote it (e.g. 'code LF-BND-HGP'); omit it when the user gives none (the app then derives one from the name)",
   "description": "string",
   "category": "string — bundle-level category",
   "catalog": "string — product catalog name (e.g. Enterprise Catalog, SMB Catalog)",
@@ -32,6 +33,9 @@ JSON STRUCTURE
     {
       "name": "string — leaf product name (NO suffixes)",
       "price": 0,
+      "quantity": 1,
+      "isRequired": true,
+      "pricedSeparately": null,
       "isDependency": false,
       "dependencyOf": null,
       "sellingModel": "string",
@@ -81,7 +85,16 @@ NESTING RULES
 - Direct products (not part of any sub-group) go in root products[]
 - NEVER duplicate a product across arrays
 - nestedBundles can contain nestedBundles (recursive)
-- totalPrice = sum of direct products + sum of nestedBundles[].totalPrice
+- totalPrice = the price the user states for that bundle itself ("bundle price 0", "parent price 5000", "the kit costs 9000"), exactly as written — including 0; ONLY when no bundle price is stated: sum of direct products + sum of nestedBundles[].totalPrice
+- "quantity" = how many of that component ONE bundle contains, exactly as the user wrote it ("2 Harbor Cable" → 2); 1 when not stated
+- "isRequired" = false ONLY for a component the user calls optional (e.g. "optional", "can be added", "customer may choose"); true otherwise
+- "pricedSeparately" = true when the user says the component is priced/charged/billed separately (not included in the bundle price); false when the user says it is included in the bundle price (free, at no extra charge, part of the bundle price); null when the user says neither (Salesforce's default applies)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+PRICE RULES
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+- A product's "price" is ONLY the price the user states for that product; use 0 when none is stated (an existing product keeps its Salesforce price)
+- NEVER split, divide or invent component prices from the bundle price
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 PRICE BOOK RULES
@@ -127,7 +140,9 @@ DEPENDENCY RULES
 - "depends on" → DEPENDS_ON (soft dependency)
 - "auto adds" / "automatically adds" → AUTO_ADD
 - "excludes" / "cannot coexist with" / "blocks" → EXCLUDES
-- Dep targets should NOT appear in any products[] — they are auto-added at runtime
+- Dep targets should NOT appear in any products[] — they are auto-added at runtime, UNLESS the user lists the target as a component too
+- Add a dependency ONLY when the user explicitly states one between two products; "required"/"includes"/"contains" components are NOT dependencies
+- NEVER create a dependency from a bundle to its own components
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 NAMING RULES

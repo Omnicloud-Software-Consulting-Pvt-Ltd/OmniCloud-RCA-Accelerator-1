@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { tokens, inputStyle, PrimaryButton, GhostButton, ErrorPanel } from "@/components/data/quotes/shared";
+import { tokens, PrimaryButton, GhostButton, ErrorPanel } from "@/components/data/quotes/shared";
+import { recordInputStyle } from "@/components/forms/RecordForm";
 import { Panel, Modal, LoadingRow } from "@/components/data/billing/billingUi";
 import { quoteApiPost, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
 import { toBillingErrorPanel } from "@/lib/billing/client";
@@ -28,7 +29,7 @@ type Stale = Extract<RemediationOutcome, { mode: "stale" }>;
 
 function InputField({ isDark, input, value, onChange }: { isDark: boolean; input: ResolutionInput; value: string; onChange: (v: string) => void }) {
   const t = tokens(isDark);
-  const style = { ...inputStyle(t), padding: "7px 10px" };
+  const style = recordInputStyle(isDark);
   return (
     <label style={{ display: "grid", gap: 4, fontSize: 12.5, color: t.body }}>
       <span>{input.question}</span>

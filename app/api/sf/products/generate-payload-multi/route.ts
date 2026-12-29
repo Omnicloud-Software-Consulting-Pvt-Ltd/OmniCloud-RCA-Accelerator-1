@@ -34,6 +34,7 @@ JSON structure:
       "family": null,
       "category": null,
       "catalog": null,
+      "priceBook": null,
       "productType": null,
       "sellingModel": null,
       "basePrice": null,
@@ -64,7 +65,9 @@ productCode — ONLY if given explicitly for THIS product ("product code X", "co
 
 family — ONLY if explicitly stated for THIS product ("product family X", "family X", "in the X family", "in X" right after the product name). Use the user's exact wording. If not mentioned, null — do NOT infer a family from what the product is.
 
-catalog — ONLY if explicitly stated ("catalog X", "product catalog X"). If not mentioned, null — do NOT infer a catalog from the family.
+catalog — ONLY if explicitly stated ("catalog X", "product catalog X"). If not mentioned, null — do NOT infer a catalog from the family. A PRICE BOOK is NOT a catalog: never put a price book name (e.g. "Standard Price Book") here.
+
+priceBook — the price book the user names ("Standard Price Book", "in the Partner price book"). If not mentioned, null.
 
 category — ONLY if explicitly stated ("category X", "product category X"). If not mentioned, null — do NOT infer a category from the product description.
 
@@ -131,6 +134,7 @@ interface RawMultiProduct {
   family?: string | null;
   category?: string | null;
   catalog?: string | null;
+  priceBook?: string | null;
   productType?: string | null;
   sellingModel?: string | null;
   basePrice?: string | number | null;
@@ -147,6 +151,11 @@ export interface GenerateMultiProductResponse {
   success: true;
   products: ProductPayload[];
   intents: ProductIntentMap[];
+}
+
+/** True for names like "Standard Price Book" / "Partner Pricebook". */
+function isPriceBookName(v: string | null | undefined): v is string {
+  return typeof v === "string" && /\bprice ?book\b/i.test(v);
 }
 
 function sanitizeRaw(raw: unknown): RawMultiProduct | null {
@@ -216,13 +225,14 @@ export async function POST(req: NextRequest) {
         productCode: p.productCode,
         family: p.family,
         category: p.category,
-        catalog: p.catalog,
+        // A price book name is never a catalog (guards against the model filing it under catalog).
+        catalog: isPriceBookName(p.catalog) ? null : p.catalog,
         description: p.description,
         isActive: p.isActive,
         sellingModel: p.sellingModel,
         productOwner: p.productOwner,
         basePrice: p.basePrice !== null && p.basePrice !== undefined ? String(p.basePrice) : null,
-        priceBook: null,
+        priceBook: p.priceBook ?? (isPriceBookName(p.catalog) ? p.catalog : null),
         productType: p.productType,
         currencyIsoCode: p.currencyIsoCode,
         unitOfMeasure: p.unitOfMeasure,

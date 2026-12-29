@@ -2,14 +2,14 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  Section, Ic, tokens, inputStyle, Field, PrimaryButton, GhostButton, formatCurrency,
-  PageShell, FooterBar, EmptyState, Spinner, ErrorPanel, Pill, CodeBlock,
+  Section, Ic, tokens, inputStyle, Field, formatCurrency,
+  EmptyState, Spinner, ErrorPanel, Pill, CodeBlock,
 } from "@/components/data/quotes/shared";
 import ReferenceLookup, { type ReferenceLookupHandle, type ReferenceLookupValue } from "@/components/data/shared/ReferenceLookup";
 import LineItemsEditor from "@/components/data/quotes/LineItemsEditor";
 import PreviewPanel from "@/components/data/quotes/PreviewPanel";
 import LineItemFailureView from "@/components/data/quotes/LineItemFailureView";
-import PromptGuide from "@/components/ai/PromptGuide";
+import { RecordAiPrompt, RecordFormShell, RecordFormHeader, RecordFormBody, RecordFormFooter, RecordSection, RecordNotice, RecordGhostButton, RecordOutlineButton, RecordPrimaryButton, JsonPreviewSection } from "@/components/forms/RecordForm";
 import { promptGuideConfig } from "@/lib/ai/promptGuideConfig";
 import { quoteApiGet, quoteApiPost, toErrorPanelData, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
 import { replayServerSteps } from "@/lib/quotes/client/executionLog";
@@ -18,11 +18,16 @@ import { salesforceRecordUrl } from "@/lib/salesforce/client/recordLink";
 import { loadSession } from "@/lib/auth/session";
 import { toCreatedSalesforceRecord } from "@/lib/salesforce/recordUrl";
 import { useSalesforceSuccess } from "@/components/notifications/SalesforceSuccessContext";
-import { sumDraftTreeTotal, flattenDraftTree } from "@/lib/quotes/pricing/calc";
+import { sumDraftTreeTotal, flattenDraftTree, displayLineTotal } from "@/lib/quotes/pricing/calc";
+import QuoteOrderActions from "@/components/data/quotes/QuoteOrderActions";
+import type { QuoteOrderStatus } from "@/lib/quotes/server/createOrder";
 import type {
   BundleHierarchyStep, LineItemCreationResult, LineItemFailureDetail, QuoteCreateResult, QuoteFieldSchema, QuoteFormData, QuoteLineItemDraft,
 } from "@/lib/quotes/types";
 import { WarningsDisclosure } from "@/components/ui/Disclosure";
+import { RecordPreviewScreen, RecordSuccessScreen, reviewFields } from "@/components/forms/RecordReview";
+import LinePricingNote from "@/components/data/quotes/LinePricingNote";
+import type { QuotePricingInsight } from "@/lib/quotes/server/linePricingInsight";
 
 type Step = "details" | "lines" | "preview" | "success";
 
@@ -73,41 +78,11 @@ const STEPS: { id: Step; label: string; icon: string }[] = [
   { id: "success", label: "Done", icon: "check-circle" },
 ];
 
-function StepHeader({ step, isDark }: { step: Step; isDark: boolean }) {
-  const t = tokens(isDark);
-  const idx = STEPS.findIndex(s => s.id === step);
-  return (
-    <div style={{ padding: "16px 20px 0", flexShrink: 0 }}>
-      <div style={{ display: "flex", gap: 8 }}>
-        {STEPS.map((s, i) => (
-          <div key={s.id} style={{
-            flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
-            padding: "9px 10px", borderRadius: 9, fontSize: 11.5, fontWeight: 600,
-            background: i <= idx ? `${t.accent}18` : "transparent", color: i <= idx ? t.accent : t.dim,
-            border: `1px solid ${i <= idx ? t.accent + "40" : t.border}`,
-          }}>
-            <Ic n={i < idx ? "check" : s.icon} s={13} />
-            <span>{i + 1}. {s.label}</span>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function FieldGroup({ title, icon, isDark, children }: { title: string; icon: string; isDark: boolean; children: ReactNode }) {
-  const t = tokens(isDark);
-  return (
-    <div>
-      <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, fontWeight: 700, color: t.dim, textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 10 }}>
-        <Ic n={icon} s={12} /> {title}
-      </div>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14 }}>{children}</div>
-    </div>
-  );
-}
-
-export default function CreateQuoteFlow({ isDark }: { isDark: boolean }) {
+export default function CreateQuoteFlow({ isDark, onCancel }: {
+  isDark: boolean;
+  /** Cancel — leaves the create form (the Quotes module returns to Quote History). */
+  onCancel?: () => void;
+}) {
   const t = tokens(isDark);
   const notifySalesforceSuccess = useSalesforceSuccess();
   const [step, setStep] = useState<Step>("details");
@@ -127,6 +102,12 @@ export default function CreateQuoteFlow({ isDark }: { isDark: boolean }) {
   const [linesConfiguring, setLinesConfiguring] = useState(false);
   const [submittingLines, setSubmittingLines] = useState(false);
   const [lineItemResult, setLineItemResult] = useState<LineItemCreationResult | null>(null);
+  const [currency, setCurrency] = useState<string | null>(null);
+  /** Orders created from the just-created quote (a new quote has none); shared by the top and footer Create Order buttons. */
+  const [orderStatus, setOrderStatus] = useState<QuoteOrderStatus>({ orders: [], changedSinceOrder: false, reason: null });
+  useEffect(() => {
+    quoteApiGet<{ currency: string | null }>("Resolve currency", "/api/quotes/currency").then(r => setCurrency(r.currency)).catch(() => setCurrency(null));
+  }, []);
   const [lineItemError, setLineItemError] = useState<ErrorPanelDataLike | null>(null);
   const [restoreBanner, setRestoreBanner] = useState<DraftShape | null>(null);
   const [draftSavedAt, setDraftSavedAt] = useState<number | null>(null);
@@ -163,7 +144,11 @@ export default function CreateQuoteFlow({ isDark }: { isDark: boolean }) {
     if (draft) setRestoreBanner(draft);
   }, []);
 
-  const requestPreview = useMemo(() => ({ quoteId: quoteResult?.id, pricebookId: pricebookValue?.id, draftRoots: lineRoots }), [quoteResult, pricebookValue, lineRoots]);
+  // Exactly what "Create line items" sends: POST /api/quotes/{quoteId}/line-items with { pricebookId, draftRoots }.
+  const requestPreview = useMemo(() => ({
+    request: `POST /api/quotes/${quoteResult?.id ?? "{quoteId}"}/line-items`,
+    body: { pricebookId: pricebookValue?.id, draftRoots: lineRoots },
+  }), [quoteResult, pricebookValue, lineRoots]);
   const total = useMemo(() => sumDraftTreeTotal(lineRoots), [lineRoots]);
   const flatLines = useMemo(() => flattenDraftTree(lineRoots), [lineRoots]);
 
@@ -292,260 +277,159 @@ export default function CreateQuoteFlow({ isDark }: { isDark: boolean }) {
     clearDraftFromStorage();
     setStep("details"); setFormData(EMPTY_FORM); setAccountValue(null); setPricebookValue(null); setOpportunityValue(null); setAiPrompt(""); setQuoteResult(null);
     setLineRoots([]); setLinesValid(false); setLineItemResult(null); setLineItemError(null); setCreateError(null);
+    setOrderStatus({ orders: [], changedSinceOrder: false, reason: null });
   }
 
-  const footer = (
-    <FooterBar isDark={isDark}>
-      <div style={{ display: "flex", gap: 8 }}>
-        {step !== "details" && step !== "success" && (
-          <GhostButton
-            label="Back" icon="arrow-left" isDark={isDark}
-            onClick={() => setStep(step === "lines" ? "details" : step === "preview" ? "lines" : "details")}
-          />
-        )}
-      </div>
-      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-        {draftSavedAt && step !== "success" && <span style={{ fontSize: 10.5, color: t.dim }}>Draft saved {new Date(draftSavedAt).toLocaleTimeString()}</span>}
-        {step !== "success" && <GhostButton label="Save Draft" icon="save" isDark={isDark} onClick={handleSaveDraft} />}
-        {step === "details" && (
-          <PrimaryButton
-            label={creating ? "Creating…" : "Next: Add Line Items"} icon="arrow-right" isDark={isDark}
-            disabled={creating || !formData.name.trim() || !pricebookValue?.id}
-            onClick={handleCreateQuote}
-          />
-        )}
-        {step === "lines" && (
-          <PrimaryButton
-            label={linesConfiguring ? "Resolving product configuration…" : "Next: Preview"}
-            icon="arrow-right" isDark={isDark}
-            disabled={!linesValid || lineRoots.length === 0 || linesConfiguring}
-            onClick={() => setStep("preview")}
-          />
-        )}
-        {step === "preview" && (
-          <PrimaryButton label={submittingLines ? "Creating…" : "Create Quote"} icon="check" isDark={isDark} disabled={submittingLines} onClick={handleSubmitLines} />
-        )}
-        {step === "success" && (
-          <GhostButton label="Create Another Quote" icon="plus" isDark={isDark} onClick={handleStartOver} />
-        )}
-      </div>
-    </FooterBar>
+  // Required to create the quote header (step 1): Quote Name + Price Book.
+  const requiredFilled = [formData.name.trim(), pricebookValue?.id].filter(Boolean).length;
+  const detailSections = 1 + (schema?.startDateField || schema?.expirationDateField || schema?.statusField ? 1 : 0) + (schema?.descriptionField ? 1 : 0);
+
+  const header = (
+    <RecordFormHeader
+      isDark={isDark}
+      icon="file-text"
+      color="#1E90FF"
+      title="Create Quote"
+      subtitle={step === "details" ? `${detailSections} sections · 2 required fields` : STEPS.find(s => s.id === step)?.label}
+      onCancel={onCancel}
+      progress={step === "details" ? { filled: requiredFilled, total: 2 } : null}
+      steps={STEPS}
+      activeStep={step}
+    />
   );
 
-  return (
-    <PageShell header={<StepHeader step={step} isDark={isDark} />} footer={footer}>
-      <div style={{ display: "flex", flexDirection: "column", gap: 16, padding: 20 }}>
-        {restoreBanner && (
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "10px 14px", borderRadius: 10, border: `1px solid ${t.accent}50`, background: `${t.accent}10` }}>
-            <div style={{ fontSize: 12.5, color: t.body, display: "flex", alignItems: "center", gap: 8 }}>
-              <Ic n="save" s={14} /> You have an unsaved draft from {new Date(restoreBanner.savedAt).toLocaleString()}.
-            </div>
-            <div style={{ display: "flex", gap: 8 }}>
-              <GhostButton label="Discard" isDark={isDark} onClick={handleDiscardDraft} />
-              <PrimaryButton label="Restore Draft" icon="refresh" isDark={isDark} onClick={handleRestoreDraft} />
-            </div>
+  const footer = (
+    <RecordFormFooter
+      isDark={isDark}
+      onCancel={step !== "success" ? onCancel : undefined}
+      left={step !== "details" && step !== "success" ? (
+        <RecordGhostButton isDark={isDark} label="Back" icon="arrow-left" onClick={() => setStep(step === "lines" ? "details" : step === "preview" ? "lines" : "details")} />
+      ) : undefined}
+      note={draftSavedAt && step !== "success" ? `Draft saved ${new Date(draftSavedAt).toLocaleTimeString()}` : undefined}
+    >
+      {step !== "success" && <RecordOutlineButton isDark={isDark} label="Save Draft" icon="save" onClick={handleSaveDraft} />}
+      {step === "details" && (
+        <RecordPrimaryButton
+          isDark={isDark} label="Next: Add Line Items" icon="arrow-right" busy={creating} busyLabel="Creating…"
+          disabled={!formData.name.trim() || !pricebookValue?.id}
+          onClick={handleCreateQuote}
+        />
+      )}
+      {step === "lines" && (
+        <RecordPrimaryButton
+          isDark={isDark} label="Next: Preview" icon="arrow-right" busy={linesConfiguring} busyLabel="Resolving product configuration…"
+          disabled={!linesValid || lineRoots.length === 0}
+          onClick={() => setStep("preview")}
+        />
+      )}
+    </RecordFormFooter>
+  );
+
+  if (step === "preview") {
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Quote"
+        recordName={quoteResult?.finalName || formData.name}
+        icon="file-text"
+        color="#1E90FF"
+        fields={reviewFields([
+          ["Quote", quoteResult ? `${quoteResult.finalName} (${quoteResult.id})` : formData.name],
+          ["Customer", formData.accountName],
+          ["Opportunity", formData.opportunityName],
+          ["Price Book", formData.pricebookName],
+          ["Start Date", formData.startDate],
+          ["Expiration Date", formData.expirationDate],
+          ["Status", formData.status || schema?.statusField?.defaultValue],
+          ["Line Items", flatLines.length],
+          ["Total (pricing & discounts applied)", formatCurrency(total, currency)],
+        ])}
+        checks={[
+          { ok: true, icon: "info", text: "The Quote header already exists in Salesforce — Create Record adds the line items below and reprices the quote." },
+          { ok: flatLines.length > 0, text: `${flatLines.length} line item${flatLines.length === 1 ? "" : "s"} staged, including bundle components.` },
+        ]}
+        saving={submittingLines}
+        error={lineItemError ? lineItemError.message || lineItemError.title : undefined}
+        onBack={() => setStep("lines")}
+        onCreate={handleSubmitLines}
+        onCancel={onCancel}
+        createLabel="Create Quote"
+        note={draftSavedAt ? `Draft saved ${new Date(draftSavedAt).toLocaleTimeString()}` : undefined}
+      >
+        <Section title={`Quote Line Items & Bundle Hierarchy (${flatLines.length})`} icon="layers" isDark={isDark}>
+          <PreviewLineTree isDark={isDark} roots={lineRoots} currency={currency} />
+          <div style={{ display: "flex", justifyContent: "space-between", marginTop: 12, paddingTop: 10, borderTop: `1px solid ${t.border}`, fontSize: 14, fontWeight: 700, color: t.heading }}>
+            <span>Total (pricing & discounts applied)</span>
+            <span>{formatCurrency(total, currency)}</span>
           </div>
-        )}
+        </Section>
 
-        {step === "details" && (
-          <>
-            <Section title="Describe this quote (AI)" icon="sparkles" isDark={isDark}>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <textarea
-                  value={aiPrompt}
-                  onChange={e => setAiPrompt(e.target.value)}
-                  placeholder='e.g. "Create a quote for Acme Corp using the Standard price book, starting next Monday, status Draft"'
-                  rows={2}
-                  style={{ ...inputStyle(t), flex: "1 1 320px", resize: "vertical" }}
-                />
-                <PrimaryButton label={aiLoading ? "Generating…" : "Generate"} icon="sparkles" isDark={isDark} disabled={aiLoading} onClick={handleAiGenerate} />
-              </div>
-              {aiLoading && <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: t.dim }}><Spinner isDark={isDark} size={12} /> Parsing with Claude…</div>}
-              <div style={{ marginTop: 10 }}>
-                <PromptGuide isDark={isDark} config={promptGuideConfig.quote} onUseExample={setAiPrompt} />
-              </div>
-            </Section>
-
-            <Section title="Quote Details" icon="file-text" isDark={isDark}>
-              <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-                <FieldGroup title="Customer & Commercial" icon="briefcase" isDark={isDark}>
-                  {schema?.nameField && (
-                    <Field label={schema.nameField.label} isDark={isDark}>
-                      <input value={formData.name} onChange={e => setFormData(f => ({ ...f, name: e.target.value }))} style={inputStyle(t)} />
-                    </Field>
-                  )}
-                  <Field label={schema?.accountField?.label ?? "Account"} isDark={isDark}>
-                    <ReferenceLookup
-                      ref={accountLookupRef}
-                      isDark={isDark}
-                      objectType="Account"
-                      searchEndpoint="/api/quotes/reference/search"
-                      value={accountValue}
-                      onChange={handleAccountChange}
-                      placeholder="Search accounts…"
-                      noMatchHint="No matching Account found. Please select an existing Account."
-                    />
-                  </Field>
-                  <Field label="Price Book" isDark={isDark} hint="Required — used to search the product catalog for line items">
-                    <ReferenceLookup
-                      ref={pricebookLookupRef}
-                      isDark={isDark}
-                      objectType="Pricebook2"
-                      searchEndpoint="/api/quotes/reference/search"
-                      value={pricebookValue}
-                      onChange={handlePricebookChange}
-                      placeholder="Search price books…"
-                      noMatchHint="No matching Price Book found. Please select an existing Price Book."
-                    />
-                  </Field>
-                  {schema?.opportunityField && (
-                    <Field label={schema.opportunityField.label} isDark={isDark}>
-                      <ReferenceLookup
-                        ref={opportunityLookupRef}
-                        isDark={isDark}
-                        objectType="Opportunity"
-                        searchEndpoint="/api/quotes/reference/search"
-                        value={opportunityValue}
-                        onChange={handleOpportunityChange}
-                        placeholder="Search opportunities…"
-                        noMatchHint="No matching Opportunity found. Please select an existing Opportunity."
-                      />
-                    </Field>
-                  )}
-                </FieldGroup>
-
-                {(schema?.startDateField || schema?.expirationDateField || schema?.statusField) && (
-                  <FieldGroup title="Schedule & Status" icon="calendar" isDark={isDark}>
-                    {schema?.startDateField && (
-                      <Field label={schema.startDateField.label} isDark={isDark}>
-                        <input type="date" value={formData.startDate} onChange={e => setFormData(f => ({ ...f, startDate: e.target.value }))} style={inputStyle(t)} />
-                      </Field>
-                    )}
-                    {schema?.expirationDateField && (
-                      <Field label={schema.expirationDateField.label} isDark={isDark}>
-                        <input type="date" value={formData.expirationDate} onChange={e => setFormData(f => ({ ...f, expirationDate: e.target.value }))} style={inputStyle(t)} />
-                      </Field>
-                    )}
-                    {schema?.statusField && (
-                      <Field label={schema.statusField.label} isDark={isDark}>
-                        <select value={formData.status || schema.statusField.defaultValue || ""} onChange={e => setFormData(f => ({ ...f, status: e.target.value }))} style={inputStyle(t)}>
-                          <option value="">Select…</option>
-                          {schema.statusField.options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-                        </select>
-                      </Field>
-                    )}
-                  </FieldGroup>
-                )}
-
-                {schema?.descriptionField && (
-                  <FieldGroup title="Description" icon="edit" isDark={isDark}>
-                    <div style={{ gridColumn: "1 / -1" }}>
-                      <Field label={schema.descriptionField.label} isDark={isDark}>
-                        <textarea value={formData.description} onChange={e => setFormData(f => ({ ...f, description: e.target.value }))} rows={3} style={{ ...inputStyle(t), resize: "vertical" }} />
-                      </Field>
-                    </div>
-                  </FieldGroup>
-                )}
-
-                {!schema && (
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: t.dim }}>
-                    <Spinner isDark={isDark} size={13} /> Resolving Quote field schema from Salesforce…
-                  </div>
-                )}
-              </div>
-            </Section>
-
-            {createError && <ErrorPanel isDark={isDark} error={createError} onViewLogs={() => setHighlightLogId(createError.logEntryId ?? null)} />}
-          </>
-        )}
-
-        {step === "lines" && quoteResult && pricebookValue?.id && (
-          <>
-            <WarningsDisclosure isDark={isDark} warnings={quoteWarnings} />
-            <LineItemsEditor isDark={isDark} pricebookId={pricebookValue.id} onChange={(roots, valid, isConfiguring) => { setLineRoots(roots); setLinesValid(valid); setLinesConfiguring(isConfiguring); }} initialRoots={lineRoots} />
-          </>
-        )}
-
-        {step === "preview" && (
-          <>
-            <Section title="Quote Summary" icon="file-text" isDark={isDark}>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12 }}>
-                <SummaryField t={t} label="Customer" value={formData.accountName || "—"} />
-                <SummaryField t={t} label="Opportunity" value={formData.opportunityName || "—"} />
-                <SummaryField t={t} label="Price Book" value={formData.pricebookName || "—"} />
-                <SummaryField t={t} label="Start Date" value={formData.startDate || "—"} />
-                <SummaryField t={t} label="Expiration Date" value={formData.expirationDate || "—"} />
-                <SummaryField t={t} label="Status" value={formData.status || "—"} />
-              </div>
-            </Section>
-
-            <Section title={`Quote Line Items & Bundle Hierarchy (${flatLines.length})`} icon="layers" isDark={isDark}>
-              <PreviewLineTree isDark={isDark} roots={lineRoots} />
-              <div style={{ display: "flex", justifyContent: "space-between", marginTop: 12, paddingTop: 10, borderTop: `1px solid ${t.border}`, fontSize: 14, fontWeight: 700, color: t.heading }}>
-                <span>Total (pricing & discounts applied)</span>
-                <span>{formatCurrency(total)}</span>
-              </div>
-            </Section>
-
-            <Section title="Request, Logs & Response" icon="terminal" isDark={isDark}>
-              <PreviewPanel isDark={isDark} requestJson={requestPreview} highlightLogId={highlightLogId} />
-            </Section>
-
-            {lineItemError && (
-              <Section title="Why did this fail?" icon="alert" isDark={isDark}>
-                {lineItemError.failureDetail ? (
-                  <LineItemFailureView isDark={isDark} detail={lineItemError.failureDetail as LineItemFailureDetail} />
-                ) : (
-                  <ErrorPanel isDark={isDark} error={lineItemError} onViewLogs={() => setHighlightLogId(lineItemError.logEntryId ?? null)} />
-                )}
-              </Section>
-            )}
-          </>
-        )}
-
-        {step === "success" && lineItemResult && quoteResult && (
-          <>
-            {lineItemResult.pricingVerified ? (
-              <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 16, fontWeight: 700, color: t.accent, padding: "6px 0" }}>
-                <Ic n="check-circle" s={20} /> Quote {quoteResult.finalName} created with {lineItemResult.createdCount} line item(s)
-              </div>
+        {lineItemError && (
+          <Section title="Why did this fail?" icon="alert" isDark={isDark}>
+            {lineItemError.failureDetail ? (
+              <LineItemFailureView isDark={isDark} detail={lineItemError.failureDetail as LineItemFailureDetail} />
             ) : (
-              // §$0.00 pricing bug: a $0.00 authoritative price on a line
-              // that should have priced non-zero must NEVER read as a clean
-              // success — this banner is the explicit "Pricing verification
-              // failed" signal instead of "Quote successfully created".
-              <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 16, fontWeight: 700, color: t.error, padding: "6px 0" }}>
-                <Ic n="alert" s={20} /> Pricing verification failed — Quote {quoteResult.finalName} was created with {lineItemResult.createdCount} line item(s), but Salesforce returned $0.00 for one or more lines expected to price non-zero
+              <ErrorPanel isDark={isDark} error={lineItemError} onViewLogs={() => setHighlightLogId(lineItemError.logEntryId ?? null)} />
+            )}
+          </Section>
+        )}
+
+        <Section title="JSON Preview — Request, Logs & Response" icon="terminal" isDark={isDark} defaultOpen={!!lineItemError}>
+          <PreviewPanel isDark={isDark} requestJson={requestPreview} highlightLogId={highlightLogId} />
+        </Section>
+      </RecordPreviewScreen>
+    );
+  }
+
+  if (step === "success" && quoteResult) {
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Quote"
+        recordId={quoteResult.id}
+        recordName={quoteResult.finalName}
+        message={lineItemResult
+          ? lineItemResult.pricingVerified
+            ? `Quote ${quoteResult.finalName} created with ${lineItemResult.createdCount} line item(s).`
+            // §$0.00 pricing bug: a $0.00 authoritative price on a line that should have priced non-zero must NEVER
+            // read as a clean success — this is the explicit "Pricing verification failed" signal.
+            : <span style={{ color: t.error, fontWeight: 600 }}>Pricing verification failed — Quote {quoteResult.finalName} was created with {lineItemResult.createdCount} line item(s), but Salesforce returned $0.00 for one or more lines expected to price non-zero.</span>
+          : "Quote created in Salesforce."}
+        salesforceUrl={salesforceRecordUrl(quoteResult.id)}
+        onCreateAnother={handleStartOver}
+        createAnotherLabel="+ Create Another Quote"
+        onReturn={onCancel}
+        returnLabel="Back to Quotes"
+        extraActions={
+          <QuoteOrderActions isDark={isDark} compact quoteId={quoteResult.id} quoteLabel={`quote ${quoteResult.finalName}`} lineCount={lineItemResult?.createdCount ?? null} status={orderStatus} onChanged={setOrderStatus} />
+        }
+      >
+        {lineItemResult && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ fontSize: 12.5, color: t.body, padding: "10px 12px", borderRadius: 10, border: `1px solid ${t.accent}40` }}>
+              <b style={{ color: t.heading }}>Next: create the order.</b> Creates an order in Salesforce from this quote, with its details and line items as order products.
+            </div>
+            {lineItemResult.formulaRouting?.message && (
+              <div style={{ padding: 10, borderRadius: 10, border: `1px solid ${t.accent}50`, fontSize: 12, color: t.body, display: "flex", gap: 6, alignItems: "flex-start" }}>
+                <Ic n="dollar-sign" s={13} /> <span><b>Formula pricing:</b> {lineItemResult.formulaRouting.message}</span>
               </div>
             )}
-
-            {salesforceRecordUrl(quoteResult.id) && (
-              <a
-                href={salesforceRecordUrl(quoteResult.id)!} target="_blank" rel="noopener noreferrer"
-                style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600, color: t.accent, textDecoration: "none", marginTop: -6 }}
-              >
-                <Ic n="external-link" s={13} /> View in Salesforce
-              </a>
+            {lineItemResult.attributePricing && lineItemResult.attributePricing.message && (
+              <div style={{ padding: 10, borderRadius: 10, border: `1px solid ${t.accent}50`, fontSize: 12, color: t.body, display: "flex", gap: 6, alignItems: "flex-start" }}>
+                <Ic n="sliders" s={13} /> <span><b>Attribute-based pricing:</b> {lineItemResult.attributePricing.message}</span>
+              </div>
             )}
             {lineItemResult.issues.length > 0 && (
-              <div style={{ marginTop: -4, marginBottom: 10, padding: 10, borderRadius: 10, border: `1px solid ${(lineItemResult.pricingVerified ? t.warn : t.error)}50`, fontSize: 12 }}>
+              <div style={{ padding: 10, borderRadius: 10, border: `1px solid ${(lineItemResult.pricingVerified ? t.warn : t.error)}50`, fontSize: 12 }}>
                 {lineItemResult.issues.map((issue, i) => <div key={i} style={{ color: t.body }}>• {issue}</div>)}
               </div>
             )}
             {lineItemResult.repricing && !lineItemResult.repricing.succeeded && (
-              // §Do not hide Salesforce errors: the exact endpoint, request,
-              // and every per-record error entry (errorCode/message/fields/
-              // extra) Salesforce returned — never collapsed to the single
-              // summary message shown above. Open by default specifically
-              // because repricing failed; nothing about a $0.00 quote
-              // should require digging into a collapsed panel to see why.
+              // §Do not hide Salesforce errors: the exact endpoint, request, and every per-record error entry
+              // Salesforce returned — open by default specifically because repricing failed.
               <Section title="Repricing Trace — why Salesforce rejected pricing" icon="alert" isDark={isDark} defaultOpen={true}>
                 <div style={{ fontSize: 12, color: t.body, marginBottom: 8 }}>{lineItemResult.repricing.message}</div>
                 {lineItemResult.repricing.transcript && (
-                  // §Never bury the raw HTTP evidence inside a collapsed JSON
-                  // tree — status/statusText/content-type/raw response text
-                  // are the exact fields repeatedly needed to diagnose this,
-                  // shown as plain readable text before the full JSON dump.
                   <div style={{ marginBottom: 10, padding: 10, borderRadius: 8, border: `1px solid ${t.border}`, fontSize: 11.5, fontFamily: "monospace", whiteSpace: "pre-wrap" }}>
                     <div>HTTP Status: {lineItemResult.repricing.transcript.status} {lineItemResult.repricing.transcript.statusText}</div>
                     <div>Content-Type: {lineItemResult.repricing.transcript.contentType ?? "(none)"}</div>
@@ -558,13 +442,7 @@ export default function CreateQuoteFlow({ isDark }: { isDark: boolean }) {
               </Section>
             )}
             {lineItemResult.pricingTrace.length > 0 && (
-              // §Price Pipeline Trace: every checkpoint for every
-              // non-included line — PBE price, create payload, price
-              // immediately after insert, List Price applied, final
-              // re-query. Starts collapsed even on a verification failure —
-              // the red "Pricing verification failed" banner above already
-              // surfaces that loudly; this stays a quiet one-click-away
-              // detail view rather than forcing itself open.
+              // §Price Pipeline Trace: every checkpoint for every non-included line — starts collapsed.
               <Section title="Price Pipeline Trace" icon="dollar-sign" isDark={isDark} defaultOpen={false}>
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   {lineItemResult.pricingTrace.map((line, i) => (
@@ -598,24 +476,144 @@ export default function CreateQuoteFlow({ isDark }: { isDark: boolean }) {
               </Section>
             )}
             <Section title="Refreshed Line Items (authoritative, re-queried from Salesforce)" icon="list" isDark={isDark}>
-              <RefreshedTable isDark={isDark} items={lineItemResult.refreshedLineItems} />
+              <RefreshedTable isDark={isDark} items={lineItemResult.refreshedLineItems} currency={lineItemResult.currencyIsoCode ?? null} insight={lineItemResult.pricingInsight} />
             </Section>
             <Section title="Full Details — Logs, JSON & Response" icon="terminal" isDark={isDark} defaultOpen={false}>
               <PreviewPanel isDark={isDark} requestJson={requestPreview} highlightLogId={highlightLogId} />
             </Section>
+          </div>
+        )}
+      </RecordSuccessScreen>
+    );
+  }
+
+  return (
+    <RecordFormShell header={header} footer={footer}>
+      <RecordFormBody>
+        {restoreBanner && (
+          <RecordNotice isDark={isDark} action={<>
+            <RecordGhostButton isDark={isDark} small label="Discard" onClick={handleDiscardDraft} />
+            <RecordPrimaryButton isDark={isDark} label="Restore Draft" icon="refresh" onClick={handleRestoreDraft} />
+          </>}>
+            You have an unsaved draft from {new Date(restoreBanner.savedAt).toLocaleString()}.
+          </RecordNotice>
+        )}
+
+        {step === "details" && (
+          <>
+            <RecordAiPrompt
+              isDark={isDark}
+              subject="quote"
+              prompt={aiPrompt}
+              onPromptChange={setAiPrompt}
+              onGenerate={handleAiGenerate}
+              generating={aiLoading}
+              placeholder='e.g. "Create a quote for Acme Corp using the Standard price book, starting next Monday, status Draft"'
+              guide={promptGuideConfig.quote}
+            />
+
+            {!schema && (
+              <RecordNotice isDark={isDark}>
+                <span className="flex items-center gap-2"><Spinner isDark={isDark} size={13} /> Resolving Quote field schema from Salesforce…</span>
+              </RecordNotice>
+            )}
+
+            <RecordSection isDark={isDark} index={0} icon="briefcase" label="Customer & Commercial">
+                  {schema?.nameField && (
+                    <Field label={`${schema.nameField.label} *`} isDark={isDark}>
+                      <input value={formData.name} onChange={e => setFormData(f => ({ ...f, name: e.target.value }))} style={inputStyle(t)} />
+                    </Field>
+                  )}
+                  <Field label={schema?.accountField?.label ?? "Account"} isDark={isDark}>
+                    <ReferenceLookup
+                      ref={accountLookupRef}
+                      isDark={isDark}
+                      objectType="Account"
+                      searchEndpoint="/api/quotes/reference/search"
+                      value={accountValue}
+                      onChange={handleAccountChange}
+                      placeholder="Search accounts…"
+                      noMatchHint="No matching Account found. Please select an existing Account."
+                    />
+                  </Field>
+                  <Field label="Price Book *" isDark={isDark} hint="Used to search the product catalog for line items">
+                    <ReferenceLookup
+                      ref={pricebookLookupRef}
+                      isDark={isDark}
+                      objectType="Pricebook2"
+                      searchEndpoint="/api/quotes/reference/search"
+                      value={pricebookValue}
+                      onChange={handlePricebookChange}
+                      placeholder="Search price books…"
+                      noMatchHint="No matching Price Book found. Please select an existing Price Book."
+                    />
+                  </Field>
+                  {schema?.opportunityField && (
+                    <Field label={schema.opportunityField.label} isDark={isDark}>
+                      <ReferenceLookup
+                        ref={opportunityLookupRef}
+                        isDark={isDark}
+                        objectType="Opportunity"
+                        searchEndpoint="/api/quotes/reference/search"
+                        value={opportunityValue}
+                        onChange={handleOpportunityChange}
+                        placeholder="Search opportunities…"
+                        noMatchHint="No matching Opportunity found. Please select an existing Opportunity."
+                      />
+                    </Field>
+                  )}
+            </RecordSection>
+
+                {(schema?.startDateField || schema?.expirationDateField || schema?.statusField) && (
+                  <RecordSection isDark={isDark} index={1} icon="calendar" label="Schedule & Status">
+                    {schema?.startDateField && (
+                      <Field label={schema.startDateField.label} isDark={isDark}>
+                        <input type="date" value={formData.startDate} onChange={e => setFormData(f => ({ ...f, startDate: e.target.value }))} style={inputStyle(t)} />
+                      </Field>
+                    )}
+                    {schema?.expirationDateField && (
+                      <Field label={schema.expirationDateField.label} isDark={isDark}>
+                        <input type="date" value={formData.expirationDate} onChange={e => setFormData(f => ({ ...f, expirationDate: e.target.value }))} style={inputStyle(t)} />
+                      </Field>
+                    )}
+                    {schema?.statusField && (
+                      <Field label={schema.statusField.label} isDark={isDark}>
+                        <select value={formData.status || schema.statusField.defaultValue || ""} onChange={e => setFormData(f => ({ ...f, status: e.target.value }))} style={inputStyle(t)}>
+                          <option value="">Select…</option>
+                          {schema.statusField.options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                        </select>
+                      </Field>
+                    )}
+                  </RecordSection>
+                )}
+
+                {schema?.descriptionField && (
+                  <RecordSection isDark={isDark} index={2} icon="edit" label="Description" columns={1}>
+                      <Field label={schema.descriptionField.label} isDark={isDark}>
+                        <textarea value={formData.description} onChange={e => setFormData(f => ({ ...f, description: e.target.value }))} rows={3} style={{ ...inputStyle(t), resize: "vertical" }} />
+                      </Field>
+                  </RecordSection>
+                )}
+
+            {createError && <ErrorPanel isDark={isDark} error={createError} onViewLogs={() => setHighlightLogId(createError.logEntryId ?? null)} />}
+
+            <JsonPreviewSection
+              isDark={isDark}
+              data={{ request: "POST /api/quotes", body: { formData }, lookups: { account: accountValue, pricebook: pricebookValue, opportunity: opportunityValue } }}
+              description="What Next: Add Line Items sends to create the Quote header in Salesforce. Line items are added in the next step."
+            />
           </>
         )}
-      </div>
-    </PageShell>
-  );
-}
 
-function SummaryField({ t, label, value }: { t: ReturnType<typeof tokens>; label: string; value: string }) {
-  return (
-    <div>
-      <div style={{ fontSize: 10.5, color: t.dim, textTransform: "uppercase", letterSpacing: 0.3 }}>{label}</div>
-      <div style={{ fontSize: 13, fontWeight: 600, color: t.heading, marginTop: 2 }}>{value}</div>
-    </div>
+        {step === "lines" && quoteResult && pricebookValue?.id && (
+          <>
+            <WarningsDisclosure isDark={isDark} warnings={quoteWarnings} />
+            <LineItemsEditor isDark={isDark} pricebookId={pricebookValue.id} onChange={(roots, valid, isConfiguring) => { setLineRoots(roots); setLinesValid(valid); setLinesConfiguring(isConfiguring); }} initialRoots={lineRoots} />
+          </>
+        )}
+
+      </RecordFormBody>
+    </RecordFormShell>
   );
 }
 
@@ -624,7 +622,7 @@ function MetaBadge({ t, label }: { t: ReturnType<typeof tokens>; label: string }
 }
 
 /** Full per-line detail for Preview (§Preview) — Selling Model, Type, Billing Frequency, Billing Treatment, Subscription Term, PricebookEntry, bundle role. */
-function PreviewLineTree({ isDark, roots }: { isDark: boolean; roots: QuoteLineItemDraft[] }) {
+function PreviewLineTree({ isDark, roots, currency }: { isDark: boolean; roots: QuoteLineItemDraft[]; currency: string | null }) {
   const t = tokens(isDark);
   if (roots.length === 0) return <EmptyState isDark={isDark} icon="layers" title="No line items staged" />;
 
@@ -636,7 +634,7 @@ function PreviewLineTree({ isDark, roots }: { isDark: boolean; roots: QuoteLineI
           <span style={{ flex: 1, color: t.heading, fontWeight: depth === 0 ? 600 : 400 }}>{node.product.name}</span>
           <span style={{ color: t.dim, width: 50 }}>{node.quantity}×</span>
           <span style={{ color: t.dim, width: 60 }}>{node.discountPercent}% off</span>
-          <span style={{ fontWeight: 700, color: t.heading, width: 90, textAlign: "right" }}>{formatCurrency(node.pricingInclusion ? 0 : node.quantity * node.unitPrice * (1 - node.discountPercent / 100))}</span>
+          <span style={{ fontWeight: 700, color: t.heading, width: 90, textAlign: "right" }}>{formatCurrency(displayLineTotal(node), currency)}</span>
         </div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 5, marginLeft: 23 }}>
           <MetaBadge t={t} label={`PricebookEntry: ${node.product.pricebookEntryId.slice(0, 12)}…`} />
@@ -645,6 +643,7 @@ function PreviewLineTree({ isDark, roots }: { isDark: boolean; roots: QuoteLineI
           <MetaBadge t={t} label={`Billing Frequency: ${node.billingFrequency ?? "—"}${node.billingFrequencySource ? ` (${node.billingFrequencySource})` : ""}`} />
           {node.billingTreatmentOutcome && <MetaBadge t={t} label={`Billing Treatment: ${node.billingTreatmentOutcome}`} />}
           {node.subscriptionTerm != null && <MetaBadge t={t} label={`Term: ${node.subscriptionTerm}`} />}
+          {node.attributePrice && <MetaBadge t={t} label={`Attribute-based price: ${formatCurrency(node.attributePrice.unitPrice, currency)} / unit (${node.attributePrice.source})`} />}
           <MetaBadge
             t={t}
             label={
@@ -661,7 +660,7 @@ function PreviewLineTree({ isDark, roots }: { isDark: boolean; roots: QuoteLineI
   return <div>{renderRows(roots, 0)}</div>;
 }
 
-function RefreshedTable({ isDark, items }: { isDark: boolean; items: LineItemCreationResult["refreshedLineItems"] }) {
+function RefreshedTable({ isDark, items, currency, insight }: { isDark: boolean; items: LineItemCreationResult["refreshedLineItems"]; currency: string | null; insight?: QuotePricingInsight | null }) {
   const t = tokens(isDark);
   function renderRows(nodes: typeof items, depth: number): ReactNode[] {
     return nodes.flatMap(node => [
@@ -671,11 +670,12 @@ function RefreshedTable({ isDark, items }: { isDark: boolean; items: LineItemCre
           {node.pricingInclusion && <Pill label="Included" color={t.accentCyan} isDark={isDark} />}
         </span>
         <span style={{ width: 50, color: t.dim }}>{node.quantity}×</span>
-        <span style={{ width: 90, color: t.dim }}>{formatCurrency(node.unitPrice)}</span>
-        <span style={{ width: 90, fontWeight: 600, color: node.pricingInclusion ? t.dim : t.heading }}>
-          {node.pricingInclusion ? "—" : formatCurrency(node.totalPrice)}
+        <span style={{ width: 110, color: t.dim }}>{formatCurrency(node.unitPrice, currency)}</span>
+        <span style={{ width: 110, fontWeight: 600, color: node.pricingInclusion ? t.dim : t.heading }}>
+          {node.pricingInclusion ? "—" : formatCurrency(node.totalPrice, currency)}
         </span>
       </div>,
+      ...(!node.pricingInclusion && insight?.lines[node.id] ? [<LinePricingNote key={node.id + "-pricing"} isDark={isDark} currency={currency} depth={depth} info={insight.lines[node.id]} procedure={insight.procedure} />] : []),
       ...renderRows(node.children, depth + 1),
     ]);
   }

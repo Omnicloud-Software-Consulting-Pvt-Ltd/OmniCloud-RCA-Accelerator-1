@@ -162,6 +162,22 @@ function looksLikeConfigurationIssue(message: string): boolean {
  * understand is still fully visible instead of collapsing to `{}`.
  */
 export async function repriceQuote(client: SalesforceClient, quoteId: string): Promise<RepricingSummary> {
+  const r = await repriceQuoteOnce(client, quoteId);
+  // Failed to price or to save: add which stage of the org's pricing setup failed, read from the org (never throws).
+  const failed = r.attempted && !r.succeeded ? r.message : r.saved && !r.saved.ok && !r.saved.waiting ? r.saved.message : null;
+  if (!failed) return r;
+  const { diagnosePricingFailure, diagnosisText } = await import("@/lib/pricing/server/pricingDiagnosis");
+  const d = await diagnosePricingFailure(client, failed);
+  const extra = diagnosisText(d);
+  return {
+    ...r,
+    diagnosis: { category: d.category, confirmed: d.confirmed, problems: d.problems },
+    ...(extra && r.attempted && !r.succeeded ? { message: `${r.message ?? ""}${extra}` } : {}),
+    ...(extra && r.saved && !r.saved.ok ? { saved: { ...r.saved, message: `${r.saved.message}${extra}` } } : {}),
+  };
+}
+
+async function repriceQuoteOnce(client: SalesforceClient, quoteId: string): Promise<RepricingSummary> {
   const attemptErrors: RepricingAttemptError[] = [];
   const attemptedRequests: RepricingAttemptRequest[] = [];
 
@@ -557,7 +573,8 @@ export async function repriceQuote(client: SalesforceClient, quoteId: string): P
     }
   }
 
-  return { attempted: true, succeeded: true, isConfigurationIssue: false, message: null, lines, attemptErrors, attemptedRequests, transcript };
+  const saved = await savePricesOnQuote(client, quoteId);
+  return { attempted: true, succeeded: true, isConfigurationIssue: false, message: null, lines, attemptErrors, attemptedRequests, transcript, saved };
 }
 
 /** Best-effort human-readable message for an HTTP-level (4xx/5xx) failure, from whatever shape the body actually has — never assumes a specific key exists. */
@@ -576,4 +593,33 @@ function extractHttpLevelMessage(json: unknown, jsonParseError: string | null, r
     return msg || JSON.stringify(json).slice(0, 2000);
   }
   return rawText.slice(0, 2000) || "(empty response body)";
+}
+
+/**
+ * Instant pricing (above) returns prices but Salesforce doesn't store them, so the quote keeps CalculationStatus NotStarted and empty
+ * Net prices. Place Sales Transaction with pricingPref Force makes Salesforce price AND save the quote (the same as pricing it in the
+ * Salesforce UI). When Salesforce says it can't find the price ("refresh the Decision Tables"), the Price Book Entry tables are older
+ * than a new price: they are refreshed once and the save is retried. Never throws — the outcome is reported.
+ */
+export async function savePricesOnQuote(client: SalesforceClient, quoteId: string): Promise<NonNullable<RepricingSummary["saved"]>> {
+  try {
+    const [{ rampApiFor }, { repriceQuote: placeForce }, fresh] = await Promise.all([
+      import("@/lib/ramp/server/api"), import("@/lib/ramp/server/runner"), import("@/lib/pricing/pricingDataFreshness"),
+    ]);
+    const api = rampApiFor(client, client.apiVersion);
+    let r = await placeForce(api, quoteId);
+    let refreshedPricingData: string | null = null;
+    if (!r.ok && !r.waiting && fresh.STALE_PRICING_MESSAGE.test(r.message)) {
+      const lines = await client.query<{ Product2Id: string }>(`SELECT Product2Id FROM QuoteLineItem WHERE QuoteId = '${soqlEscape(quoteId)}'`).then(x => x.records).catch(() => []);
+      const stale = await fresh.stalePricingDataFor(api, lines.map(l => l.Product2Id));
+      if (stale.tables.length) {
+        const rr = await fresh.refreshPricingTables(api, stale.tables, { sleep: ms => new Promise<void>(res => setTimeout(res, ms)), waitMs: 60_000 });
+        refreshedPricingData = fresh.describeRefresh(rr);
+        if (rr.refreshed.length) r = await placeForce(api, quoteId);
+      }
+    }
+    return { ok: r.ok, waiting: r.waiting, message: r.message, refreshedPricingData };
+  } catch (e) {
+    return { ok: false, waiting: false, message: `Saving the prices on the quote failed: ${e instanceof Error ? e.message : String(e)}`, refreshedPricingData: null };
+  }
 }

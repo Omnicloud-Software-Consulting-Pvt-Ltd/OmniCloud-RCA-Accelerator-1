@@ -3,8 +3,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import { Ic } from "@/components/data/dashboardShell";
-import { tokens, inputStyle, PrimaryButton, GhostButton, PageShell, FooterBar, Spinner, ErrorPanel, CodeBlock } from "@/components/data/quotes/shared";
-import BillingRecordForm, { BillingLinksEditor } from "@/components/data/billing/BillingRecordForm";
+import { tokens, GhostButton, Spinner, ErrorPanel, CodeBlock } from "@/components/data/quotes/shared";
+import {
+  RecordFormShell, RecordFormHeader, RecordFormBody, RecordFormFooter, RecordAiPrompt, RecordNotice, JsonPreviewSection,
+  RecordOutlineButton, RecordPrimaryButton,
+} from "@/components/forms/RecordForm";
+import BillingRecordForm, { BillingLinksEditor, billingRequiredProgress } from "@/components/data/billing/BillingRecordForm";
 import { ResolvedRecords } from "@/components/data/billing/BillingCreateWorkspace";
 import { Panel, IssueList, ValidationChecklist, PipelineSteps, LoadingRow, StatusPill } from "@/components/data/billing/billingUi";
 import { useSalesforceSuccess } from "@/components/notifications/SalesforceSuccessContext";
@@ -17,8 +21,8 @@ import type {
   BillingReferenceValue, BillingUpdateResponse, BillingValidationResult,
 } from "@/lib/billing/types";
 import { Disclosure, DISCLOSURE_LABELS, WarningsDisclosure, ConfigNotesDisclosure } from "@/components/ui/Disclosure";
-import PromptGuide from "@/components/ai/PromptGuide";
 import { billingPromptGuides } from "@/lib/ai/promptGuides/billing";
+import { RecordPreviewScreen, RecordSuccessScreen, type ReviewCheck } from "@/components/forms/RecordReview";
 
 /** Edit-prompt examples per module — phrased as changes to the open record. */
 const EDIT_EXAMPLES: Record<string, string[]> = {
@@ -78,6 +82,9 @@ export default function BillingEditWorkspace({ isDark, moduleKey, recordId, onCa
   const [error, setError] = useState<ErrorPanelDataLike | null>(null);
   const [touched, setTouched] = useState(false);
   const [showTechnical, setShowTechnical] = useState(false);
+  // Save Changes → Preview Record → Save → "<X> Updated".
+  const [previewing, setPreviewing] = useState(false);
+  const [saved, setSaved] = useState<BillingUpdateResponse | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -151,7 +158,7 @@ export default function BillingEditWorkspace({ isDark, moduleKey, recordId, onCa
         message: `${res.name}: ${res.changes.map(c => `${c.label} ${c.from ?? "—"} → ${c.to ?? "—"}`).join(" · ")}`,
         records: [{ objectApiName: schema?.sobject ?? "", recordId: res.id, recordName: res.name, salesforceUrl: res.salesforceUrl }],
       });
-      onSaved(res.id);
+      setSaved(res);
     } catch (err) {
       const panel = toBillingErrorPanel(err, `Salesforce didn't save the ${def.singular} changes`);
       setError(panel);
@@ -165,6 +172,59 @@ export default function BillingEditWorkspace({ isDark, moduleKey, recordId, onCa
   if (loadError) return <div style={{ padding: 20 }}><ErrorPanel isDark={isDark} error={loadError} /></div>;
   if (!ctx || !schema || !draft) return <div style={{ padding: 20 }}><LoadingRow isDark={isDark} label={`Loading ${def.singular} from Salesforce…`} /></div>;
 
+  /* ── Record Updated ── */
+  if (saved) {
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel={def.singular}
+        title={`${def.singular} Updated`}
+        recordId={saved.id}
+        recordName={saved.name}
+        salesforceUrl={saved.salesforceUrl}
+        message={`${saved.changes.length} change${saved.changes.length === 1 ? "" : "s"} saved to Salesforce.`}
+        onReturn={() => onSaved(saved.id)}
+        returnLabel={`View ${def.singular}`}
+      >
+        {saved.changes.length > 0 && (
+          <Panel isDark={isDark} title="Changes saved" icon="edit"><ChangeList isDark={isDark} changes={saved.changes} /></Panel>
+        )}
+      </RecordSuccessScreen>
+    );
+  }
+
+  /* ── Preview Record (changes) ── */
+  if (previewing) {
+    const tr = isCurrent ? validation!.transition : null;
+    const checks: ReviewCheck[] = [
+      ...(isCurrent ? validation!.checks : []).filter(c => c.status !== "skipped").map(c => ({ ok: c.status === "passed", text: <>{c.label}{c.detail ? <span style={{ opacity: 0.75 }}> — {c.detail}</span> : null}</> })),
+      ...(isCurrent ? validation!.issues : []).filter(i => i.severity !== "error").map(i => ({ ok: false, icon: "info", text: i.message })),
+      ...(tr ? [{ ok: tr.ready, text: tr.ready ? `Status ${tr.from ?? "—"} → ${tr.to ?? "—"}: ready` : `Status ${tr.from ?? "—"} → ${tr.to ?? "—"} blocked: ${tr.blockers.join("; ")}` }] : []),
+      { ok: true, icon: "info", text: `Updates the existing ${schema.sobject} record ${recordId} (same Id) in one all-or-nothing request.` },
+    ];
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel={def.singular}
+        recordName={ctx.name}
+        icon={def.icon}
+        fields={changes.map(c => ({ label: c.kind === "link" || c.kind === "unlink" ? `${c.label} link` : c.label, value: <><span style={{ textDecoration: "line-through", opacity: 0.6 }}>{c.from ?? "—"}</span> → <strong>{c.to ?? "—"}</strong></> }))}
+        checks={checks}
+        checksTitle="VALIDATION CHECKS"
+        saving={busy === "save"}
+        savingLabel="Saving…"
+        createLabel="Save Changes"
+        disabled={!canSave && busy !== "save"}
+        error={error ? <><strong>{error.title}:</strong> {error.message}</> : undefined}
+        onBack={() => { setPreviewing(false); setError(null); }}
+        onCancel={onCancel}
+        onCreate={() => { void save(); }}
+      >
+        {error && <ErrorPanel isDark={isDark} error={error} />}
+      </RecordPreviewScreen>
+    );
+  }
+
   const transition = isCurrent ? validation!.transition : null;
   const errorCount = isCurrent ? validation!.issues.filter(i => i.severity === "error").length : 0;
   const stateLabel = busy === "save" ? { text: "Saving to Salesforce…", color: t.accent }
@@ -174,36 +234,38 @@ export default function BillingEditWorkspace({ isDark, moduleKey, recordId, onCa
     : validation!.valid ? { text: `✓ Valid — ${changes.length} change${changes.length === 1 ? "" : "s"} ready to save`, color: "#00C875" }
     : { text: `✗ ${errorCount} issue${errorCount > 1 ? "s" : ""} to fix`, color: t.error };
 
+  const header = (
+    <RecordFormHeader
+      isDark={isDark}
+      icon={<Ic n={def.icon} s={12} />}
+      title={`Edit ${def.singular}: ${ctx.name}`}
+      badges={<>
+        <span style={{ fontSize: 9.5, fontWeight: 800, letterSpacing: 0.4, color: t.warn, border: `1px solid ${t.warn}60`, borderRadius: 999, padding: "1px 7px" }}>EDITING</span>
+        <StatusPill status={ctx.status} isDark={isDark} />
+        <a href={ctx.salesforceUrl} target="_blank" rel="noopener noreferrer" style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10.5, fontWeight: 600, color: t.accent, textDecoration: "none" }}>
+          <Ic n="external-link" s={11} /> Open in Salesforce
+        </a>
+      </>}
+      subtitle={<>{schema.sobject} · <code>{recordId}</code>{ctx.lastModifiedDate ? ` · last modified ${formatRelativeTime(ctx.lastModifiedDate)}` : ""}</>}
+      onCancel={onCancel}
+      progress={billingRequiredProgress(schema, draft, "edit")}
+    />
+  );
+
   const footer = (
-    <FooterBar isDark={isDark}>
-      <GhostButton label="Cancel" icon="x" isDark={isDark} onClick={onCancel} />
-      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-        <span style={{ fontSize: 12, fontWeight: 700, color: stateLabel.color, display: "inline-flex", alignItems: "center", gap: 6 }}>
-          {(busy === "validate" || busy === "save") && <Spinner isDark={isDark} size={12} />}{stateLabel.text}
-        </span>
-        <GhostButton label={busy === "validate" ? "Validating…" : "Validate Changes"} icon="check-circle" isDark={isDark} disabled={!!busy || !dirty} onClick={() => { setTouched(true); void runValidation(draft, links); }} />
-        <PrimaryButton label={busy === "save" ? "Saving…" : "Save Changes"} icon="save" isDark={isDark} disabled={!canSave} onClick={save} />
-      </div>
-    </FooterBar>
+    <RecordFormFooter
+      isDark={isDark}
+      onCancel={onCancel}
+      note={<span style={{ fontWeight: 700, color: stateLabel.color, display: "inline-flex", alignItems: "center", gap: 6 }}>{(busy === "validate" || busy === "save") && <Spinner isDark={isDark} size={12} />}{stateLabel.text}</span>}
+    >
+      <RecordOutlineButton isDark={isDark} label={busy === "validate" ? "Validating…" : "Validate Changes"} icon="check-circle" disabled={!!busy || !dirty} onClick={() => { setTouched(true); void runValidation(draft, links); }} />
+      <RecordPrimaryButton isDark={isDark} label="Save Changes" icon="save" disabled={!canSave} onClick={() => { setError(null); setPreviewing(true); }} />
+    </RecordFormFooter>
   );
 
   return (
-    <PageShell footer={footer}>
-      <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
-        {/* ── Header ── */}
-        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-          <div>
-            <div style={{ fontSize: 10.5, fontWeight: 700, color: t.dim, textTransform: "uppercase", letterSpacing: 0.4 }}>Edit {def.singular} · {schema.sobject}</div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 18, fontWeight: 800, color: t.heading, letterSpacing: "-0.02em" }}>{ctx.name}</span>
-              <StatusPill status={ctx.status} isDark={isDark} />
-            </div>
-            <div style={{ fontSize: 11.5, color: t.dim }}>Salesforce record <code>{recordId}</code>{ctx.lastModifiedDate ? ` · last modified ${formatRelativeTime(ctx.lastModifiedDate)}` : ""}</div>
-          </div>
-          <a href={ctx.salesforceUrl} target="_blank" rel="noopener noreferrer" style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "7px 13px", borderRadius: 9, fontSize: 12.5, fontWeight: 600, color: t.accent, textDecoration: "none", border: `1px solid ${t.border}` }}>
-            <Ic n="external-link" s={13} /> Open in Salesforce
-          </a>
-        </div>
+    <RecordFormShell header={header} footer={footer}>
+      <RecordFormBody>
 
         {/* ── Configuration health (from Salesforce) ── */}
         {ctx.health.length > 0 && (
@@ -211,7 +273,7 @@ export default function BillingEditWorkspace({ isDark, moduleKey, recordId, onCa
             {ctx.health.map((h, i) => {
               const c = h.status === "ok" ? "#00C875" : h.status === "warning" ? t.warn : t.error;
               return (
-                <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: t.body, padding: "7px 12px", borderRadius: 10, border: `1px solid ${c}45`, background: `${c}0c` }}>
+                <div key={i} className="rounded-xl" style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: t.body, padding: "10px 16px", border: `1px solid ${c}40`, background: `${c}12` }}>
                   <span style={{ color: c, display: "inline-flex" }}><Ic n={HEALTH_ICON[h.status]} s={13} /></span>{h.message}
                 </div>
               );
@@ -219,32 +281,34 @@ export default function BillingEditWorkspace({ isDark, moduleKey, recordId, onCa
           </div>
         )}
         {ctx.recordLock && (
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, fontWeight: 600, color: t.body, padding: "10px 14px", borderRadius: 12, border: `1px solid ${t.error}55`, background: `${t.error}0e` }}>
-            <span style={{ color: t.error, display: "inline-flex" }}><Ic n="lock" s={14} /></span>{ctx.recordLock}
-          </div>
+          <RecordNotice isDark={isDark} tone="error">{ctx.recordLock}</RecordNotice>
         )}
 
         {/* ── AI Edit Prompt ── */}
         {!ctx.recordLock && (
-          <div style={{ borderRadius: 16, padding: 16, border: `1px solid ${t.accent}45`, background: isDark ? "linear-gradient(135deg, rgba(0,212,255,0.08), rgba(30,144,255,0.04))" : "linear-gradient(135deg, rgba(0,152,204,0.07), rgba(9,104,211,0.03))" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, fontWeight: 800, color: t.heading }}>
-              <span style={{ color: t.accent, display: "inline-flex" }}><Ic n="sparkles" s={15} /></span> AI Edit Prompt
-              <span style={{ fontSize: 10.5, fontWeight: 700, color: t.dim, border: `1px solid ${t.border}`, borderRadius: 999, padding: "1px 8px" }}>OPTIONAL</span>
-            </div>
-            <div style={{ fontSize: 12, color: t.dim, margin: "4px 0 10px" }}>Describe what you want to change. The AI updates the fields below from Salesforce data — nothing is saved until you review, validate and press Save Changes.</div>
-            <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
-              <textarea value={prompt} onChange={e => setPrompt(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void analyze(); }} rows={2}
-                placeholder="Describe what you want to change…" style={{ ...inputStyle(t), flex: "1 1 380px", resize: "vertical", fontSize: 13.5 }} />
-              <PrimaryButton label={busy === "analyze" ? "Analyzing…" : "Analyze & Verify"} icon="sparkles" isDark={isDark} disabled={!prompt.trim() || !!busy} onClick={analyze} />
-            </div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }}>
-              {(EDIT_EXAMPLES[moduleKey] ?? []).map(ex => (
-                <button key={ex} onClick={() => setPrompt(ex)} style={{ fontSize: 11.5, padding: "5px 11px", borderRadius: 999, border: `1px solid ${t.border}`, background: t.surface, color: t.body, cursor: "pointer", textAlign: "left" }}>{ex}</button>
-              ))}
-            </div>
-            {busy === "analyze" && <div style={{ marginTop: 10, display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: t.dim }}><Spinner isDark={isDark} size={13} /> Reading the requested changes, resolving records in Salesforce and validating…</div>}
-            <div style={{ marginTop: 10 }}><PromptGuide isDark={isDark} config={billingPromptGuides.editRecord} onUseExample={setPrompt} /></div>
-          </div>
+          <RecordAiPrompt
+            isDark={isDark}
+            subject={`changes to this ${def.singular.toLowerCase()}`}
+            prompt={prompt}
+            onPromptChange={setPrompt}
+            onGenerate={() => { if (!busy) void analyze(); }}
+            generating={busy === "analyze"}
+            generateLabel="Analyze & Verify"
+            rows={2}
+            placeholder="Describe what you want to change…"
+            guide={billingPromptGuides.editRecord}
+            status={busy === "analyze"
+              ? <span style={{ fontSize: 11, color: t.dim }}>Reading the requested changes, resolving records in Salesforce and validating…</span>
+              : <span style={{ fontSize: 10.5, color: t.dim }}>The AI updates the fields below — nothing is saved until you review, validate and press Save Changes.</span>}
+          >
+            {(EDIT_EXAMPLES[moduleKey] ?? []).length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {(EDIT_EXAMPLES[moduleKey] ?? []).map(ex => (
+                  <button key={ex} type="button" onClick={() => setPrompt(ex)} style={{ fontSize: 11, padding: "4px 10px", borderRadius: 999, border: `1px solid ${t.border}`, background: "transparent", color: t.body, cursor: "pointer", textAlign: "left" }}>{ex}</button>
+                ))}
+              </div>
+            )}
+          </RecordAiPrompt>
         )}
 
         {error && <ErrorPanel isDark={isDark} error={error} />}
@@ -277,10 +341,7 @@ export default function BillingEditWorkspace({ isDark, moduleKey, recordId, onCa
         )}
 
         {/* ── The same Salesforce-backed form, loaded with the record's live values ── */}
-        <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
-          <span style={{ fontSize: 14, fontWeight: 800, color: t.heading }}>{def.singular}</span>
-          <span style={{ fontSize: 11.5, color: t.dim }}>Current Salesforce values. Changed fields are marked; locked fields show why Salesforce won&apos;t allow the change.</span>
-        </div>
+        <p style={{ fontSize: 11, color: t.dim, margin: 0 }}>Current Salesforce values. Changed fields are marked; locked fields show why Salesforce won&apos;t allow the change.</p>
         <BillingRecordForm
           isDark={isDark} schema={schema} draft={draft} path=""
           onChange={d => { setDraft(d); setTouched(true); }}
@@ -355,14 +416,23 @@ export default function BillingEditWorkspace({ isDark, moduleKey, recordId, onCa
                 <ResolvedRecords isDark={isDark} refs={validation!.references} />
               </Disclosure>
             </div>
-            <div style={{ marginTop: 12 }}>
-              <GhostButton label={showTechnical ? "Hide technical details" : "Show update payload & technical details"} icon="terminal" isDark={isDark} onClick={() => setShowTechnical(v => !v)} />
-              {showTechnical && <div style={{ marginTop: 8 }}><CodeBlock open isDark={isDark} data={{ recordId, draft, links, aiStructuredResponse: analysis?.rawAi ?? null }} /></div>}
-            </div>
+            {analysis && (
+              <div style={{ marginTop: 12 }}>
+                <GhostButton label={showTechnical ? "Hide AI structured response" : "Show AI structured response"} icon="terminal" isDark={isDark} onClick={() => setShowTechnical(v => !v)} />
+                {showTechnical && <div style={{ marginTop: 8 }}><CodeBlock open isDark={isDark} data={{ aiStructuredResponse: analysis.rawAi ?? null }} /></div>}
+              </div>
+            )}
           </Panel>
         )}
-      </div>
-    </PageShell>
+
+        {/* ── JSON Preview — the exact request Save Changes sends (hidden by default) ── */}
+        <JsonPreviewSection
+          isDark={isDark}
+          data={{ request: `PATCH /api/billing/${moduleKey}/${recordId}`, body: { draft, links } }}
+          description={<>The body Save Changes sends for this record (current form values and product/record links).</>}
+        />
+      </RecordFormBody>
+    </RecordFormShell>
   );
 }
 

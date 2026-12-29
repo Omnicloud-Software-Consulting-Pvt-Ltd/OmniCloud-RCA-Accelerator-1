@@ -192,9 +192,54 @@ export function billingStartMonth(x: { frequency: string | null; current: string
   return { required: true, current: x.current, boundary, expected, source: fromService ? "ServiceDate" : expected ? "EffectiveDate" : null };
 }
 
+/** The only Period Boundary that takes an explicit start month; with any other boundary Salesforce derives it from the start date. */
+export const DAY_OF_PERIOD_BOUNDARY = "DayOfPeriod";
+
+/**
+ * Pure: does this annual line still need a Period Boundary / Start Month? A line with a Period Boundary other than DayOfPeriod
+ * (Anniversary, AlignToCalendar…) is complete: Salesforce derives the start month from its start date, and REJECTS a Start Month
+ * there ("You can only specify Period Boundary Start Month when Period Boundary is Day of Period" — p13 order 00000154, 2026-11-19;
+ * p13 Anniversary lines with no month activated and got BillingStartMonth from the start date). A blank boundary still needs one
+ * (p10 order 00000149), and so does DayOfPeriod without a month.
+ */
+export function billingStartMonthNeeded(b: BillingStartMonth | undefined): boolean {
+  if (!b?.required) return false;
+  if (!b.boundary) return true;
+  return b.boundary === DAY_OF_PERIOD_BOUNDARY && !b.current;
+}
+
+/** Salesforce's refusal of a Start Month on a boundary other than DayOfPeriod — the write is retried without it. */
+export const START_MONTH_NOT_ALLOWED = /only specify Period Boundary Start Month when Period Boundary is Day of Period/i;
+
+type CompositeRequest = { method: string; url: string; referenceId: string; body?: unknown };
+type CompositeResult = { compositeResponse: { body: unknown; httpStatusCode: number; referenceId: string }[] };
+
+/** Pure: the same requests without PeriodBoundaryStartMonth on Order Products; null when none carried it. */
+export function withoutStartMonth(requests: CompositeRequest[]): CompositeRequest[] | null {
+  let changed = false;
+  const out = requests.map(r => {
+    if (!/\/sobjects\/OrderItem\//.test(r.url) || !r.body || typeof r.body !== "object" || !("PeriodBoundaryStartMonth" in r.body)) return r;
+    changed = true;
+    const { PeriodBoundaryStartMonth: _drop, ...rest } = r.body as Record<string, unknown>;
+    void _drop;
+    return { ...r, body: rest };
+  }).filter(r => !(r.body && typeof r.body === "object" && Object.keys(r.body).length === 0));
+  return changed ? out : null;
+}
+
+/** All-or-nothing composite write; when Salesforce refuses the Start Month for the line's boundary, retried once without it. */
+async function compositeWithStartMonthFallback(client: SalesforceClient, requests: CompositeRequest[]): Promise<{ res: CompositeResult; requests: CompositeRequest[] }> {
+  const send = (rs: CompositeRequest[]) => client.request<CompositeResult>("/composite", { method: "POST", body: JSON.stringify({ allOrNone: true, compositeRequest: rs }) });
+  const res = await send(requests);
+  const refused = res.compositeResponse.some(r => r.httpStatusCode >= 400 && JSON.stringify(r.body ?? "").match(START_MONTH_NOT_ALLOWED));
+  const retry = refused ? withoutStartMonth(requests) : null;
+  if (!retry?.length) return { res, requests };
+  return { res: await send(retry), requests: retry };
+}
+
 /** Pure: the OrderItem fields an annual line still needs (blank ones only — never overwritten); null when complete or unresolvable. */
 export function billingStartMonthPatch(b: BillingStartMonth | undefined): { PeriodBoundary?: string; PeriodBoundaryStartMonth?: string } | null {
-  if (!b?.required || (!b.current && !b.expected)) return null;
+  if (!billingStartMonthNeeded(b) || !b || (!b.current && !b.expected)) return null;
   const patch = { ...(!b.boundary && { PeriodBoundary: ANNUAL_PERIOD_BOUNDARY }), ...(!b.current && { PeriodBoundaryStartMonth: b.expected! }) };
   return Object.keys(patch).length ? patch : null;
 }
@@ -482,7 +527,7 @@ export async function loadOrderBilling(client: SalesforceClient, orderId: string
       boundary: f.periodBoundary ? sv(r[f.periodBoundary]) : null,
       serviceDate: f.itemServiceDate ? sv(r[f.itemServiceDate]) : null, effectiveDate: sv(o.EffectiveDate),
     });
-    if (startMonth.required && (!startMonth.current || !startMonth.boundary)) {
+    if (billingStartMonthNeeded(startMonth)) {
       const patch = billingStartMonthPatch(startMonth);
       if (!f.periodStartMonth || !f.periodBoundary) issues.push({ severity: "error", code: "BILLING_START_MONTH_UNAVAILABLE", message: `Annual billing needs a billing start month, but this user can't update the Order Product's Period Boundary / Period Boundary Start Month — Salesforce rejects the billing schedule ("Required fields are missing: billingStartMonth"). Check the user's field access to OrderItem.PeriodBoundary and OrderItem.PeriodBoundaryStartMonth.` });
       else if (!patch) issues.push({ severity: "error", code: "BILLING_START_MONTH_UNRESOLVED", message: `Annual billing needs a billing start month, and neither this Order Product's Service Date nor the Order Start Date is set to derive it from. Set the Order Start Date (or the Order Product's Start Date) or its Period Boundary Start Month in Salesforce.` });
@@ -689,7 +734,7 @@ export async function loadOrderBilling(client: SalesforceClient, orderId: string
   if (annualItems.length) check("billingStartMonth", "Annual billing start month set", needStartMonth.length ? "pending" : true,
     needStartMonth.length ? `${needStartMonth.length} annual Order Product(s) need their Period Boundary / Period Boundary Start Month — Salesforce requires a billing start month for annual billing schedules.` : annualItems.map(i => {
       const b = i.billingStartMonth!; const patch = billingStartMonthPatch(b);
-      return `${i.product?.name ?? "Order Product"}: ${patch ? (activated ? `${patch.PeriodBoundary ?? b.boundary} / month ${patch.PeriodBoundaryStartMonth ?? b.current} (set when schedules are requested)` : "unresolved") : b.current ? `${b.boundary ?? "—"} / month ${b.current}` : "unresolved"}`;
+      return `${i.product?.name ?? "Order Product"}: ${patch ? (activated ? `${patch.PeriodBoundary ?? b.boundary} / month ${patch.PeriodBoundaryStartMonth ?? b.current} (set when schedules are requested)` : "unresolved") : b.current ? `${b.boundary ?? "—"} / month ${b.current}` : b.boundary && !billingStartMonthNeeded(b) ? `${b.boundary} / month from the start date (${b.expected ?? "derived by Salesforce"})` : "unresolved"}`;
     }).join(", "));
   const needEndDate = items.filter(i => i.pendingActions.includes("billing-end-date"));
   const termItems = items.filter(i => i.billingEndDate?.required);
@@ -746,7 +791,7 @@ export async function loadOrderBilling(client: SalesforceClient, orderId: string
   const failedJob = !schedules.length ? jobs.find(j => /failure/i.test(j.status ?? "")) : undefined;
   const untreated = items.filter(i => !i.treatment.current);
   // Annual lines whose billing start month can't be supplied: the action would fail with "Required fields are missing: billingStartMonth".
-  const noStartMonth = items.filter(i => i.treatment.current && i.billingStartMonth?.required && (!i.billingStartMonth.current || !i.billingStartMonth.boundary)
+  const noStartMonth = items.filter(i => i.treatment.current && billingStartMonthNeeded(i.billingStartMonth)
     && (!f.periodStartMonth || !f.periodBoundary || !billingStartMonthPatch(i.billingStartMonth)));
   // Term-defined lines whose end date can't be supplied: the action would fail with "When the billing method is OrderAmount, the end date can't be null".
   const noEndDate = items.filter(i => i.treatment.current && i.billingEndDate?.required && (i.billingEndDate.invalid || (!i.billingEndDate.current && (!f.itemEndDateUpdateable || !billingEndDatePatch(i.billingEndDate)))));
@@ -884,24 +929,171 @@ export async function applyOrderBillingSetup(client: SalesforceClient, orderId: 
   [...patches.entries()].forEach(([id, body], i) => requests.push({ method: "PATCH", url: `${base}/sobjects/OrderItem/${id}`, referenceId: `item_${i}`, body }));
   if (requests.length === 0) return { ok: true, state, message: "Nothing to apply — the order is already set up." };
 
-  const res = await client.request<{ compositeResponse: { body: unknown; httpStatusCode: number; referenceId: string }[] }>("/composite", { method: "POST", body: JSON.stringify({ allOrNone: true, compositeRequest: requests }) });
+  const { res, requests: sent } = await compositeWithStartMonthFallback(client, requests);
+  if (sent !== requests) summary.push("Salesforce derives the billing start month from the start date for this Period Boundary — Start Month left blank");
   const failures = res.compositeResponse.filter(r => r.httpStatusCode >= 400);
   if (failures.length) {
     const items: SalesforceErrorItem[] = failures.flatMap(x => (Array.isArray(x.body) ? (x.body as SalesforceErrorItem[]) : [{ message: String(x.body) }]));
     const sum = summarizeSalesforceErrors(items, { objectLabel: "Order Product" });
-    return { ok: false, status: 400, code: sum.code ?? "SALESFORCE_ERROR", error: `Nothing was saved. ${sum.message}`, possibleCause: sum.possibleCause, state, technical: { requests, response: res.compositeResponse } };
+    return { ok: false, status: 400, code: sum.code ?? "SALESFORCE_ERROR", error: `Nothing was saved. ${sum.message}`, possibleCause: sum.possibleCause, state, technical: { requests: sent, response: res.compositeResponse } };
   }
   return { ok: true, state: await loadOrderBilling(client, orderId), message: summary.join(" · ") };
 }
 
 /** Full server-side re-validation, then activation through the existing Orders activation logic; re-reads Salesforce afterwards. */
-export async function activateOrderForBilling(client: SalesforceClient, orderId: string, stateToken?: string | null): Promise<MutationOutcome> {
+/**
+ * Salesforce refuses to activate an order whose prices aren't current ("The prices aren't currently up to date on this Order. Click
+ * Reprice All") — and createOrderFromQuote always leaves the order CompletedWithoutPricing (verified p10 order 00000166, 2026-11-17).
+ * This does what "Reprice All" does: Place Sales Transaction with pricingPref Force on the order (the Asset Lifecycle module's
+ * request), then waits until Salesforce reports the order priced after the request. Never claims success without that read-back.
+ */
+const ORDER_PRICED = /^CompletedWith(Pricing|Tax)$/i;
+const ORDER_PRICING_FAILED = /Failed|Failure|Error/i;
+type OrderPricing = { calculationStatus: string | null; lastPricedDate: string | null };
+const pricedSince = (p: OrderPricing, at: string) => ORDER_PRICED.test(p.calculationStatus ?? "") && !!p.lastPricedDate && Date.parse(p.lastPricedDate) >= Date.parse(at) - 5000;
+
+export async function ensureOrderPriced(client: SalesforceClient, orderId: string, opts: { waitMs?: number; sleep?: (ms: number) => Promise<void>; force?: boolean } = {}): Promise<{ ok: true; repriced: boolean } | { ok: false; error: string }> {
+  const read = async (): Promise<OrderPricing> => {
+    const r = (await client.query<{ CalculationStatus?: string | null; LastPricedDate?: string | null }>(`SELECT CalculationStatus, LastPricedDate FROM Order WHERE Id = '${soqlEscape(orderId)}'`)).records[0];
+    return { calculationStatus: r?.CalculationStatus ?? null, lastPricedDate: r?.LastPricedDate ?? null };
+  };
+  if (!opts.force && ORDER_PRICED.test((await read()).calculationStatus ?? "")) return { ok: true, repriced: false };
+  const at = new Date().toISOString();
+  let body: unknown;
+  try {
+    body = await client.connectPost("/rev/sales-transaction/actions/place", {
+      pricingPref: "Force",
+      graph: { graphId: "updateOrder", records: [{ referenceId: orderId, record: { attributes: { type: "Order", method: "PATCH", id: orderId } } }] },
+    });
+  } catch (err) {
+    return { ok: false, error: `Salesforce couldn't re-price the order before activation (Reprice All): ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const b = (body ?? {}) as { success?: boolean; errors?: { message?: string }[] };
+  if (b.success === false) return { ok: false, error: `Salesforce couldn't re-price the order before activation (Reprice All): ${(b.errors ?? []).map(e => e.message).filter(Boolean).join("; ") || "no reason given"}` };
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)));
+  const until = Date.now() + (opts.waitMs ?? 30_000);
+  for (;;) {
+    const p = await read();
+    if (pricedSince(p, at)) return { ok: true, repriced: true };
+    if (ORDER_PRICING_FAILED.test(p.calculationStatus ?? "")) return { ok: false, error: `Salesforce couldn't price the order (CalculationStatus ${p.calculationStatus}) — open it in Salesforce and check the line prices.` };
+    if (Date.now() >= until) return { ok: false, error: `Salesforce is still pricing the order (CalculationStatus ${p.calculationStatus ?? "unknown"}) — activate again in a moment.` };
+    await sleep(2000);
+  }
+}
+
+/** Order lines whose price no longer matches the quote line they came from (OrderItem.QuoteLineItemId). */
+export interface QuotePriceDrift {
+  quoteId: string; quoteNumber: string | null; procedure: string | null; quoteTotal: number | null; orderTotal: number | null; lines: { product: string | null; quote: number; order: number }[];
+  /** Price adjustment rows for the drifted products that start AFTER the order's EffectiveDate (so Salesforce skips them on the order). */
+  lateRows?: { product: string | null; object: string; effectiveFrom: string }[];
+  effectiveDate?: string | null;
+}
+
+/** Adjustment rows (attribute / bundle / tier) for these products whose EffectiveFrom is after the order's EffectiveDate. Read-only. */
+export async function adjustmentsStartingAfter(client: SalesforceClient, productIds: string[], effectiveDate: string): Promise<{ product: string | null; object: string; effectiveFrom: string }[]> {
+  if (!productIds.length) return [];
+  const ids = [...new Set(productIds)].map(id => `'${soqlEscape(id)}'`).join(",");
+  const at = `${effectiveDate.slice(0, 10)}T00:00:00Z`;
+  const sources = [
+    { object: "AttributeBasedAdjustment", product: "ProductId", name: "Product.Name" },
+    { object: "BundleBasedAdjustment", product: "ProductId", name: "Product.Name" },
+    { object: "PriceAdjustmentTier", product: "Product2Id", name: "Product2.Name" },
+  ];
+  const out: { product: string | null; object: string; effectiveFrom: string }[] = [];
+  for (const src of sources) {
+    const rows = await client.query<Record<string, unknown>>(`SELECT ${src.name}, EffectiveFrom FROM ${src.object} WHERE ${src.product} IN (${ids}) AND EffectiveFrom > ${at} AND (EffectiveTo = null OR EffectiveTo > ${at}) LIMIT 50`).then(r => r.records).catch(() => [] as Record<string, unknown>[]);
+    for (const r of rows) out.push({ object: src.object, effectiveFrom: String(r.EffectiveFrom), product: ((r[src.name.split(".")[0]] as Record<string, unknown> | undefined)?.Name as string) ?? null });
+  }
+  return out;
+}
+
+/**
+ * Compares every order line created from a quote line with that quote line's net total. Salesforce re-prices an order with the
+ * org's default pricing route, which can differ from the procedure that priced the quote (e.g. a quote routed to its own
+ * procedure by a Quote procedure plan) — so the order's prices can silently change before activation. Null when the order
+ * didn't come from a quote. Tolerance: half a unit at the order currency's decimals (read from the org).
+ */
+export async function quotePriceDrift(client: SalesforceClient, orderId: string): Promise<QuotePriceDrift | null> {
+  const [o] = (await client.query<Record<string, unknown>>(`SELECT QuoteId, Quote.QuoteNumber, Quote.GrandTotal, TotalAmount, EffectiveDate FROM Order WHERE Id = '${soqlEscape(orderId)}'`)).records;
+  const quoteId = typeof o?.QuoteId === "string" ? o.QuoteId : null;
+  if (!quoteId) return null;
+  const rows = (await client.queryAll<Record<string, unknown>>(`SELECT Product2Id, Product2.Name, TotalPrice, QuoteLineItemId, QuoteLineItem.NetTotalPrice FROM OrderItem WHERE OrderId = '${soqlEscape(orderId)}' AND QuoteLineItemId != null`));
+  const iso = await client.query<Record<string, unknown>>(`SELECT CurrencyIsoCode FROM Order WHERE Id = '${soqlEscape(orderId)}'`).then(r => (r.records[0]?.CurrencyIsoCode as string) ?? null).catch(() => null);
+  const { currencyDecimals, quotePricingProcedure } = await import("@/lib/pricing/server/quoteReconciliation");
+  const tol = 0.5 * 10 ** -(await currencyDecimals(client, iso));
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const lines = rows.flatMap(r => {
+    const q = num((r.QuoteLineItem as Record<string, unknown> | undefined)?.NetTotalPrice), ord = num(r.TotalPrice);
+    return q !== null && ord !== null && Math.abs(q - ord) > tol ? [{ product: ((r.Product2 as Record<string, unknown> | undefined)?.Name as string) ?? null, quote: q, order: ord, productId: String(r.Product2Id ?? "") }] : [];
+  });
+  const effectiveDate = typeof o.EffectiveDate === "string" ? o.EffectiveDate : null;
+  const lateRows = lines.length && effectiveDate ? await adjustmentsStartingAfter(client, lines.map(l => l.productId).filter(Boolean), effectiveDate).catch(() => []) : [];
+  const { SELECTOR } = await import("@/lib/pricing-rules/formula-pricing/selector");
+  const procedure = lines.length ? await quotePricingProcedure(client, quoteId, SELECTOR.fieldApiName).catch(() => null) : null;
+  const quote = o.Quote as Record<string, unknown> | undefined;
+  return { quoteId, quoteNumber: (quote?.QuoteNumber as string) ?? null, procedure, quoteTotal: num(quote?.GrandTotal), orderTotal: num(o.TotalAmount), lines: lines.map(({ productId: _p, ...l }) => l), lateRows, effectiveDate };
+}
+
+function lateRowsCause(d: QuotePriceDrift): string {
+  const list = [...new Set(d.lateRows!.map(r => `${r.product ?? "product"} (${r.object}, from ${r.effectiveFrom})`))].slice(0, 6).join("; ");
+  return `Salesforce prices an order as of its Order Start Date (${d.effectiveDate}), and these price adjustment rows only start later that day or after: ${list}. Quotes are priced as of "now", so the quote got these adjustments and the order didn't. Move those rows' Effective From to the start of the day (or earlier), refresh the pricing decision tables, then price the order again.`;
+}
+
+/**
+ * Prices a Draft order with its quote's pricing procedure: sets up order routing for that procedure (Order field, context
+ * mapping, Order procedure plan — a configuration change, so only on the user's explicit request), copies the procedure to the
+ * order, re-prices it and reports whether its lines now match the quote. Nothing is activated.
+ */
+export async function routeOrderToQuoteProcedure(client: SalesforceClient, orderId: string, stateToken?: string | null): Promise<MutationOutcome> {
+  const state = await loadOrderBilling(client, orderId);
+  const s = stale(state, stateToken); if (s) return s;
+  if (state.order.activated) return { ok: false, status: 409, code: "ORDER_ALREADY_ACTIVATED", error: "The order is activated — Salesforce doesn't re-price an activated order.", state };
+  const { ensureOrderRouting, orderProcedure, stampOrderProcedure } = await import("@/lib/pricing-rules/formula-pricing/server/orderRouting");
+  const p = await orderProcedure(client, orderId);
+  if (!p.quoteProcedure) return { ok: false, status: 422, code: "NO_QUOTE_PROCEDURE", error: p.quoteId ? "The order's quote has no Pricing Procedure — it's priced with the org's default procedure, like the order." : "The order wasn't created from a quote.", state };
+  const setup = await ensureOrderRouting(client, p.quoteProcedure);
+  if (!setup.ready) return { ok: false, status: 422, code: "ORDER_ROUTING_FAILED", error: `Orders couldn't be routed to ${p.quoteProcedure}: ${setup.problems.join(" ") || "the setup couldn't be verified."}`, technical: setup, state: await loadOrderBilling(client, orderId) };
+  const stamp = await stampOrderProcedure(client, orderId);
+  const priced = await ensureOrderPriced(client, orderId, { force: true });
+  if (!priced.ok) return { ok: false, status: 422, code: "ORDER_REPRICE_FAILED", error: priced.error, technical: setup, state: await loadOrderBilling(client, orderId) };
+  const drift = await quotePriceDrift(client, orderId).catch(() => null);
+  const after = await loadOrderBilling(client, orderId);
+  const done = [...setup.steps, stamp.stamped ? `Order Pricing Procedure set to ${p.quoteProcedure}.` : null, "Salesforce re-priced the order."].filter(Boolean).join(" ");
+  if (drift?.lines.length) return { ok: false, status: 409, code: "ORDER_PRICES_DIFFER_FROM_QUOTE", technical: drift, state: after, possibleCause: drift.lateRows?.length ? lateRowsCause(drift) : null, error: `${done} ${drift.lines.length} line(s) still differ from quote ${drift.quoteNumber ?? drift.quoteId}: ${drift.lines.slice(0, 6).map(l => `${l.product ?? "line"}: quote ${l.quote} → order ${l.order}`).join("; ")}.` };
+  return { ok: true, state: after, message: `${done} Every order line now matches quote ${drift?.quoteNumber ?? ""} (order total ${drift?.orderTotal ?? "?"}).`.replace(/ +/g, " ") };
+}
+
+export async function activateOrderForBilling(client: SalesforceClient, orderId: string, stateToken?: string | null, opts: { acceptPriceChanges?: boolean } = {}): Promise<MutationOutcome> {
   const state = await loadOrderBilling(client, orderId);
   const s = stale(state, stateToken); if (s) return s;
   if (state.order.activated) return { ok: true, state, message: "The order is already activated." };
   if (!state.readiness.ready) {
     const first = state.readiness.blockerDetails[0];
     return { ok: false, status: 422, code: state.readiness.taxStatus !== "READY" && state.readiness.taxStatus !== "NOT_APPLICABLE" ? state.readiness.taxStatus : "BILLING_NOT_READY", error: first?.message ?? state.readiness.blockers[0] ?? "Billing setup isn't complete — apply the pending Order Actions / Billing Treatments first.", state, blockers: state.readiness.blockerDetails };
+  }
+  // An order from a quote priced by its own procedure: when the org already routes orders to that procedure, the order is
+  // priced with it too (the quote's procedure is copied to the order; no configuration change here).
+  const [{ stampOrderProcedure, ORDER_TARGET }, { syncPlanDefault }] = await Promise.all([import("@/lib/pricing-rules/formula-pricing/server/orderRouting"), import("@/lib/pricing-rules/formula-pricing/server/quoteRouting")]);
+  const stamp = await stampOrderProcedure(client, orderId).catch(() => null);
+  // Orders with a blank Pricing Procedure are priced by the order plan's catch-all: keep it on the org's CURRENT default.
+  const planDefault = await syncPlanDefault(client, ORDER_TARGET).catch(() => null);
+  const priced = await ensureOrderPriced(client, orderId, { force: stamp?.stamped === true || planDefault?.changed === true });
+  if (!priced.ok) return { ok: false, status: 422, code: "ORDER_REPRICE_FAILED", error: priced.error, state: await loadOrderBilling(client, orderId) };
+  // Activation is permanent: never activate silently at prices that differ from the quote the order came from.
+  if (!opts.acceptPriceChanges) {
+    const drift = await quotePriceDrift(client, orderId).catch(() => null);
+    if (drift?.lines.length) {
+      const list = drift.lines.slice(0, 6).map(l => `${l.product ?? "line"}: quote ${l.quote} → order ${l.order}`).join("; ");
+      return {
+        ok: false, status: 409, code: "ORDER_PRICES_DIFFER_FROM_QUOTE", technical: drift, state: await loadOrderBilling(client, orderId),
+        error: `Nothing was activated. Salesforce re-priced the order and ${drift.lines.length} line(s) no longer match quote ${drift.quoteNumber ?? drift.quoteId}${drift.procedure ? ` (priced with ${drift.procedure})` : ""}: ${list}${drift.lines.length > 6 ? "; …" : ""}. Order total ${drift.orderTotal ?? "?"} vs quote total ${drift.quoteTotal ?? "?"}.`,
+        possibleCause: drift.lateRows?.length
+          ? lateRowsCause(drift)
+          : drift.procedure && stamp?.routed
+          ? `The order was priced with ${drift.procedure} (the quote's procedure), but Salesforce still calculated different prices — the quote may have been priced before a change to the procedure or its pricing data. Reprice the quote and create a new order, or activate at the order's current prices.`
+          : `Salesforce prices orders through the org's default pricing route; ${drift.procedure ? `no procedure plan sends orders to ${drift.procedure}, so its own steps (custom formulas, attribute or other procedure-specific prices) aren't applied to the order. "Price the order with ${drift.procedure}" sets that up` : "the order's pricing procedure differs from the quote's"}. Activate only if the order's prices are acceptable.`,
+      };
+    }
   }
   const result = await activateOrder(client, orderId, "activate");
   const after = await loadOrderBilling(client, orderId);
@@ -1020,7 +1212,7 @@ export async function requestOrderBillingSchedules(client: SalesforceClient, ord
   if (itemPatches.size) {
     const base = `/services/data/v${normalizeApiVersionNumber(client.apiVersion)}`;
     const requests = [...itemPatches.entries()].map(([id, body], i) => ({ method: "PATCH", url: `${base}/sobjects/OrderItem/${id}`, referenceId: `item_${i}`, body }));
-    const patch = await client.request<{ compositeResponse: { body: unknown; httpStatusCode: number; referenceId: string }[] }>("/composite", { method: "POST", body: JSON.stringify({ allOrNone: true, compositeRequest: requests }) });
+    const { res: patch } = await compositeWithStartMonthFallback(client, requests);
     const failures = patch.compositeResponse.filter(r => r.httpStatusCode >= 400);
     if (failures.length) {
       const sum = summarizeSalesforceErrors(failures.flatMap(x => (Array.isArray(x.body) ? (x.body as SalesforceErrorItem[]) : [{ message: String(x.body) }])), { objectLabel: "Order Product" });

@@ -1,15 +1,16 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { tokens, inputStyle, PrimaryButton, GhostButton, ErrorPanel, Field } from "@/components/data/quotes/shared";
-import { Panel, Modal, LoadingRow } from "@/components/data/billing/billingUi";
+import { tokens, ErrorPanel } from "@/components/data/quotes/shared";
+import { RecordPreviewScreen, RecordSuccessScreen } from "@/components/forms/RecordReview";
+import { JsonPreviewSection, RecordAiPrompt, RecordField, RecordInput, RecordOutlineButton, RecordPrimaryButton, RecordSection, RecordSelect } from "@/components/forms/RecordForm";
+import { LoadingRow } from "@/components/data/billing/billingUi";
 import { Notice } from "@/components/data/billing/tax/taxUi";
 import { quoteApiGet, quoteApiPost, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
 import { toBillingErrorPanel } from "@/lib/billing/client";
 import { useNotify } from "@/components/notifications/SalesforceSuccessContext";
 import { ProductConfigurationPanel, UpdatePlanView, type UpdatePlanLike } from "@/components/data/products/ProductConfigViews";
 import type { ProductConfiguration, RecordRef, RelationKey, RelationRequest } from "@/lib/products/revenueConfig";
-import PromptGuide from "@/components/ai/PromptGuide";
 import { taxConfigPromptGuides } from "@/lib/ai/promptGuides/taxConfig";
 
 /**
@@ -45,7 +46,7 @@ export default function ProductConfigurationWorkspace({ isDark, initialProductId
   const [candidates, setCandidates] = useState<(RecordRef & { code: string | null })[]>([]);
   const [outcome, setOutcome] = useState<ExecuteResponse | null>(null);
   const notifier = useNotify();
-  const [confirming, setConfirming] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<ErrorPanelDataLike | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -69,20 +70,20 @@ export default function ProductConfigurationWorkspace({ isDark, initialProductId
       if (r.command.kind === "create") { setNote("That's a create request — use Products → Create Product (it supports tax and billing configuration too)."); return; }
       if (r.productId) setProductId(r.productId);
       if (r.configuration) setConfig(r.configuration);
-      if (r.plan) { setPlan(r.plan); setConfig(r.plan.before); const c = (r.command as { change?: Change }).change ?? {}; setChange({ relations: c.relations, unitOfMeasure: c.unitOfMeasure ?? null, unitPrice: c.unitPrice ?? null, priceBook: c.priceBook ?? null, ids: {} }); }
+      if (r.plan) { setPlan(r.plan); setConfig(r.plan.before); const c = (r.command as { change?: Change }).change ?? {}; setChange({ relations: c.relations, unitOfMeasure: c.unitOfMeasure ?? null, unitPrice: c.unitPrice ?? null, priceBook: c.priceBook ?? null, ids: {} }); setPreviewing(true); }
     } catch (err) { setError(toBillingErrorPanel(err, "The product request failed")); }
     finally { setBusy(null); }
   }
   async function preview(next: Change) {
     if (!productId) return;
     setBusy("Building the preview…"); setError(null); setOutcome(null);
-    try { const r = await quoteApiPost<{ plan: Plan }>("Preview product changes", `/api/sf/products/${encodeURIComponent(productId)}/configuration`, { action: "preview", change: next }); setPlan(r.plan); setChange(next); setConfig(r.plan.before); }
+    try { const r = await quoteApiPost<{ plan: Plan }>("Preview product changes", `/api/sf/products/${encodeURIComponent(productId)}/configuration`, { action: "preview", change: next }); setPlan(r.plan); setChange(next); setConfig(r.plan.before); setPreviewing(true); }
     catch (err) { setError(toBillingErrorPanel(err, "The preview failed")); }
     finally { setBusy(null); }
   }
   async function execute() {
     if (!productId || !change) return;
-    setConfirming(false); setBusy("Applying the changes in Salesforce and re-reading the product…"); setError(null);
+    setBusy("Applying the changes in Salesforce and re-reading the product…"); setError(null);
     try {
       const res = await fetch(`/api/sf/products/${encodeURIComponent(productId)}/configuration`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "execute", change }) });
       const r = (await res.json()) as ExecuteResponse & { error?: string };
@@ -93,54 +94,120 @@ export default function ProductConfigurationWorkspace({ isDark, initialProductId
     } catch (err) { setError(toBillingErrorPanel(err, "The update failed")); }
     finally { setBusy(null); }
   }
+  const blankForm = { taxPolicy: "", billingPolicy: "", unitOfMeasure: "", unitPrice: "" };
+  /** Back to the configuration view of the same product (keeps the re-read configuration). */
+  function backToConfiguration() { setPreviewing(false); setOutcome(null); setPlan(null); setChange(null); setNote(null); setError(null); setForm(blankForm); }
+  /** Start over with another product. */
+  function resetAll() { backToConfiguration(); setRef(""); setPrompt(""); setProductId(null); setConfig(null); setCandidates([]); }
   const pick = (key: RelationKey, id: string) => { if (change) void preview({ ...change, ids: { ...(change.ids ?? {}), [key]: id } }); };
   const canExecute = !!plan && plan.changes.length > 0 && plan.blockers.length === 0 && !outcome;
 
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <Panel isDark={isDark} title="Product Configuration" icon="package">
-        <div style={{ display: "grid", gap: 10 }}>
-          <div style={{ display: "flex", gap: 8, alignItems: "end", flexWrap: "wrap" }}>
-            <Field label="Product (name, code or Id)" isDark={isDark}><input value={ref} onChange={e => setRef(e.target.value)} placeholder="e.g. OmniCloud Prompt E2E Quantum Laptop 2026" style={{ ...inputStyle(t), minWidth: 340 }} /></Field>
-            <GhostButton label="Show configuration" icon="search" isDark={isDark} disabled={!ref.trim() || !!busy} onClick={() => void runCommand(`Show me the configuration of ${ref.trim()}`, null)} />
-          </div>
-          <Field label="Or ask (show / update)" isDark={isDark}><textarea value={prompt} onChange={e => setPrompt(e.target.value)} rows={2} placeholder='e.g. "Update OmniCloud Prompt E2E Quantum Laptop 2026 and assign the OmniCloud India Tax Policy."' style={{ ...inputStyle(t), width: "100%", resize: "vertical" }} /></Field>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>{EXAMPLES.map(x => <button key={x} type="button" onClick={() => setPrompt(x)} style={{ fontSize: 11, padding: "2px 8px", borderRadius: 6, border: `1px solid ${t.border}`, background: "transparent", color: t.dim, cursor: "pointer" }}>{x}</button>)}</div>
-          <div><PrimaryButton label="Run" icon="zap" isDark={isDark} disabled={!prompt.trim() || !!busy} onClick={() => void runCommand(prompt.trim())} /></div>
-          <div style={{ fontSize: 11.5, color: t.dim }}>Show is read-only. An update only changes what you asked for, shows before → after first, and runs after you confirm. Tax and Billing Policies are Product2 fields; treatments, items and the engine are related records resolved through the policy.</div>
-          <PromptGuide isDark={isDark} config={taxConfigPromptGuides.productConfiguration} onUseExample={setPrompt} />
+  const formChange: Change = { relations: { ...(form.taxPolicy ? { taxPolicy: form.taxPolicy } : {}), ...(form.billingPolicy ? { billingPolicy: form.billingPolicy } : {}) }, unitOfMeasure: form.unitOfMeasure || null, unitPrice: form.unitPrice || null, ids: {} };
+  const formDirty = !!(form.taxPolicy || form.billingPolicy || form.unitOfMeasure || form.unitPrice);
+  const requestPreview = productId
+    ? (plan && change
+      ? { request: `POST /api/sf/products/${productId}/configuration`, body: { action: "execute", change } }
+      : { request: `POST /api/sf/products/${productId}/configuration`, body: { action: "preview", change: formChange } })
+    : { request: "POST /api/sf/products/command", body: { prompt: prompt.trim(), productId } };
+
+  if (outcome?.success) {
+    const p = outcome.after?.product ?? config?.product ?? null;
+    return (
+      <RecordSuccessScreen
+        isDark={isDark} objectLabel="Product" title="Product Updated"
+        recordId={p?.id ?? productId} recordName={p?.name ?? null}
+        message="Applied in Salesforce and re-read to verify the change."
+        onCreateAnother={resetAll} createAnotherLabel="+ Update Another Product"
+        onReturn={backToConfiguration} returnLabel="Back to Configuration"
+      >
+        <div style={{ display: "grid", gap: 16 }}>
+          <UpdatePlanView isDark={isDark} plan={outcome.plan} />
+          {config && <ProductConfigurationPanel isDark={isDark} c={config} verification={outcome.verification} title="Configuration after the change (re-read from Salesforce)" />}
         </div>
-      </Panel>
+      </RecordSuccessScreen>
+    );
+  }
+  if (previewing && plan) {
+    const failed = outcome && !outcome.success ? `Not fully applied: ${[...outcome.errors, ...outcome.verification.filter(v => !v.passed).map(v => `${v.label}: expected ${v.expected}, Salesforce has ${v.actual ?? "nothing"}`)].join(" · ")}` : null;
+    const previewError = error || note || failed ? (
+      <div style={{ display: "grid", gap: 6 }}>
+        {error && <ErrorPanel isDark={isDark} error={error} />}
+        {note && <div>{note}</div>}
+        {failed && <div>{failed}</div>}
+      </div>
+    ) : undefined;
+    return (
+      <RecordPreviewScreen
+        isDark={isDark} objectLabel="Product Update" icon="package" color="#1E90FF"
+        recordName={config?.product.name ?? productId ?? "Product"}
+        fields={[
+          ...(config?.product.code ? [{ label: "Product Code", value: config.product.code }] : []),
+          ...plan.changes.map(c => ({ label: c.label, value: <span>{c.from ?? "—"} → <b>{c.to ?? "—"}</b></span>, span: 2 as const })),
+        ]}
+        checks={[
+          ...plan.changes.map(c => ({ ok: true, icon: "edit", text: <span>{c.label} is saved to <code style={{ fontSize: 11 }}>{c.storage}</code></span> })),
+          ...plan.warnings.map(w => ({ ok: false, text: w })),
+          ...plan.blockers.map(b => ({ ok: false, icon: "x", text: b })),
+          { ok: true, icon: "info", text: "Nothing else on the product is changed; the product is re-read from Salesforce afterwards to verify." },
+        ]}
+        checksTitle="PRE-UPDATE CHECKS"
+        saving={!!busy} error={previewError}
+        disabled={!!outcome || plan.blockers.length > 0 || plan.changes.length === 0}
+        onBack={() => { setPreviewing(false); if (outcome) setOutcome(null); }}
+        onCancel={backToConfiguration}
+        onCreate={() => void execute()}
+        createLabel="Update Record" savingLabel="Updating…"
+      >
+        <UpdatePlanView isDark={isDark} plan={plan} onPick={outcome ? undefined : pick} />
+        {busy && <LoadingRow isDark={isDark} label={busy} />}
+      </RecordPreviewScreen>
+    );
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 24 }}>
+      <RecordAiPrompt
+        isDark={isDark} subject="product change (show / update)" prompt={prompt} onPromptChange={setPrompt}
+        onGenerate={() => void runCommand(prompt.trim())} generating={!!busy} generateLabel="Run" rows={2}
+        placeholder='e.g. "Update OmniCloud Prompt E2E Quantum Laptop 2026 and assign the OmniCloud India Tax Policy."'
+        guide={taxConfigPromptGuides.productConfiguration}
+        status={<span className="text-[10.5px]" style={{ color: t.dim }}>Show is read-only · an update shows before → after first and runs after you confirm</span>}
+      >
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>{EXAMPLES.map(x => <button key={x} type="button" onClick={() => setPrompt(x)} className="text-[10.5px] px-2 py-0.5 rounded-md" style={{ border: `1px solid ${t.border}`, background: "transparent", color: t.dim, cursor: "pointer" }}>{x}</button>)}</div>
+      </RecordAiPrompt>
+
+      <RecordSection isDark={isDark} icon="package" label="Product" index={0}
+        description="Tax and Billing Policies are Product2 fields; treatments, items and the engine are related records resolved through the policy.">
+        <RecordField isDark={isDark} label="Product (name, code or Id)" required span={2}>
+          <div className="flex gap-2">
+            <div className="flex-1"><RecordInput isDark={isDark} value={ref} onChange={setRef} placeholder="e.g. OmniCloud Prompt E2E Quantum Laptop 2026" /></div>
+            <RecordOutlineButton isDark={isDark} label="Show configuration" icon="search" disabled={!ref.trim() || !!busy} onClick={() => void runCommand(`Show me the configuration of ${ref.trim()}`, null)} />
+          </div>
+        </RecordField>
+      </RecordSection>
+
       {busy && <LoadingRow isDark={isDark} label={busy} />}
       {error && <ErrorPanel isDark={isDark} error={error} />}
       {note && <Notice isDark={isDark} tone="warn">{note}</Notice>}
       {candidates.length > 0 && <Notice isDark={isDark} tone="info"><b>Choose the product:</b> {candidates.map(c => <button key={c.id} type="button" onClick={() => { setRef(c.id); void runCommand(prompt.trim() || `Show me the configuration of ${c.id}`, c.id); }} style={{ marginLeft: 6, fontSize: 11.5, padding: "2px 8px", borderRadius: 6, border: `1px solid ${t.border}`, background: "transparent", color: t.body, cursor: "pointer" }}>{c.name} · {c.code ?? "—"} · {c.id}</button>)}</Notice>}
       {productId && config && (
-        <Panel isDark={isDark} title="Change configuration" icon="edit">
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 8, alignItems: "end" }}>
-            <Field label="Tax Policy (name)" isDark={isDark}><input value={form.taxPolicy} onChange={e => setForm({ ...form, taxPolicy: e.target.value })} placeholder={config.tax.policy.record?.name ?? "not assigned"} style={inputStyle(t)} /></Field>
-            <Field label="Billing Policy (name)" isDark={isDark}><input value={form.billingPolicy} onChange={e => setForm({ ...form, billingPolicy: e.target.value })} placeholder={config.billing.policy.record?.name ?? "not assigned"} style={inputStyle(t)} /></Field>
-            <Field label="Unit of Measure" isDark={isDark}>{uoms ? <select value={form.unitOfMeasure} onChange={e => setForm({ ...form, unitOfMeasure: e.target.value })} style={inputStyle(t)}><option value="">(unchanged — {config.product.unitOfMeasure.value ?? "none"})</option>{uoms.map(u => <option key={u} value={u}>{u}</option>)}</select> : <input value={form.unitOfMeasure} onChange={e => setForm({ ...form, unitOfMeasure: e.target.value })} placeholder="validated against Salesforce" style={inputStyle(t)} />}</Field>
-            <Field label="Unit Price (Standard Price Book)" isDark={isDark}><input type="number" value={form.unitPrice} onChange={e => setForm({ ...form, unitPrice: e.target.value })} placeholder={String(config.revenue.pricebookEntries.find(e => e.pricebook.isStandard)?.unitPrice ?? "")} style={inputStyle(t)} /></Field>
-            <GhostButton label="Preview changes" icon="eye" isDark={isDark} disabled={!!busy || !(form.taxPolicy || form.billingPolicy || form.unitOfMeasure || form.unitPrice)} onClick={() => void preview({ relations: { ...(form.taxPolicy ? { taxPolicy: form.taxPolicy } : {}), ...(form.billingPolicy ? { billingPolicy: form.billingPolicy } : {}) }, unitOfMeasure: form.unitOfMeasure || null, unitPrice: form.unitPrice || null, ids: {} })} />
-          </div>
-        </Panel>
+        <RecordSection isDark={isDark} icon="edit" label="Change Configuration" index={1}
+          right={<RecordOutlineButton isDark={isDark} label="Preview changes" icon="eye" disabled={!!busy || !formDirty} onClick={() => void preview(formChange)} />}>
+          <RecordField isDark={isDark} label="Tax Policy (name)" apiName="TaxPolicyId"><RecordInput isDark={isDark} value={form.taxPolicy} onChange={v => setForm({ ...form, taxPolicy: v })} placeholder={config.tax.policy.record?.name ?? "not assigned"} /></RecordField>
+          <RecordField isDark={isDark} label="Billing Policy (name)" apiName="BillingPolicyId"><RecordInput isDark={isDark} value={form.billingPolicy} onChange={v => setForm({ ...form, billingPolicy: v })} placeholder={config.billing.policy.record?.name ?? "not assigned"} /></RecordField>
+          <RecordField isDark={isDark} label="Unit of Measure" apiName="QuantityUnitOfMeasure">
+            {uoms
+              ? <RecordSelect isDark={isDark} value={form.unitOfMeasure} onChange={v => setForm({ ...form, unitOfMeasure: v })} placeholder={`(unchanged — ${config.product.unitOfMeasure.value ?? "none"})`} options={uoms} />
+              : <RecordInput isDark={isDark} value={form.unitOfMeasure} onChange={v => setForm({ ...form, unitOfMeasure: v })} placeholder="validated against Salesforce" />}
+          </RecordField>
+          <RecordField isDark={isDark} label="Unit Price (Standard Price Book)" apiName="UnitPrice"><RecordInput isDark={isDark} type="number" value={form.unitPrice} onChange={v => setForm({ ...form, unitPrice: v })} placeholder={String(config.revenue.pricebookEntries.find(e => e.pricebook.isStandard)?.unitPrice ?? "")} /></RecordField>
+        </RecordSection>
       )}
       {plan && <UpdatePlanView isDark={isDark} plan={plan} onPick={outcome ? undefined : pick} />}
-      {canExecute && <div><PrimaryButton label="Apply changes…" icon="check" isDark={isDark} disabled={!!busy} onClick={() => setConfirming(true)} /></div>}
+      {canExecute && <div className="flex justify-end"><RecordPrimaryButton isDark={isDark} label="Review & apply…" icon="check" disabled={!!busy} onClick={() => { setNote(null); setError(null); setPreviewing(true); }} /></div>}
       {outcome && <Notice isDark={isDark} tone={outcome.success ? "ok" : "error"}>{outcome.success ? "Applied and verified in Salesforce." : `Not fully applied: ${[...outcome.errors, ...outcome.verification.filter(v => !v.passed).map(v => `${v.label}: expected ${v.expected}, Salesforce has ${v.actual ?? "nothing"}`)].join(" · ")}`}</Notice>}
       {config && <ProductConfigurationPanel isDark={isDark} c={config} verification={outcome?.verification} title={outcome ? "Configuration after the change (re-read from Salesforce)" : "Current configuration (read from Salesforce)"} />}
-      {confirming && plan && (
-        <Modal isDark={isDark} title="Apply these changes in Salesforce?" tone="warn" actions={<>
-          <GhostButton label="Back" isDark={isDark} onClick={() => setConfirming(false)} />
-          <PrimaryButton label="Apply" icon="check" isDark={isDark} disabled={!!busy} onClick={() => void execute()} />
-        </>}>
-          <div style={{ fontSize: 12.5, display: "grid", gap: 4 }}>
-            {plan.changes.map(c => <div key={c.field}>• <b>{c.label}</b>: {c.from ?? "—"} → <b>{c.to}</b> <span style={{ opacity: 0.7 }}>({c.storage})</span></div>)}
-            <div style={{ opacity: 0.8 }}>Nothing else on the product is changed.</div>
-          </div>
-        </Modal>
-      )}
+      <JsonPreviewSection isDark={isDark} data={requestPreview} description="Every update is previewed before → after and only executed after you confirm." />
     </div>
   );
 }

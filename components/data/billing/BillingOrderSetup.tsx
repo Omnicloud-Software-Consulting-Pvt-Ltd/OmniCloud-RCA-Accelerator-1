@@ -3,7 +3,11 @@
 import { useState, type ReactNode } from "react";
 import { AnimatePresence } from "framer-motion";
 import { Ic } from "@/components/data/dashboardShell";
-import { tokens, inputStyle, PrimaryButton, GhostButton, PageShell, FooterBar, Spinner, ErrorPanel, CodeBlock } from "@/components/data/quotes/shared";
+import { tokens, PrimaryButton, GhostButton, Spinner, ErrorPanel, CodeBlock } from "@/components/data/quotes/shared";
+import {
+  RecordFormShell, RecordFormHeader, RecordFormBody, RecordFormFooter, RecordAiPrompt, RecordNotice, JsonPreviewSection,
+  RecordFieldLabel, RecordInput, RecordSelect, RecordGhostButton, RecordOutlineButton,
+} from "@/components/forms/RecordForm";
 import { Panel, StatusPill, Modal, Row, LoadingRow, useBillingData } from "@/components/data/billing/billingUi";
 import { useSalesforceSuccess, useNotify } from "@/components/notifications/SalesforceSuccessContext";
 import { quoteApiPost, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
@@ -11,10 +15,9 @@ import { toBillingErrorPanel } from "@/lib/billing/client";
 import type { BillingAddress, OrderBillingItem, OrderBillingState } from "@/lib/billing/server/orderBilling";
 import type { OrderBillingAiResult, OrderBillingAction } from "@/lib/billing/server/orderBillingAi";
 import { AssignDecisionTableStep, InvoiceTaxRecalcStep, RefreshStep } from "@/components/data/taxes/DecisionTableActions";
-import PromptGuide from "@/components/ai/PromptGuide";
 import { billingPromptGuides } from "@/lib/ai/promptGuides/billing";
 
-type Busy = null | "refresh" | "ai" | "setup" | "details" | "activate" | "schedules" | "invoice" | "post";
+type Busy = null | "refresh" | "ai" | "setup" | "details" | "activate" | "schedules" | "invoice" | "post" | "route";
 
 /** Toast titles for mutations that don't raise their own record-linked notification (activate / post do). */
 const SUCCESS_TITLE: Partial<Record<NonNullable<Busy>, string>> = {
@@ -22,6 +25,7 @@ const SUCCESS_TITLE: Partial<Record<NonNullable<Busy>, string>> = {
   details: "Billing Details Saved",
   schedules: "Billing Schedules Requested",
   invoice: "Invoice Generation Requested",
+  route: "Order Priced with the Quote's Procedure",
 };
 type MutationResponse = { success: true; message: string; state: OrderBillingState };
 type Readiness = "READY" | "ACTION REQUIRED" | "WARNING" | "BLOCKED" | "ALREADY CONFIGURED";
@@ -81,6 +85,8 @@ export default function BillingOrderSetup({ isDark, orderId, onOpenOrder, onOpen
   const [error, setError] = useState<ErrorPanelDataLike | null>(null);
   const [notice, setNotice] = useState<{ tone: "ok" | "warn"; text: string } | null>(null);
   const [modal, setModal] = useState<null | "activate" | "post">(null);
+  /** Set when the server refused activation because the re-priced order no longer matches its quote (with the quote's procedure, if any). */
+  const [priceDrift, setPriceDrift] = useState<false | { procedure: string | null }>(false);
   // The invoice the Post Invoice confirmation is for (the one whose button was clicked).
   const [postTargetId, setPostTargetId] = useState<string | null>(null);
   const [showTechnical, setShowTechnical] = useState(false);
@@ -111,6 +117,7 @@ export default function BillingOrderSetup({ isDark, orderId, onOpenOrder, onOpen
       setError(panel);
       const raw = panel.raw as { state?: OrderBillingState | null; code?: string } | undefined;
       if (raw?.state) setOverride(raw.state); // stale / blocked → show the latest Salesforce state
+      if (raw?.code === "ORDER_PRICES_DIFFER_FROM_QUOTE") setPriceDrift({ procedure: (panel.raw as { technical?: { procedure?: string | null } } | undefined)?.technical?.procedure ?? null });
       if (raw?.code === "ORDER_CHANGED") setNotice({ tone: "warn", text: "The order changed in Salesforce since you loaded it — the latest state is shown. Review it and try again." });
       return null;
     } finally {
@@ -131,6 +138,9 @@ export default function BillingOrderSetup({ isDark, orderId, onOpenOrder, onOpen
         const sug = state.addressSuggestions[details.addressSuggestion]?.address;
         if (sug) { if (!state.order.billingAddress) setBillingDraft(sug); if (!state.order.shippingAddress) setShippingDraft(sug); }
       }
+      // An address typed in the prompt is pre-filled (not saved) — the user reviews it and clicks Save Billing Details.
+      if (details?.available && details.billingAddress) setBillingDraft(details.billingAddress);
+      if (details?.available && details.shippingAddress) setShippingDraft(details.shippingAddress);
     } catch (err) {
       setError(toBillingErrorPanel(err, "AI analysis failed"));
     } finally {
@@ -149,10 +159,17 @@ export default function BillingOrderSetup({ isDark, orderId, onOpenOrder, onOpen
     if (res) { setContactDraft(null); setBillingDraft(null); setShippingDraft(null); }
   }
 
-  async function activate() {
+  async function activate(acceptPriceChanges = false) {
     setModal(null);
-    const res = await mutate("activate", "activate", {}, "Activate Order & Start Billing");
+    const res = await mutate("activate", "activate", acceptPriceChanges ? { acceptPriceChanges: true } : {}, "Activate Order & Start Billing");
+    if (res) setPriceDrift(false);
     if (res) notifySalesforceSuccess({ title: "Order Activated", message: `Order ${res.state.order.number} activated for billing.`, records: [{ objectApiName: "Order", recordId: res.state.order.id, recordName: res.state.order.number ?? res.state.order.id, salesforceUrl: res.state.order.salesforceUrl }], module: "Billing", context: "billing" });
+  }
+
+  /** Explicit: routes orders to the quote's pricing procedure (org setup, once) and re-prices this order. Nothing is activated. */
+  async function priceWithQuoteProcedure() {
+    const res = await mutate("route", "route-procedure", {}, "Price the order with the quote's procedure");
+    if (res) setPriceDrift(false);
   }
 
   async function postInvoice(invoiceId: string) {
@@ -177,12 +194,12 @@ export default function BillingOrderSetup({ isDark, orderId, onOpenOrder, onOpen
 
   if (!state) {
     return (
-      <PageShell>
-        <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 12 }}>
+      <RecordFormShell header={<RecordFormHeader isDark={isDark} icon={<Ic n="credit-card" s={12} />} title="Revenue Cloud Billing — Order Setup" subtitle="Reading the order from Salesforce…" />}>
+        <RecordFormBody>
           {loaded.error ? <ErrorPanel isDark={isDark} error={loaded.error} /> : <LoadingRow isDark={isDark} label="Reading the order, its products and billing records from Salesforce…" />}
           {loaded.error && <div><GhostButton label="Retry" icon="refresh" isDark={isDark} onClick={refresh} /></div>}
-        </div>
-      </PageShell>
+        </RecordFormBody>
+      </RecordFormShell>
     );
   }
 
@@ -220,12 +237,12 @@ export default function BillingOrderSetup({ isDark, orderId, onOpenOrder, onOpen
           {draft && <Badge label="UNSAVED" color={t.accent} />}
           {kind === "shipping" && (billingDraft ?? o.billingAddress) && <GhostButton label="Same as billing" icon="copy" isDark={isDark} onClick={() => setShippingDraft(billingDraft ?? o.billingAddress)} />}
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 8 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 12 }}>
           {ADDRESS_INPUTS.map(([k, label, col]) => (
-            <label key={k} style={{ display: "flex", flexDirection: "column", gap: 3, gridColumn: col, fontSize: 11, fontWeight: 700, color: t.dim }}>
-              {label}{["street", "city", "country"].includes(k) ? " *" : ""}
-              <input value={value[k] ?? ""} onChange={e => setDraft({ ...value, [k]: e.target.value })} style={{ ...inputStyle(t), fontSize: 13 }} />
-            </label>
+            <div key={k} style={{ gridColumn: col }}>
+              <RecordFieldLabel isDark={isDark} label={label} required={["street", "city", "country"].includes(k)} help={false} />
+              <RecordInput isDark={isDark} value={value[k] ?? ""} onChange={v => setDraft({ ...value, [k]: v })} />
+            </div>
           ))}
         </div>
         <div style={{ fontSize: 11, color: t.dim }}>
@@ -248,30 +265,33 @@ export default function BillingOrderSetup({ isDark, orderId, onOpenOrder, onOpen
   };
 
   const footer = (
-    <FooterBar isDark={isDark}>
-      <GhostButton label="View Order" icon="shopping-cart" isDark={isDark} onClick={() => onOpenOrder(o.id)} />
-      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-        {(busy || loaded.loading) && <span style={{ fontSize: 12, color: t.accent, display: "inline-flex", gap: 6, alignItems: "center" }}><Spinner isDark={isDark} size={12} /> Working with Salesforce…</span>}
-        <GhostButton label="Refresh Billing Status" icon="refresh" isDark={isDark} disabled={!!busy} onClick={refresh} />
+    <RecordFormFooter
+      isDark={isDark}
+      left={<RecordGhostButton isDark={isDark} label="View Order" icon="shopping-cart" onClick={() => onOpenOrder(o.id)} />}
+      note={busy || loaded.loading ? <span style={{ color: t.accent, display: "inline-flex", gap: 6, alignItems: "center" }}><Spinner isDark={isDark} size={12} /> Working with Salesforce…</span> : undefined}
+    >
+        <RecordOutlineButton isDark={isDark} label="Refresh Billing Status" icon="refresh" disabled={!!busy} onClick={refresh} />
         {!o.activated && <PrimaryButton label={btn("activate", "Activate Order & Start Billing", "Activating…")} icon="zap" isDark={isDark} disabled={!state.readiness.ready || !!busy} onClick={() => setModal("activate")} />}
         {o.activated && state.scheduleCreation.available && <PrimaryButton label={btn("schedules", "Create Billing Schedules", "Requesting…")} icon="calendar" isDark={isDark} disabled={!!busy} onClick={() => void mutate("schedules", "schedules", {}, "Create Billing Schedules")} />}
         {o.activated && !state.scheduleCreation.available && readySchedules.length > 0 && <PrimaryButton label={btn("invoice", "Generate Invoice", "Generating…")} icon="file-text" isDark={isDark} disabled={!!busy} onClick={() => void mutate("invoice", "invoices", {}, "Generate Invoice")} />}
         {o.activated && !readySchedules.length && draftInvoice && <PrimaryButton label={btn("post", "Post Invoice", "Posting…")} icon="send" isDark={isDark} disabled={!!busy} onClick={() => { setPostTargetId(draftInvoice.id); setModal("post"); }} />}
-      </div>
-    </FooterBar>
+    </RecordFormFooter>
+  );
+
+  const header = (
+    <RecordFormHeader
+      isDark={isDark}
+      icon={<Ic n="credit-card" s={12} />}
+      title="Revenue Cloud Billing — Order Setup"
+      badges={<Badge label={readiness} color={readinessColor} />}
+      subtitle={<>Order {o.number} · {o.account?.name ?? "No Account"} · everything below is read from Salesforce and re-validated on the server before each change.</>}
+      progress={{ filled: state.readiness.checks.filter(c => c.status === "passed").length, total: state.readiness.checks.length }}
+    />
   );
 
   return (
-    <PageShell footer={footer}>
-      <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
-        {/* ── Header ── */}
-        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-          <div>
-            <div style={{ fontSize: 16, fontWeight: 800, color: t.heading, letterSpacing: "-0.02em" }}>Revenue Cloud Billing — Order Setup</div>
-            <div style={{ fontSize: 11.5, color: t.dim }}>Order {o.number} · {o.account?.name ?? "No Account"} · everything below is read from Salesforce and re-validated on the server before each change.</div>
-          </div>
-          <Badge label={readiness} color={readinessColor} />
-        </div>
+    <RecordFormShell header={header} footer={footer}>
+      <RecordFormBody>
 
         {/* ── Lifecycle tracker (derived from Salesforce records) ── */}
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -290,19 +310,21 @@ export default function BillingOrderSetup({ isDark, orderId, onOpenOrder, onOpen
         </div>
 
         {/* ── AI (optional; instructions only) ── */}
-        <div style={{ borderRadius: 16, padding: 16, border: `1px solid ${t.accent}45`, background: isDark ? "linear-gradient(135deg, rgba(0,212,255,0.08), rgba(30,144,255,0.04))" : "linear-gradient(135deg, rgba(0,152,204,0.07), rgba(9,104,211,0.03))" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, fontWeight: 800, color: t.heading }}>
-            <span style={{ color: t.accent, display: "inline-flex" }}><Ic n="sparkles" s={15} /></span> Plan billing with AI
-            <span style={{ fontSize: 10.5, fontWeight: 700, color: t.dim, border: `1px solid ${t.border}`, borderRadius: 999, padding: "1px 8px" }}>OPTIONAL</span>
-          </div>
-          <div style={{ fontSize: 12, color: t.dim, margin: "4px 0 10px" }}>Describe what to do. The AI only proposes steps — names are matched to this order&apos;s real Salesforce records and you run each step yourself, through the same validation as the buttons.</div>
-          <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
-            <textarea value={prompt} onChange={e => setPrompt(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void analyze(); }} rows={2}
-              placeholder={`e.g. "Bill ${state.accountContacts[0]?.name ?? "the account contact"}, set up billing, activate the order and generate the invoice."`} style={{ ...inputStyle(t), flex: "1 1 380px", resize: "vertical", fontSize: 13.5 }} />
-            <PrimaryButton label={busy === "ai" ? "Analyzing…" : "Analyze"} icon="sparkles" isDark={isDark} disabled={!prompt.trim() || !!busy} onClick={analyze} />
-          </div>
+        <RecordAiPrompt
+          isDark={isDark}
+          subject="billing steps for this order"
+          prompt={prompt}
+          onPromptChange={setPrompt}
+          onGenerate={() => { if (!busy) void analyze(); }}
+          generating={busy === "ai"}
+          generateLabel="Analyze"
+          rows={2}
+          placeholder={`e.g. "Bill ${state.accountContacts[0]?.name ?? "the account contact"}, set up billing, activate the order and generate the invoice."`}
+          guide={billingPromptGuides.orderSetup}
+          status={<span style={{ fontSize: 10.5, color: t.dim }}>The AI only proposes steps — you run each one yourself, through the same validation as the buttons.</span>}
+        >
           {ai && (
-            <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               {ai.summary && <div style={{ fontSize: 12.5, color: t.body }}>{ai.summary}</div>}
               {ai.steps.map((s, i) => (
                 <div key={s.action} style={{ display: "flex", alignItems: "center", gap: 10, padding: "7px 10px", borderRadius: 10, border: `1px solid ${s.available ? "rgba(0,200,117,0.4)" : t.border}`, background: t.surface, flexWrap: "wrap" }}>
@@ -316,11 +338,10 @@ export default function BillingOrderSetup({ isDark, orderId, onOpenOrder, onOpen
               {[...ai.warnings, ...ai.ignored.map(x => `Ignored unsupported action "${x}".`)].map((w, i) => <div key={i} style={{ fontSize: 12, color: t.warn }}>⚠ {w}</div>)}
             </div>
           )}
-          <div style={{ marginTop: 10 }}><PromptGuide isDark={isDark} config={billingPromptGuides.orderSetup} onUseExample={setPrompt} /></div>
-        </div>
+        </RecordAiPrompt>
 
         {error && <ErrorPanel isDark={isDark} error={error} />}
-        {notice && <div style={{ fontSize: 12.5, color: notice.tone === "ok" ? "#00C875" : t.warn, fontWeight: 600, padding: "8px 12px", borderRadius: 10, border: `1px solid ${notice.tone === "ok" ? "rgba(0,200,117,0.4)" : t.warn + "55"}`, background: notice.tone === "ok" ? "rgba(0,200,117,0.06)" : `${t.warn}0c` }}>{notice.tone === "ok" ? "✓ " : "⚠ "}{notice.text}</div>}
+        {notice && <RecordNotice isDark={isDark} tone={notice.tone === "ok" ? "success" : "warn"}>{notice.text}</RecordNotice>}
 
         {/* ── 1. Order ── */}
         <Panel isDark={isDark} title="Order" icon="shopping-cart" right={<GhostButton label="View Order" icon="eye" isDark={isDark} onClick={() => onOpenOrder(o.id)} />}>
@@ -341,13 +362,12 @@ export default function BillingOrderSetup({ isDark, orderId, onOpenOrder, onOpen
             <Panel isDark={isDark} title="Billing Details" icon="user" right={detailsComplete ? <Badge label="COMPLETE" color="#00C875" /> : <Badge label="ACTION REQUIRED" color={t.warn} />}>
               <SectionNote isDark={isDark}>Salesforce&apos;s billing schedule action for this order requires a Bill To Contact, a Billing Address and a Shipping Address. Only Contacts of {o.account?.name ?? "the order's Account"} can be chosen; suggested addresses come from existing Salesforce records and are applied only when you save.</SectionNote>
               <div style={{ display: "flex", flexDirection: "column", gap: 14, marginTop: 12 }}>
-                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 800, color: t.heading, maxWidth: 420 }}>
-                  <span style={{ display: "flex", gap: 8, alignItems: "center" }}>Bill To Contact {o.billToContact ? <Badge label="SET IN SALESFORCE" color="#00C875" /> : <Badge label="MISSING" color={t.warn} />}</span>
-                  <select value={contactDraft ?? o.billToContact?.id ?? ""} onChange={e => setContactDraft(e.target.value || null)} style={{ ...inputStyle(t), fontSize: 13 }}>
-                    <option value="">{state.accountContacts.length ? "Choose a Contact…" : "No Contacts on this Account"}</option>
-                    {state.accountContacts.map(c => <option key={c.id} value={c.id}>{c.name}{c.email ? ` — ${c.email}` : ""}</option>)}
-                  </select>
-                </label>
+                <div style={{ maxWidth: 420 }}>
+                  <RecordFieldLabel isDark={isDark} label="Bill To Contact" required help={false} extra={o.billToContact ? <Badge label="SET IN SALESFORCE" color="#00C875" /> : <Badge label="MISSING" color={t.warn} />} />
+                  <RecordSelect isDark={isDark} value={contactDraft ?? o.billToContact?.id ?? ""} onChange={v => setContactDraft(v || null)}
+                    placeholder={state.accountContacts.length ? "Choose a Contact…" : "No Contacts on this Account"}
+                    options={state.accountContacts.map(c => ({ value: c.id, label: `${c.name}${c.email ? ` — ${c.email}` : ""}` }))} />
+                </div>
                 {addressEditor("billing")}
                 {addressEditor("shipping")}
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -451,6 +471,18 @@ export default function BillingOrderSetup({ isDark, orderId, onOpenOrder, onOpen
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 <SectionNote isDark={isDark} tone={state.readiness.ready ? "ok" : "warn"}>{state.readiness.ready ? "✓ All readiness checks passed. Activation is re-validated on the server immediately before it runs." : "Complete the pending steps above — activation stays disabled until every readiness check passes."}</SectionNote>
                 <div><PrimaryButton label={btn("activate", "Activate Order & Start Billing", "Activating…")} icon="zap" isDark={isDark} disabled={!state.readiness.ready || !!busy} onClick={() => setModal("activate")} /></div>
+                {priceDrift && !o.activated && (
+                  <>
+                    <SectionNote isDark={isDark} tone="warn">Salesforce re-priced this order and some lines no longer match the quote (see the error above). Activation is permanent — activate only if the order&apos;s current prices are acceptable.</SectionNote>
+                    {priceDrift.procedure && (
+                      <>
+                        <SectionNote isDark={isDark} tone="dim">Price the order with {priceDrift.procedure} instead: the app sets up order routing to that procedure once (an Order &quot;Pricing Procedure&quot; field, the Order context mapping and an Order procedure plan — orders without the field keep the default pricing), copies it to this order and re-prices it. Nothing is activated.</SectionNote>
+                        <div><PrimaryButton label={btn("route", `Price the order with ${priceDrift.procedure}`, "Pricing…")} icon="refresh" isDark={isDark} disabled={!!busy} onClick={() => void priceWithQuoteProcedure()} /></div>
+                      </>
+                    )}
+                    <div><GhostButton label="Activate at the order's current prices" isDark={isDark} disabled={!state.readiness.ready || !!busy} onClick={() => void activate(true)} /></div>
+                  </>
+                )}
               </div>
             )}
         </Panel>
@@ -543,13 +575,29 @@ export default function BillingOrderSetup({ isDark, orderId, onOpenOrder, onOpen
           <GhostButton label={showTechnical ? "Hide technical details" : "Show technical details"} icon="terminal" isDark={isDark} onClick={() => setShowTechnical(v => !v)} />
           {showTechnical && <div style={{ marginTop: 8 }}><CodeBlock open isDark={isDark} data={{ fields: state.fields, stateToken: state.stateToken, jobs: state.jobs, ai }} /></div>}
         </div>
-      </div>
+
+        {/* ── JSON Preview — the Save Billing Details request (hidden by default) ── */}
+        <JsonPreviewSection
+          isDark={isDark}
+          title="JSON Preview — Save Billing Details"
+          data={{
+            request: `POST /api/billing/orders/${orderId}/bill-to`,
+            body: {
+              ...(contactDraft && contactDraft !== o.billToContact?.id ? { contactId: contactDraft } : {}),
+              ...(billingDraft ? { address: billingDraft } : {}),
+              ...(shippingDraft ? { shippingAddress: shippingDraft } : {}),
+              stateToken: state.stateToken,
+            },
+          }}
+          description={<>Only changed billing details are sent. The other steps (setup, activate, schedules, invoice, post) send the order&apos;s state token (plus their options) to their own route under <code>/api/billing/orders/{orderId}/</code>.</>}
+        />
+      </RecordFormBody>
 
       <AnimatePresence>
         {modal === "activate" && (
           <Modal isDark={isDark} title="Activate Order & Start Billing" tone="accent" actions={<>
             <GhostButton label="Cancel" isDark={isDark} onClick={() => setModal(null)} />
-            <PrimaryButton label="Activate Order" icon="zap" isDark={isDark} onClick={activate} />
+            <PrimaryButton label="Activate Order" icon="zap" isDark={isDark} onClick={() => void activate()} />
           </>}>
             <Row isDark={isDark} label="Order">{o.number} · {o.account?.name}</Row>
             <Row isDark={isDark} label="Order Total">{money(o.totalAmount, o.currency)}</Row>
@@ -571,7 +619,7 @@ export default function BillingOrderSetup({ isDark, orderId, onOpenOrder, onOpen
           </Modal>
         )}
       </AnimatePresence>
-    </PageShell>
+    </RecordFormShell>
   );
 }
 

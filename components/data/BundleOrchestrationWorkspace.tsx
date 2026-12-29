@@ -3,12 +3,13 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { loadSession } from "@/lib/auth/session";
-import { toCreatedSalesforceRecord } from "@/lib/salesforce/recordUrl";
+import { toCreatedSalesforceRecord, buildSalesforceRecordUrl } from "@/lib/salesforce/recordUrl";
+import { RecordPreviewScreen, RecordSuccessScreen, reviewFields } from "@/components/forms/RecordReview";
 import { useSalesforceSuccess } from "@/components/notifications/SalesforceSuccessContext";
 import { isContinuableBundleDuplicate, type DuplicateCheckResult } from "@/lib/duplicateDetection";
 import DuplicateRecordModal from "@/components/duplicates/DuplicateRecordModal";
-import PromptGuide from "@/components/ai/PromptGuide";
 import { promptGuideConfig } from "@/lib/ai/promptGuideConfig";
+import { JsonPreviewSection, RecordAiPrompt, RecordNotice } from "@/components/forms/RecordForm";
 
 /* ── SVG Icon helper ── */
 function Ic({ n, s = 16 }: { n: string; s?: number }) {
@@ -60,6 +61,11 @@ interface ParsedProduct {
   sellingModel?: string;
   category?: string;
   attributes?: AttributeDefinition[];
+  /** ProductRelatedComponent.Quantity — how many of this component one bundle contains; absent = 1. */
+  quantity?: number;
+  /** ProductRelatedComponent.IsComponentRequired — false = optional component; absent = required. */
+  isRequired?: boolean;
+  pricedSeparately?: boolean | null;
 }
 
 interface AttributeDefinition {
@@ -380,6 +386,9 @@ function HierarchyTree({
                 Type=null
               </span>
               {p.isDependency && <Pill label="AUTO ADDED" color={tk.accent} />}
+              {p.isRequired === false && <Pill label="OPTIONAL" color={tk.dim} />}
+                  {p.pricedSeparately === true && <Pill label="PRICED SEPARATELY" color={tk.dim} />}
+                  {p.pricedSeparately === false && <Pill label="IN BUNDLE PRICE" color={tk.dim} />}
               {p.sellingModel && <Pill label={p.sellingModel} color={tk.accentCyan} />}
               {p.category && <Pill label={p.category} color={tk.accentNavy} />}
               <span className="text-[10px]" style={{ color: tk.dim }}>${p.price.toLocaleString()}</span>
@@ -439,81 +448,32 @@ function AiBundlePanel({
 
   return (
     <div className="p-5 flex flex-col gap-4">
-      <div className="flex items-center gap-2 mb-1">
-        <span className="text-[10px] font-bold tracking-widest uppercase" style={{ color: tk.dim }}>
-          Bundle Description
-        </span>
-        <span className="text-[9px] px-2 py-0.5 rounded font-mono"
-          style={{ background: "rgba(0,212,255,0.08)", color: tk.accent, border: `1px solid rgba(0,212,255,0.18)` }}>
-          RCA v62
-        </span>
-      </div>
-
-      <textarea
-        value={prompt}
-        onChange={e => { setPrompt(e.target.value); setParseError(""); }}
+      <RecordAiPrompt
+        isDark={isDark} subject="bundle" rows={9}
+        prompt={prompt} onPromptChange={p => { setPrompt(p); setParseError(""); }} onGenerate={handleParse} generating={parsing}
+        generateLabel="Parse Bundle"
         placeholder={"Describe your bundle in natural language.\n\nExample:\nEnterprise Security Suite\n- Network Security Bundle\n  - Firewall $8000 (One Time)\n  - VPN Gateway $3000\n- AI Monitoring Bundle\n  - Threat Scanner $500/month\n\nFirewall depends on Threat Intelligence Hub"}
-        rows={9}
-        className="w-full rounded-xl text-[12px] outline-none resize-none font-mono"
-        style={{
-          background: tk.inputBg, border: `1px solid ${tk.inputBorder}`,
-          color: tk.body, padding: "12px 14px", lineHeight: 1.65,
-        }}
-      />
-
-      {parseError && (
-        <div className="flex items-center gap-2 px-3 py-2 rounded-xl"
-          style={{ background: "rgba(255,64,102,0.07)", border: "1px solid rgba(255,64,102,0.22)" }}>
-          <Ic n="alert" s={13} />
-          <span className="text-[11px]" style={{ color: tk.error }}>{parseError}</span>
+        guide={promptGuideConfig.bundle}
+      >
+        {parseError && <RecordNotice isDark={isDark} tone="error">{parseError}</RecordNotice>}
+        {/* Example quick-fill */}
+        <div>
+          <p className="text-[10.5px] font-semibold mb-2" style={{ color: tk.dim }}>Quick examples:</p>
+          <div className="flex flex-col gap-1.5">
+            {EXAMPLES.map((ex, i) => (
+              <button
+                key={i}
+                onClick={() => { setPrompt(ex); setParseError(""); }}
+                className="text-left text-[10.5px] px-3 py-2 rounded-lg cursor-pointer hover:opacity-80 transition-opacity"
+                style={{ background: "transparent", color: tk.dim, border: `1px solid ${tk.border}` }}
+              >
+                {ex.split("\n")[0]}
+              </button>
+            ))}
+          </div>
         </div>
-      )}
-
-      <div className="flex items-center gap-3">
-        <motion.button
-          onClick={handleParse}
-          disabled={parsing || !prompt.trim()}
-          whileHover={!parsing && prompt.trim() ? { scale: 1.02 } : {}}
-          whileTap={!parsing && prompt.trim() ? { scale: 0.97 } : {}}
-          className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-[12px] font-bold"
-          style={{
-            background: parsing || !prompt.trim()
-              ? isDark ? "rgba(0,112,214,0.07)" : "rgba(0,71,171,0.08)"
-              : "linear-gradient(135deg, #0070D6 0%, #00D4FF 100%)",
-            color: parsing || !prompt.trim() ? tk.dim : "rgba(0,5,20,0.92)",
-            cursor: parsing || !prompt.trim() ? "not-allowed" : "pointer",
-            border: "none",
-          }}
-        >
-          {parsing ? (
-            <><motion.span animate={{ rotate: 360 }} transition={{ duration: 1, repeat: Infinity, ease: "linear" }}><Ic n="refresh" s={13} /></motion.span>Parsing with Claude AI…</>
-          ) : (
-            <><Ic n="sparkles" s={13} />Parse Bundle</>
-          )}
-        </motion.button>
-      </div>
-
-      <PromptGuide isDark={isDark} config={promptGuideConfig.bundle} onUseExample={p => { setPrompt(p); setParseError(""); }} />
-
-      {/* Example quick-fill */}
-      <div>
-        <p className="text-[10px] font-semibold mb-2" style={{ color: tk.dim }}>Quick examples:</p>
-        <div className="flex flex-col gap-1.5">
-          {EXAMPLES.map((ex, i) => (
-            <button
-              key={i}
-              onClick={() => { setPrompt(ex); setParseError(""); }}
-              className="text-left text-[10px] px-3 py-2 rounded-xl cursor-pointer hover:opacity-80 transition-opacity"
-              style={{
-                background: isDark ? "rgba(0,112,214,0.05)" : "rgba(0,71,171,0.04)",
-                color: tk.dim, border: `1px solid ${tk.border}`,
-              }}
-            >
-              {ex.split("\n")[0]}
-            </button>
-          ))}
-        </div>
-      </div>
+      </RecordAiPrompt>
+      <JsonPreviewSection isDark={isDark} data={{ request: "POST /api/bundles/parse", body: { prompt } }} />
     </div>
   );
 }
@@ -588,8 +548,8 @@ function BundleHierarchyWorkspace({
               border: "none",
             }}
           >
-            <Ic n="rocket" s={13} />
-            {executing ? "Executing…" : "Deploy to Salesforce"}
+            <Ic n="eye" s={13} />
+            {executing ? "Executing…" : "Preview Record"}
           </motion.button>
         </div>
       </div>
@@ -648,6 +608,7 @@ function BundleHierarchyWorkspace({
                 <div className="col-span-5 flex items-center gap-1.5">
                   <span style={{ color: p.isDependency ? tk.accent : tk.accentCyan }}><Ic n={p.isDependency ? "link" : "tag"} s={11} /></span>
                   <span className="text-[11px] truncate" style={{ color: tk.body }}>{p.name}</span>
+                  {(p.quantity ?? 1) > 1 && <span className="text-[10.5px] font-mono" style={{ color: tk.dim }}>× {p.quantity}</span>}
                   {p.isDependency && <Pill label="DEP" color={tk.accent} />}
                 </div>
                 <div className="col-span-3 flex justify-end">
@@ -667,6 +628,9 @@ function BundleHierarchyWorkspace({
                   )}
                 </div>
                 <div className="col-span-3 flex justify-center">
+                  {p.isRequired === false && <Pill label="OPTIONAL" color={tk.dim} />}
+                  {p.pricedSeparately === true && <Pill label="PRICED SEPARATELY" color={tk.dim} />}
+                  {p.pricedSeparately === false && <Pill label="IN BUNDLE PRICE" color={tk.dim} />}
                   {p.sellingModel ? <Pill label={p.sellingModel} color={tk.accentCyan} /> : <span className="text-[10px]" style={{ color: tk.dim }}>—</span>}
                 </div>
                 <div className="col-span-1 flex justify-end">
@@ -1158,9 +1122,11 @@ function ExecutionConsole({
  * ══════════════════════════════════════════════════════════════ */
 
 function DeploymentLogsPanel({
-  isDark, completedBundleId, batches, logs,
+  isDark, completedBundleId, batches, logs, hideBanner = false,
 }: {
   isDark: boolean; completedBundleId: string | null; batches: BatchStatus[]; logs: LogEntry[];
+  /** On the "Bundle Created" screen the success header already shows the Id — only the batch table and errors are listed. */
+  hideBanner?: boolean;
 }) {
   const tk = tokens(isDark);
   const successBatches = batches.filter(b => b.status === "success");
@@ -1170,7 +1136,7 @@ function DeploymentLogsPanel({
 
   return (
     <div className="p-5 flex flex-col gap-4">
-      {completedBundleId ? (
+      {hideBanner ? null : completedBundleId ? (
         <motion.div initial={{ opacity: 0, scale: 0.97 }} animate={{ opacity: 1, scale: 1 }}
           className="rounded-2xl p-5 flex items-center gap-4"
           style={{ background: "rgba(0,112,214,0.10)", border: "1px solid rgba(0,112,214,0.30)" }}>
@@ -1301,6 +1267,9 @@ export default function BundleOrchestrationWorkspace({ isDark, onViewBundle, onE
   const lastBundleRef     = useRef<string | null>(null);
   const [duplicateCheck, setDuplicateCheck] = useState<DuplicateCheckResult | null>(null);
   const [checkingDuplicate, setCheckingDuplicate] = useState(false);
+  // Core CRM-style flow: the studio form → Preview Record → Create Record → Record Created.
+  const [view, setView] = useState<"form" | "preview">("form");
+  const [reusedExistingRoot, setReusedExistingRoot] = useState(false);
   // Synchronous re-entrancy guard for the whole pre-check -> execute sequence. `state.executing`
   // alone can't prevent a double submit: it's only set AFTER the pre-check resolves, and a
   // closure can still see its stale `false`.
@@ -1391,7 +1360,8 @@ export default function BundleOrchestrationWorkspace({ isDark, onViewBundle, onE
         const data = await res.json();
         if (res.ok && data.success) {
           const result = data.results.bundle as DuplicateCheckResult;
-          if (result.isDuplicate || (!opts.exactOnly && result.similarRecords.length > 0)) {
+          // Only an exact duplicate (same name AND same Product Code) stops the create; similar names are different bundles.
+          if (result.isDuplicate) {
             setDuplicateCheck(result);
             setCheckingDuplicate(false);
             inFlightRef.current = false;
@@ -1482,6 +1452,7 @@ export default function BundleOrchestrationWorkspace({ isDark, onViewBundle, onE
               }));
             } else if (ev.type === "complete") {
               setState(prev => ({ ...prev, completedBundleId: ev.bundleId }));
+              setReusedExistingRoot(!!ev.reusedExistingRoot);
               addLog({ batch: 9, level: "success", message: `Bundle deployed! ID: ${ev.bundleId}` });
 
               const instanceUrl = loadSession()?.instanceUrl;
@@ -1574,6 +1545,138 @@ export default function BundleOrchestrationWorkspace({ isDark, onViewBundle, onE
   const showConsole = logs.length > 0 || executing;
   const activeRuleCount = depRules.filter(r => r.active).length;
 
+  const duplicateModal = duplicateCheck && state.parsedBundle && (
+    <DuplicateRecordModal
+      // New key per conflict -> a fresh modal (and fresh rename form) when a renamed value also collides.
+      key={`${state.parsedBundle.bundleName}|${duplicateCheck.isDuplicate ? duplicateCheck.recordId : "similar"}`}
+      isDark={isDark}
+      kind="bundle"
+      requestedName={state.parsedBundle.bundleName}
+      result={duplicateCheck}
+      useExistingLabel="View Existing Bundle"
+      busy={checkingDuplicate}
+      onClose={handleDuplicateCancel}
+      onCancel={handleDuplicateCancel}
+      onChooseAnotherName={handleDuplicateCancel}
+      onRename={handleDuplicateRename}
+      // Advisory (similar names only) -> always continuable. Exact match -> only when it's an
+      // existing Bundle with the exact same name (that bundle is then reused/updated, the execute
+      // route's long-standing reuse-by-name behavior) — never a plain-Product hijack.
+      onContinue={!duplicateCheck.isDuplicate || isContinuableBundleDuplicate(duplicateCheck) ? handleDuplicateContinue : undefined}
+      continueLabel={duplicateCheck.isDuplicate ? "Continue — Update Existing Bundle" : "Continue Anyway"}
+      onUseExisting={duplicateCheck.isDuplicate ? () => { const id = duplicateCheck.recordId; setDuplicateCheck(null); onViewBundle?.(id); } : undefined}
+      onEditExisting={duplicateCheck.isDuplicate ? () => { const id = duplicateCheck.recordId; setDuplicateCheck(null); onEditBundle?.(id); } : undefined}
+    />
+  );
+
+  /* ── Record Created ── */
+  if (completedBundleId) {
+    const instanceUrl = loadSession()?.instanceUrl;
+    const totalRecords = batches.reduce((s, b) => s + b.count, 0);
+    return (
+      <div className="flex flex-col h-full min-h-0 overflow-hidden" style={{ background: tk.bg }}>
+        <RecordSuccessScreen
+          isDark={isDark}
+          objectLabel="Bundle"
+          title={reusedExistingRoot ? "Bundle Updated" : "Bundle Created"}
+          recordId={completedBundleId}
+          recordName={parsedBundle?.bundleName ?? null}
+          message={reusedExistingRoot
+            ? "The bundle already existed — its components were updated in Salesforce."
+            : `Bundle created in Salesforce · ${totalRecords} records across ${batches.filter(b => b.status === "success").length}/9 batches.`}
+          salesforceUrl={instanceUrl ? buildSalesforceRecordUrl(instanceUrl, "Product2", completedBundleId) : null}
+          onCreateAnother={() => { lastBundleRef.current = null; setState(INITIAL_STATE); setReusedExistingRoot(false); setView("form"); }}
+          createAnotherLabel="+ Create Another Bundle"
+          onReturn={() => { handleClear(); setReusedExistingRoot(false); setView("form"); }}
+          returnLabel="Back to Bundle Studio"
+        >
+          <div className="flex flex-col gap-4">
+            <Section isDark={isDark} icon="activity" title="Deployment Summary" subtitle="Batch results, record counts, and error report">
+              <DeploymentLogsPanel isDark={isDark} completedBundleId={completedBundleId} batches={batches} logs={logs} hideBanner />
+            </Section>
+            <Section isDark={isDark} icon="tag" title="Commercialization Panel" subtitle="Catalog · Category · Selling Model assignments per product" defaultOpen={false}>
+              <CommercializationPanel isDark={isDark} commMap={commMap} />
+            </Section>
+            <Section isDark={isDark} icon="terminal" title="Execution Log" subtitle="Every record the 9-batch orchestration created" defaultOpen={false}>
+              <ExecutionConsole isDark={isDark} batches={batches} logs={logs} executing={false} onClear={handleClear} />
+            </Section>
+          </div>
+        </RecordSuccessScreen>
+        {duplicateModal}
+      </div>
+    );
+  }
+
+  /* ── Preview Record ── */
+  if (view === "preview" && parsedBundle) {
+    let bundleCount = 0, productCount = 0;
+    const countAll = (b: ParsedBundle) => { bundleCount++; productCount += b.products?.length ?? 0; (b.nestedBundles ?? []).forEach(countAll); };
+    countAll(parsedBundle);
+    const activeRules = depRules.filter(r => r.active);
+    const ruleProblems = activeRules.filter(r => r.validationStatus === "error" || r.validationStatus === "warning");
+    const ranWithErrors = !executing && !checkingDuplicate && (batches.some(b => b.status === "error") || logs.some(l => l.level === "error"));
+    const fields = reviewFields([
+      ["Bundle Name", parsedBundle.bundleName],
+      ["Bundle Code", parsedBundle.bundleCode],
+      ["Product Type", "Bundle"],
+      ["Bundle Type", parsedBundle.bundleType ?? "Static"],
+      ["Category", parsedBundle.category],
+      ["Catalog", parsedBundle.catalog],
+      ["Selling Model", parsedBundle.sellingModel],
+      ["Bundle Total", `$${parsedBundle.totalPrice.toLocaleString()}`],
+      ["Child Bundles", (parsedBundle.nestedBundles ?? []).map(b => b.bundleName)],
+      ["Components", `${productCount} product${productCount !== 1 ? "s" : ""} in ${bundleCount} bundle${bundleCount !== 1 ? "s" : ""}`],
+      ["Dependency Rules", activeRules.length ? `${activeRules.length} active` : ""],
+    ]);
+    if (parsedBundle.description) fields.push({ label: "Description", value: parsedBundle.description, span: 2 });
+    return (
+      <div className="flex flex-col h-full min-h-0 overflow-hidden" style={{ background: tk.bg }}>
+        <RecordPreviewScreen
+          isDark={isDark}
+          objectLabel="Bundle"
+          recordName={parsedBundle.bundleName}
+          icon="package"
+          color="#1E90FF"
+          fields={fields}
+          checks={[
+            { ok: true, text: `Creates ${productCount} product${productCount !== 1 ? "s" : ""} and ${bundleCount} bundle${bundleCount !== 1 ? "s" : ""} (Type=Bundle) with their components, dependencies, attributes, selling models and price book entries — 9 batches.` },
+            { ok: true, icon: "search", text: "Before anything is created, Salesforce is checked for a bundle with the exact same name and Product Code. Similar names are allowed." },
+            ...ruleProblems.map(r => ({ ok: false, text: `Dependency rule ${r.source} → ${r.target}: ${r.validationMessage ?? r.validationStatus}` })),
+          ]}
+          saving={executing || checkingDuplicate}
+          savingLabel={checkingDuplicate ? "Checking duplicates…" : "Creating…"}
+          error={ranWithErrors ? "The bundle was not fully created — see the Live Execution Console below for the failed batch." : undefined}
+          onBack={() => setView("form")}
+          onCancel={() => setView("form")}
+          onCreate={() => { void handleExecute(); }}
+        >
+          <Section isDark={isDark} icon="layers" title="Bundle Hierarchy" subtitle="Full hierarchy tree with RCA product types and dependency arrows">
+            <NestedBundleViz isDark={isDark} bundle={parsedBundle} rules={depRules} />
+          </Section>
+          {activeRules.length > 0 && (
+            <Section isDark={isDark} icon="git-branch" title="Dependency Rules" subtitle={`${activeRules.length} active rule${activeRules.length !== 1 ? "s" : ""}`} defaultOpen={false}>
+              <div className="p-5 flex flex-col gap-1.5">
+                {activeRules.map(r => (
+                  <div key={r.id} className="flex items-center gap-2 text-[11px]" style={{ color: tk.body }}>
+                    <Pill label={DEP_TYPE_CFG[r.type].label} color={DEP_TYPE_CFG[r.type].color} />
+                    <span>{r.source}</span><Ic n="arrow-right" s={11} /><span>{r.target}</span>
+                  </div>
+                ))}
+              </div>
+            </Section>
+          )}
+          {showConsole && (
+            <Section isDark={isDark} icon="terminal" title="Live Execution Console" subtitle="Real-time 9-batch orchestration stream">
+              <ExecutionConsole isDark={isDark} batches={batches} logs={logs} executing={executing} onClear={handleClear} />
+            </Section>
+          )}
+          <JsonPreviewSection isDark={isDark} data={{ request: "POST /api/bundles/execute", body: { bundle: parsedBundle, depRules } }} />
+        </RecordPreviewScreen>
+        {duplicateModal}
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-col h-full overflow-hidden" style={{ background: tk.bg }}>
 
@@ -1653,7 +1756,7 @@ export default function BundleOrchestrationWorkspace({ isDark, onViewBundle, onE
                     isDark={isDark}
                     bundle={parsedBundle}
                     onUpdate={b => setSlice("parsedBundle", b)}
-                    onExecute={() => { void handleExecute(); }}
+                    onExecute={() => setView("preview")}
                     executing={executing || checkingDuplicate}
                   />
                 </Section>
@@ -1776,29 +1879,7 @@ export default function BundleOrchestrationWorkspace({ isDark, onViewBundle, onE
         </div>
       </div>
 
-      {duplicateCheck && state.parsedBundle && (
-        <DuplicateRecordModal
-          // New key per conflict -> a fresh modal (and fresh rename form) when a renamed value also collides.
-          key={`${state.parsedBundle.bundleName}|${duplicateCheck.isDuplicate ? duplicateCheck.recordId : "similar"}`}
-          isDark={isDark}
-          kind="bundle"
-          requestedName={state.parsedBundle.bundleName}
-          result={duplicateCheck}
-          useExistingLabel="View Existing Bundle"
-          busy={checkingDuplicate}
-          onClose={handleDuplicateCancel}
-          onCancel={handleDuplicateCancel}
-          onChooseAnotherName={handleDuplicateCancel}
-          onRename={handleDuplicateRename}
-          // Advisory (similar names only) -> always continuable. Exact match -> only when it's an
-          // existing Bundle with the exact same name (that bundle is then reused/updated, the execute
-          // route's long-standing reuse-by-name behavior) — never a plain-Product hijack.
-          onContinue={!duplicateCheck.isDuplicate || isContinuableBundleDuplicate(duplicateCheck) ? handleDuplicateContinue : undefined}
-          continueLabel={duplicateCheck.isDuplicate ? "Continue — Update Existing Bundle" : "Continue Anyway"}
-          onUseExisting={duplicateCheck.isDuplicate ? () => { const id = duplicateCheck.recordId; setDuplicateCheck(null); onViewBundle?.(id); } : undefined}
-          onEditExisting={duplicateCheck.isDuplicate ? () => { const id = duplicateCheck.recordId; setDuplicateCheck(null); onEditBundle?.(id); } : undefined}
-        />
-      )}
+      {duplicateModal}
     </div>
   );
 }

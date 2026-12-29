@@ -230,6 +230,18 @@ export async function usageFlags(api: RampApi, productIds: string[]): Promise<Ma
 /** Lifecycle quotes referencing these assets (QuoteAction with SourceAssetId — Amend, No Change, Renew, Cancel, Transfer …) that are
  * still in flight: no order yet, or an order that isn't ACTIVATED (a Draft amendment order still holds the asset — observed live in p13
  * 2026-11-11: orders 00000123 / 00000124 stayed Draft after activation was refused for billing readiness). Any line type counts. */
+/**
+ * The asset's lifecycle end: the LATER of LifecycleEndDate and CurrentLifecycleEndDate. After a mid-term change Salesforce sets
+ * CurrentLifecycleEndDate to the end of the current state period only (p13 2026-11-19: amendment from 2026-12-19 → Current 2026-12-18
+ * while LifecycleEndDate stayed 2028-11-18), which would wrongly block later cancellation dates and move the default renewal start.
+ */
+export function lifecycleEndOf(a: Record<string, unknown>): string | null {
+  const cur = typeof a.CurrentLifecycleEndDate === "string" ? a.CurrentLifecycleEndDate : null;
+  const life = typeof a.LifecycleEndDate === "string" ? a.LifecycleEndDate : null;
+  if (!cur || !life) return cur ?? life;
+  return Date.parse(life) > Date.parse(cur) ? life : cur;
+}
+
 export async function openTransactions(api: RampApi, assetIds: string[]): Promise<Map<string, OpenTransaction[]>> {
   const out = new Map<string, OpenTransaction[]>();
   const qa = await fieldsOf(api, "QuoteAction");
@@ -328,7 +340,7 @@ export async function enrichAssets(api: RampApi, assets: Row[], today: string): 
       productId, productName: s(rel(a, "Product2.Name")), productCode: s(a.ProductCode),
       hasLifecycle: a.HasLifecycleManagement === true, lifecycleActions: act?.count ?? 0, lastAction: act?.last ?? null,
       quantity: n(a.CurrentQuantity) ?? n(a.Quantity), mrr: n(a.CurrentMrr), currentAmount: n(a.CurrentAmount), totalAmount: n(a.TotalLifecycleAmount),
-      lifecycleStart: s(a.LifecycleStartDate), lifecycleEnd: s(a.CurrentLifecycleEndDate) ?? s(a.LifecycleEndDate), status: s(a.Status),
+      lifecycleStart: s(a.LifecycleStartDate), lifecycleEnd: lifecycleEndOf(a), status: s(a.Status),
       // Bundle structure: Asset.ParentId, or an AssetRelationship with RelatedAssetRole BundleComponent (Revenue Cloud bundles).
       parentId: s(a.ParentId) ?? bundles.parentOf.get(id) ?? null, rootId: s(a.RootAssetId) ?? bundles.parentOf.get(id) ?? null,
       childIds: uniq([...assets.filter(c => c.ParentId === id).map(c => String(c.Id)), ...children.filter(c => c.ParentId === id).map(c => String(c.Id)), ...(bundles.childrenOf.get(id) ?? [])]),
@@ -616,7 +628,7 @@ export async function assetsAfter(api: RampApi, assetIds: string[], since: strin
   const acols = pick(aa, ["Id", "AssetId", "Type", "CategoryEnum", "Subtype", "QuantityChange", "CreatedDate"]);
   const actions = aa && assetIds.length ? await api.query<Row>(`SELECT ${acols.join(", ")} FROM AssetAction WHERE AssetId IN (${ids(assetIds)})${from ? ` AND CreatedDate >= ${from}` : ""} ORDER BY CreatedDate`) : [];
   return assets.map(a => ({
-    id: String(a.Id), name: s(a.Name), quantity: n(a.CurrentQuantity) ?? n(a.Quantity), mrr: n(a.CurrentMrr), lifecycleEnd: day(s(a.CurrentLifecycleEndDate) ?? s(a.LifecycleEndDate)), productId: s(a.Product2Id),
+    id: String(a.Id), name: s(a.Name), quantity: n(a.CurrentQuantity) ?? n(a.Quantity), mrr: n(a.CurrentMrr), lifecycleEnd: day(lifecycleEndOf(a)), productId: s(a.Product2Id),
     newActions: actions.filter(x => x.AssetId === a.Id).map(x => ({ id: String(x.Id), type: s(x.Type), category: s(x.CategoryEnum), subtype: s(x.Subtype), quantityChange: n(x.QuantityChange), createdDate: s(x.CreatedDate) })),
   }));
 }

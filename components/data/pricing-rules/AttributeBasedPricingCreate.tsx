@@ -2,6 +2,7 @@
 
 import { useState, type CSSProperties, type ReactNode } from "react";
 import { Ic, tokens, Section, Pill, PrimaryButton, GhostButton, EmptyState, Spinner, formatCurrency } from "./shared";
+import { RecordAiPrompt, RecordSection, RecordGhostButton, JsonPreviewSection } from "@/components/forms/RecordForm";
 import AttributeMappingConfigurator, { type AttributeMappingOverridesPayload } from "./AttributeMappingConfigurator";
 import { ExecutionLogPanel, ApiJsonDetailsPanel } from "./CreationAuditPanels";
 import { useNotify } from "@/components/notifications/SalesforceSuccessContext";
@@ -22,6 +23,8 @@ import type {
 import type { CreateAttributePricingResult, CreateStreamEvent } from "@/lib/pricing-rules/attribute-based/create/types";
 import type { MissingAttributeConfigInfo, AdjustmentConflict, AdjustmentDecisionOverride } from "@/lib/pricing-rules/attribute-based/create/nativeRecords";
 import { WarningsDisclosure } from "@/components/ui/Disclosure";
+import { RecordPreviewScreen, RecordSuccessScreen, reviewFields } from "@/components/forms/RecordReview";
+import { salesforceRecordUrl } from "@/lib/salesforce/client/recordLink";
 
 /** Mirrors `adjustmentDecisionKey` from nativeRecords.ts (a server-only module — never imported as a
  * runtime value here) byte-for-byte; must never drift from that server-side key convention. */
@@ -131,14 +134,6 @@ const EXAMPLE_PROMPTS: { label: string; prompt: string }[] = [
 
 const PROMPT_PLACEHOLDER =
   "Example: Create an attribute-based pricing procedure for Laptop Pro 15. Use RAM, Storage, and Processor as pricing attributes. Add $150 for 16GB RAM, $300 for 32GB RAM, $100 for 512GB storage, $200 for 1TB storage, and $250 for Intel Core i7.";
-
-function textareaStyle(t: ReturnType<typeof tokens>): CSSProperties {
-  return {
-    width: "100%", minHeight: 150, padding: "12px 14px", borderRadius: 12, fontSize: 13.5, lineHeight: 1.55,
-    background: t.inputBg, border: `1px solid ${t.inputBorder}`, color: t.heading, outline: "none",
-    resize: "vertical" as const, fontFamily: "inherit",
-  };
-}
 
 function formatAdjustment(type: "fixed" | "percentage" | "override", amount: number): string {
   if (type === "percentage") return amount === 0 ? "0%" : `${amount > 0 ? "+" : ""}${amount}%`;
@@ -263,8 +258,21 @@ function statusFromCreate(events: { step: string; status: string }[], names: str
 
 const STATUS_GLYPH: Record<RowStatus, string> = { completed: "✓", "in-progress": "⏳", warning: "⚠", failed: "✕", "not-started": "○" };
 
-export default function AttributeBasedPricingCreate({ isDark }: { isDark: boolean }) {
+interface PendingAttributeCreate {
+  product: DiscoveredProduct; discoveredAttributes: DiscoveredAttribute[]; rules: PricingRulePlanRow[];
+  combinationRules: CombinationRulePlanRow[]; excludedAttributes: string[];
+}
+
+export default function AttributeBasedPricingCreate({ isDark, frame = body => body, onDone }: {
+  isDark: boolean;
+  /** Wraps the form (header/body/footer); the Preview Record and Record Created screens replace it. */
+  frame?: (body: ReactNode) => ReactNode;
+  /** "Back to Pricing Rules" on the Record Created screen. */
+  onDone?: () => void;
+}) {
   const t = tokens(isDark);
+  const [screen, setScreen] = useState<"form" | "preview" | "success">("form");
+  const [pending, setPending] = useState<PendingAttributeCreate | null>(null);
   const [prompt, setPrompt] = useState("");
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<AttributeBasedAnalysisResult | null>(null);
@@ -363,11 +371,19 @@ export default function AttributeBasedPricingCreate({ isDark }: { isDark: boolea
     void runAnalysis({ extracted, overrides: next });
   }
 
-  async function handleConfirmCreate(
+  /** "Preview Record" — nothing is sent yet; the Preview Record screen shows what Create Record will write. */
+  function handleConfirmCreate(
     product: DiscoveredProduct, discoveredAttributes: DiscoveredAttribute[], rules: PricingRulePlanRow[],
     combinationRules: CombinationRulePlanRow[], excludedAttributes: string[],
-    decisionsOverride?: Record<string, AdjustmentDecisionOverride>,
   ) {
+    setPending({ product, discoveredAttributes, rules, combinationRules, excludedAttributes });
+    setCreateEvents([]); setCreateResult(null); setCreateRequestError(null);
+    setScreen("preview");
+  }
+
+  async function runCreate(decisionsOverride?: Record<string, AdjustmentDecisionOverride>) {
+    if (!pending) return;
+    const { product, discoveredAttributes, rules, combinationRules, excludedAttributes } = pending;
     setCreating(true);
     setCreateRequestError(null);
     setCreateEvents([]);
@@ -384,6 +400,7 @@ export default function AttributeBasedPricingCreate({ isDark }: { isDark: boolea
       );
       setCreateResult(res);
       announcePricingProcedure(notifier, res, procedureName);
+      if (res.success) setScreen("success");
     } catch (err) {
       setCreateRequestError(err instanceof Error ? err.message : "Network error — could not reach the server.");
     } finally {
@@ -396,43 +413,155 @@ export default function AttributeBasedPricingCreate({ isDark }: { isDark: boolea
    * every already-resolved Rule/Condition/Adjustment from the prior attempt is found and reused again
    * automatically by the pipeline's own idempotency, never re-done. */
   function handleResolveAdjustmentConflicts(decisions: Record<string, AdjustmentDecisionOverride>) {
-    if (!result || result.stage !== "ready-for-review") return;
+    if (!pending) return;
     const merged = { ...adjustmentDecisions, ...decisions };
     setAdjustmentDecisions(merged);
-    void handleConfirmCreate(result.product, result.discoveredAttributes, result.rules, result.combinationRules, result.excludedAttributes, merged);
+    void runCreate(merged);
   }
 
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span style={{ color: t.accent, display: "inline-flex" }}><Ic n="sliders" s={18} /></span>
-          <span style={{ fontSize: 15, fontWeight: 700, color: t.heading }}>Attribute-Based Pricing</span>
-        </div>
-        <p style={{ fontSize: 12.5, color: t.dim, marginTop: 6, maxWidth: 760 }}>
-          Describe the product and the pricing logic you need in plain English. The system will identify the product,
-          resolve its attributes and attribute values, and validate everything against Salesforce before any pricing
-          procedure is built — you never need to know the underlying record Ids.
-        </p>
-      </div>
+  function handleCreateAnother() {
+    handleClear();
+    setPending(null);
+    setScreen("form");
+  }
 
-      {/* ── Prompt card ── */}
-      <div style={{ background: t.surface, border: `1px solid ${t.border}`, borderRadius: 14, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}>
-        <div>
-          <div style={{ fontSize: 14, fontWeight: 700, color: t.heading }}>Create Attribute-Based Pricing Procedure</div>
-          <p style={{ fontSize: 12, color: t.dim, marginTop: 4, marginBottom: 0 }}>
-            Describe the product and attribute-based pricing rules you want to create. The system will identify the
-            product and its available attributes and validate the information against Salesforce.
-          </p>
-        </div>
+  // JSON Preview — the request this form sends next, built from the same state the handlers use
+  // (analyze while describing; create once the plan is ready for review). Display only.
+  const requestPreview = result?.stage === "ready-for-review"
+    ? {
+      request: "POST /api/pricing-rules/attribute-based/create",
+      body: {
+        product: result.product,
+        discoveredAttributes: result.discoveredAttributes,
+        rules: result.rules,
+        combinationRules: result.combinationRules,
+        excludedAttributes: result.excludedAttributes,
+        procedureName: `${result.product.name} Attribute-Based Pricing Procedure`,
+        activate: true,
+        ...(Object.keys(adjustmentDecisions).length > 0 ? { adjustmentDecisions } : {}),
+      },
+    }
+    : { request: "POST /api/pricing-rules/attribute-based/analyze", body: { prompt } };
 
-        <textarea
-          value={prompt}
-          onChange={e => { setPrompt(e.target.value); resetAnalysis(); }}
-          placeholder={PROMPT_PLACEHOLDER}
-          style={textareaStyle(t)}
-        />
+  const progress = (
+    <CreationProgress
+      isDark={isDark} analyzeSteps={result?.steps ?? []} createEvents={createEvents} createResult={createResult} createRequestError={createRequestError}
+      onRetry={() => void runCreate()}
+      onResolveAdjustmentConflicts={handleResolveAdjustmentConflicts}
+    />
+  );
 
+  if (screen === "success" && createResult?.success) {
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Pricing Procedure"
+        title="Attribute-Based Pricing Procedure Created"
+        recordId={createResult.expressionSetId ?? createResult.priceAdjustmentScheduleId ?? null}
+        recordName={createResult.expressionSetApiName ?? pending?.product.name ?? null}
+        message={createResult.verificationWarning
+          ?? `${createResult.ruleIds?.length ?? 0} attribute pricing rule(s) created for ${createResult.product?.name ?? pending?.product.name ?? "the product"}.`}
+        salesforceUrl={createResult.expressionSetId ? salesforceRecordUrl(createResult.expressionSetId) : null}
+        onCreateAnother={handleCreateAnother}
+        onReturn={onDone}
+        returnLabel="Back to Pricing Rules"
+      >
+        {progress}
+      </RecordSuccessScreen>
+    );
+  }
+
+  if (screen === "preview" && pending) {
+    const procedureName = `${pending.product.name} Attribute-Based Pricing Procedure`;
+    const extracted = result?.stage === "ready-for-review" ? result.extracted : null;
+    const basePrice = pending.product.basePrice ?? extracted?.basePrice ?? null;
+    const existingToReuse = pending.rules.filter(r => r.stated && !r.isNewValue);
+    const newToCreate = pending.rules.filter(r => r.isNewValue);
+    const attributeNames = [...new Set(pending.rules.map(r => r.attributeLabel || r.attributeName))];
+    const failed = createRequestError ?? (createResult && !createResult.success ? createResult.error ?? "Creation stopped." : null);
+    const th: CSSProperties = { textAlign: "left", padding: "8px 12px", color: t.dim, fontWeight: 700, fontSize: 11, textTransform: "uppercase", letterSpacing: 0.3, borderBottom: `1px solid ${t.border}` };
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Pricing Procedure"
+        recordName={procedureName}
+        icon="sliders"
+        fields={reviewFields([
+          ["Procedure Name", procedureName],
+          ["Pricing Type", "Attribute-Based"],
+          ["Product", pending.product.name],
+          ["Base Price", basePrice != null ? formatCurrency(basePrice) : undefined],
+          ["Currency", pending.product.currency || extracted?.currency || "USD"],
+          ["Attributes", attributeNames],
+          ["Pricing Rules", `${pending.rules.length} rule(s)`],
+          ["Combination Rules", pending.combinationRules.length > 0 ? `${pending.combinationRules.length} rule(s)` : undefined],
+          ["New Values to Create", newToCreate.map(r => r.valueLabel)],
+          ["Excluded Attributes", pending.excludedAttributes],
+          ["Effective From", extracted?.effectiveFrom ?? undefined],
+          ["Effective To", extracted?.effectiveTo ?? undefined],
+          ["Activate", "Yes — the new version is activated"],
+        ])}
+        checksTitle="THIS IS THE PREVIEW OF YOUR PRICING PROCEDURE"
+        checks={[
+          { ok: true, icon: "info", text: "Do you want to create it in Salesforce? Nothing has been created yet — click Create Record to continue." },
+          { ok: true, text: `Product "${pending.product.name}" and its attributes found in Salesforce.` },
+          { ok: true, text: `${existingToReuse.length} existing attribute value(s) reused, ${newToCreate.length} new value(s) to create.` },
+        ]}
+        saving={creating}
+        error={failed}
+        createLabel={failed ? "Try Again" : "Create Record"}
+        savingLabel="Creating in Salesforce…"
+        note={creating ? "This can take a minute" : undefined}
+        onBack={() => setScreen("form")}
+        onCancel={onDone}
+        onCreate={() => void runCreate()}
+      >
+        <Section title={`Pricing Rules (${pending.rules.length + pending.combinationRules.length})`} icon="sliders" isDark={isDark} defaultOpen>
+          <div style={{ overflowX: "auto", borderRadius: 10, border: `1px solid ${t.border}` }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+              <thead><tr style={{ background: t.surfaceAlt }}><th style={th}>Attribute / Combination</th><th style={th}>Value</th><th style={th}>Adjustment</th></tr></thead>
+              <tbody>
+                {pending.rules.map((r, i) => (
+                  <tr key={`r-${i}`} style={{ borderTop: `1px solid ${t.border}` }}>
+                    <td style={{ padding: "8px 12px", color: t.body }}>{r.attributeLabel}</td>
+                    <td style={{ padding: "8px 12px", color: t.body }}>{r.valueLabel}{r.isNewValue && <span style={{ marginLeft: 6, fontSize: 10, color: t.accent, fontWeight: 700 }}>NEW</span>}</td>
+                    <td style={{ padding: "8px 12px", color: r.stated ? t.heading : t.dim }}>{formatAdjustment(r.adjustmentType, r.adjustment)}</td>
+                  </tr>
+                ))}
+                {pending.combinationRules.map((c, i) => (
+                  <tr key={`c-${i}`} style={{ borderTop: `1px solid ${t.border}` }}>
+                    <td style={{ padding: "8px 12px", color: t.body }} colSpan={2}>{c.members.map(m => `${m.attributeLabel} = ${m.valueLabel}`).join(" AND ")}</td>
+                    <td style={{ padding: "8px 12px", color: t.heading }}>{formatAdjustment(c.adjustmentType, c.adjustment)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Section>
+        <WarningsDisclosure isDark={isDark} warnings={result?.stage === "ready-for-review" ? result.warnings ?? [] : []} />
+        {(creating || createResult || createRequestError) && (
+          <Section title="Creation Progress" icon="activity" isDark={isDark} defaultOpen>{progress}</Section>
+        )}
+        <JsonPreviewSection isDark={isDark} data={requestPreview} />
+      </RecordPreviewScreen>
+    );
+  }
+
+  return frame(
+    <>
+      {/* ── AI Prompt card ── */}
+      <RecordAiPrompt
+        isDark={isDark}
+        subject="product and its attribute-based pricing rules"
+        prompt={prompt}
+        onPromptChange={v => { setPrompt(v); resetAnalysis(); }}
+        onGenerate={handleCreate}
+        generating={loading}
+        generateLabel="Create Pricing Procedure"
+        placeholder={PROMPT_PLACEHOLDER}
+        rows={5}
+        status={<RecordGhostButton isDark={isDark} small icon="x" label="Clear" disabled={!prompt || loading} onClick={handleClear} />}
+      >
 
         {/* ── Prompt Guide ── */}
         <Section title="Prompt Guide" icon="info" isDark={isDark} defaultOpen={false}>
@@ -517,40 +646,26 @@ export default function AttributeBasedPricingCreate({ isDark }: { isDark: boolea
           </div>
         </Section>
 
-        {/* ── Actions ── */}
-        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", paddingTop: 2 }}>
-          <PrimaryButton
-            label={loading ? "Analyzing…" : "Create Pricing Procedure"}
-            icon="zap"
-            isDark={isDark}
-            disabled={!prompt.trim() || loading}
-            onClick={handleCreate}
-          />
-          <GhostButton label="Clear" icon="x" isDark={isDark} disabled={!prompt || loading} onClick={handleClear} />
-        </div>
-      </div>
+      </RecordAiPrompt>
 
       {/* ── Analysis result area ── */}
-      <div style={{ background: t.surface, border: `1px solid ${t.border}`, borderRadius: 14, minHeight: 140 }}>
+      <RecordSection isDark={isDark} icon="sliders" label="Product & Attributes — Validation and Review" index={1} columns={0}>
         <AnalysisResultArea
           isDark={isDark}
           loading={loading}
           result={result}
           requestError={requestError}
-          creating={creating}
-          createEvents={createEvents}
-          createResult={createResult}
-          createRequestError={createRequestError}
           onSelectProduct={handleSelectProduct}
           onAcceptAttributeMapping={handleAcceptAttributeMapping}
           onIgnoreAttribute={handleIgnoreAttribute}
           onSubmitMapping={handleSubmitMapping}
           onConfirmCreate={handleConfirmCreate}
-          onResolveAdjustmentConflicts={handleResolveAdjustmentConflicts}
           onResolveBasePriceDecision={handleResolveBasePriceDecision}
         />
-      </div>
-    </div>
+      </RecordSection>
+
+      <JsonPreviewSection isDark={isDark} data={requestPreview} />
+    </>
   );
 }
 
@@ -705,16 +820,12 @@ interface AnalysisCallbacks {
 }
 
 function AnalysisResultArea({
-  isDark, loading, result, requestError, creating, createEvents, createResult, createRequestError, ...callbacks
-}: AnalysisCallbacks & {
+  isDark, loading, result, requestError, ...callbacks
+}: Omit<AnalysisCallbacks, "onResolveAdjustmentConflicts"> & {
   isDark: boolean;
   loading: boolean;
   result: AttributeBasedAnalysisResult | null;
   requestError: string | null;
-  creating: boolean;
-  createEvents: { step: string; status: string; detail?: string }[];
-  createResult: CreateAttributePricingResult | null;
-  createRequestError: string | null;
 }) {
   const t = tokens(isDark);
 
@@ -752,10 +863,6 @@ function AnalysisResultArea({
       <ResultStage
         isDark={isDark}
         result={result}
-        creating={creating}
-        createEvents={createEvents}
-        createResult={createResult}
-        createRequestError={createRequestError}
         {...callbacks}
       />
     </div>
@@ -763,20 +870,13 @@ function AnalysisResultArea({
 }
 
 function ResultStage({
-  isDark, result, creating, createEvents, createResult, createRequestError,
-  onSelectProduct, onAcceptAttributeMapping, onIgnoreAttribute, onSubmitMapping, onConfirmCreate, onResolveAdjustmentConflicts, onResolveBasePriceDecision,
-}: AnalysisCallbacks & {
+  isDark, result,
+  onSelectProduct, onAcceptAttributeMapping, onIgnoreAttribute, onSubmitMapping, onConfirmCreate, onResolveBasePriceDecision,
+}: Omit<AnalysisCallbacks, "onResolveAdjustmentConflicts"> & {
   isDark: boolean;
   result: AttributeBasedAnalysisResult;
-  creating: boolean;
-  createEvents: { step: string; status: string; detail?: string }[];
-  createResult: CreateAttributePricingResult | null;
-  createRequestError: string | null;
 }) {
   const t = tokens(isDark);
-  /** Part 6 — the preview/mapping screen and the final confirmation screen are two distinct steps;
-   * clicking "Next" here only reveals the confirmation panel below, it never touches Salesforce. */
-  const [reviewed, setReviewed] = useState(false);
 
   switch (result.stage) {
     case "ai-parse-failed":
@@ -963,10 +1063,6 @@ function ResultStage({
 
     case "ready-for-review": {
       const currency = result.product.currency || result.extracted.currency || "USD";
-      const existingToReuse = result.rules.filter(r => r.stated && !r.isNewValue);
-      const newToCreate = result.rules.filter(r => r.isNewValue);
-      const attributeNames = [...new Set(result.rules.map(r => r.attributeName))];
-      const confirmed = creating || !!createResult;
 
       return (
         <div style={{ padding: 16, display: "flex", flexDirection: "column", gap: 14 }}>
@@ -1052,54 +1148,16 @@ function ResultStage({
 
           <WarningsDisclosure isDark={isDark} warnings={result.warnings ?? []} />
 
-          {/* ── Part 6 — Next: moves from the preview into the separate Final Confirmation step ── */}
-          {!reviewed && !confirmed && (
-            <div style={{ display: "flex", justifyContent: "flex-end" }}>
-              <PrimaryButton label="Next" icon="arrow-right" isDark={isDark} onClick={() => setReviewed(true)} />
-            </div>
-          )}
-
-          {/* ── Part F — Final Confirmation screen ── */}
-          {(reviewed || confirmed) && (
-            <div style={{ borderRadius: 12, border: `1px solid ${t.accent}40`, background: isDark ? "rgba(0,212,255,0.05)" : "rgba(0,212,255,0.04)", padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
-              <div style={{ fontSize: 13, fontWeight: 700, color: t.heading }}>Ready to create Attribute-Based Pricing</div>
-
-              <SummaryRow label="Attributes" t={t} items={attributeNames} icon="check-circle" color="#22C55E" />
-              {existingToReuse.length > 0 && <SummaryRow label="Existing values to reuse" t={t} items={existingToReuse.map(r => r.valueLabel)} icon="check-circle" color="#22C55E" />}
-              {newToCreate.length > 0 && <SummaryRow label="New values to create" t={t} items={newToCreate.map(r => r.valueLabel)} icon="plus" color={t.accent} />}
-              {result.excludedAttributes.length > 0 && <SummaryRow label="Excluded" t={t} items={result.excludedAttributes} icon="x" color={t.dim} />}
-              <div style={{ fontSize: 12.5, color: t.body }}><strong style={{ color: t.heading }}>Pricing Rules:</strong> {result.rules.length} rule{result.rules.length === 1 ? "" : "s"}</div>
-              {result.combinationRules.length > 0 && (
-                <div style={{ fontSize: 12.5, color: t.body }}><strong style={{ color: t.heading }}>Combination-Specific Rules:</strong> {result.combinationRules.length} rule{result.combinationRules.length === 1 ? "" : "s"}</div>
-              )}
-
-              {!confirmed && (
-                <div style={{ paddingTop: 4 }}>
-                  <PrimaryButton
-                    label="Create in Salesforce"
-                    icon="zap"
-                    isDark={isDark}
-                    onClick={() => onConfirmCreate(result.product, result.discoveredAttributes, result.rules, result.combinationRules, result.excludedAttributes)}
-                  />
-                </div>
-              )}
-            </div>
-          )}
-
-          {confirmed && (
-            <CreationProgress
-              isDark={isDark} analyzeSteps={result.steps} createEvents={createEvents} createResult={createResult} createRequestError={createRequestError}
-              onRetry={() => onConfirmCreate(result.product, result.discoveredAttributes, result.rules, result.combinationRules, result.excludedAttributes)}
-              onResolveAdjustmentConflicts={onResolveAdjustmentConflicts}
+          {/* Preview Record — opens the shared preview screen; nothing is written until Create Record there. */}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 11.5, color: t.dim }}>Nothing is created in Salesforce until you confirm on the preview.</span>
+            <PrimaryButton
+              label="Preview Record"
+              icon="arrow-right"
+              isDark={isDark}
+              onClick={() => onConfirmCreate(result.product, result.discoveredAttributes, result.rules, result.combinationRules, result.excludedAttributes)}
             />
-          )}
-
-          {!confirmed && (
-            <div className="flex items-start gap-2" style={{ fontSize: 11.5, color: t.dim, paddingTop: 4, borderTop: `1px solid ${t.border}` }}>
-              <span style={{ flexShrink: 0, marginTop: 1 }}><Ic n="info" s={12} /></span>
-              <span>Nothing has been created in Salesforce yet — Salesforce writes only begin after you click &ldquo;Create in Salesforce&rdquo; above.</span>
-            </div>
-          )}
+          </div>
         </div>
       );
     }
@@ -1107,21 +1165,6 @@ function ResultStage({
     default:
       return null;
   }
-}
-
-function SummaryRow({ label, items, icon, color, t }: { label: string; items: string[]; icon: string; color: string; t: ReturnType<typeof tokens> }) {
-  return (
-    <div>
-      <p style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim, margin: "0 0 5px" }}>{label}</p>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-        {items.map((item, i) => (
-          <span key={`${item}-${i}`} className="flex items-center gap-1" style={{ fontSize: 11.5, padding: "3px 9px", borderRadius: 999, border: `1px solid ${color}40`, background: `${color}14`, color }}>
-            <Ic n={icon} s={11} /> {item}
-          </span>
-        ))}
-      </div>
-    </div>
-  );
 }
 
 /* ═══════════════════════ Part T — live 16-step creation progress + Part Q summary/Part R failure ═══════════════════════ */
@@ -1549,9 +1592,11 @@ function CreationSummary({ isDark, result }: { isDark: boolean; result: CreateAt
   const hasWarning = result.status === "deployed_with_verification_warning";
   return (
     <div style={{ padding: 16, borderRadius: 12, border: `1px solid ${hasWarning ? t.warn : t.border}`, background: t.surfaceAlt, display: "flex", flexDirection: "column", gap: 8 }}>
-      <div className="flex items-center gap-2" style={{ color: hasWarning ? t.warn : "#22C55E", fontWeight: 700, fontSize: 13.5 }}>
-        <Ic n={hasWarning ? "alert" : "check-circle"} s={17} /> {hasWarning ? "Deployment Completed with Verification Warning" : "Attribute-Based Pricing Created"}
-      </div>
+      {hasWarning && (
+        <div className="flex items-center gap-2" style={{ color: t.warn, fontWeight: 700, fontSize: 13.5 }}>
+          <Ic n="alert" s={17} /> Deployment Completed with Verification Warning
+        </div>
+      )}
       {hasWarning && (
         <div style={{ borderRadius: 10, border: `1px solid ${t.border}`, background: t.surface, padding: "10px 12px", fontSize: 11.5, color: t.body, display: "flex", flexDirection: "column", gap: 3 }}>
           {/* §Part 11 — the exact granular per-stage state, instead of the previous single vague

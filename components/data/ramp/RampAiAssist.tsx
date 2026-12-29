@@ -9,6 +9,7 @@ import { RAMP_HELP, rampGuide, type RampHelpKey } from "@/lib/ramp/help";
 import type { MergeConflict, RampAiForm } from "@/lib/ramp/aiSchema";
 import type { RampAiContext, RampAiFormResult, RefStatus } from "@/lib/ramp/server/aiForms";
 import { Notice } from "./rampUi";
+import { recordFormColors } from "@/components/forms/RecordForm";
 
 /** A value the AI proposed that differs from what the user already has — applied only if the user clicks "Use AI value". */
 export interface AiConflict { id: string; label: string; current: string; proposed: string; reference: boolean; apply: () => void }
@@ -37,6 +38,7 @@ export default function RampAiAssist({ isDark, form, helpKey, context, onResult,
   onResult: (r: RampAiFormResult) => AiApplyOutcome;
 }) {
   const t = tokens(isDark);
+  const kit = recordFormColors(isDark);
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -58,12 +60,15 @@ export default function RampAiAssist({ isDark, form, helpKey, context, onResult,
   const clear = () => { setPrompt(""); setResult(null); setOutcome(null); setError(null); setDone({}); };
 
   return (
-    <div data-testid={`ramp-ai-${form}`} style={{ borderRadius: 16, padding: 14, border: `1px solid ${t.accent}45`, background: isDark ? "linear-gradient(135deg, rgba(0,212,255,0.08), rgba(30,144,255,0.04))" : "linear-gradient(135deg, rgba(0,152,204,0.07), rgba(9,104,211,0.03))", display: "flex", flexDirection: "column", gap: 10 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, fontWeight: 800, color: t.heading, flexWrap: "wrap" }}>
-        <span style={{ color: t.accent, display: "inline-flex" }}><Ic n="sparkles" s={15} /></span> {title} with AI
-        <span style={{ fontSize: 10.5, fontWeight: 700, color: t.dim, border: `1px solid ${t.border}`, borderRadius: 999, padding: "1px 8px" }}>OPTIONAL</span>
+    // Record Form kit "AI Prompt" card (components/forms/RecordForm.tsx RecordAiPrompt look): tinted strip header + padded body.
+    <div data-testid={`ramp-ai-${form}`} className="rounded-xl" style={{ background: kit.cardBg, border: isDark ? "1px solid rgba(0,212,255,0.18)" : "1px solid rgba(0,71,171,0.22)" }}>
+      <div className="rounded-t-xl" style={{ display: "flex", alignItems: "center", gap: 8, padding: "12px 20px", borderBottom: kit.stripBorder, background: kit.stripBg, flexWrap: "wrap" }}>
+        <span style={{ color: "#1E90FF", display: "inline-flex" }}><Ic n="sparkles" s={14} /></span>
+        <span style={{ fontSize: 12, fontWeight: 600, color: kit.sectionLabel }}>AI Prompt</span>
+        <span style={{ fontSize: 10.5, color: kit.dim }}>{title} with AI — optional</span>
       </div>
-      <div style={{ fontSize: 12, color: t.dim }}>Describe it in plain language — the AI fills the form below and looks up the records you name in Salesforce (read-only). You review and edit everything; nothing is saved, created or executed until you do it.</div>
+      <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 12 }}>
+      <div style={{ fontSize: 11.5, color: kit.dim }}>Describe it in plain language — the AI fills the form below and looks up the records you name in Salesforce (read-only). You review and edit everything; nothing is saved, created or executed until you do it.</div>
       <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
         <textarea aria-label={`${title} AI prompt`} value={prompt} onChange={e => setPrompt(e.target.value)} rows={3} maxLength={4000}
           onKeyDown={e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void generate(); }}
@@ -124,6 +129,7 @@ export default function RampAiAssist({ isDark, form, helpKey, context, onResult,
         </div>
       )}
       <PromptGuide isDark={isDark} config={rampGuide(helpKey)} onUseExample={setPrompt} />
+      </div>
     </div>
   );
 }

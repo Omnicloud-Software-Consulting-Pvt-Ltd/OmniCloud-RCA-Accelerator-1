@@ -5,6 +5,7 @@ import { getBillingModule } from "@/lib/billing/registry";
 import { billingDescribe, getModuleSchema, nameFieldOf } from "@/lib/billing/server/discovery";
 import { resolveNamesById, SALESFORCE_ID } from "@/lib/billing/server/lookup";
 import { coerceFieldValue, isEmptyValue } from "@/lib/billing/server/values";
+import { isPlainDateForDateTime, lazyTimeZone } from "@/lib/billing/server/timeZone";
 import { evaluateBillingRules } from "@/lib/billing/server/rules";
 import { parentFlagFor, CHECK_LABELS, type CheckId } from "@/lib/billing/server/validate";
 import { summarizeSalesforceErrors, type SalesforceErrorItem } from "@/lib/billing/server/errors";
@@ -76,7 +77,9 @@ export async function loadEditContext(client: SalesforceClient, moduleKey: strin
   const related: BillingEditContext["related"] = [];
   const health: BillingEditContext["health"] = [];
   const status = schema.statusField ? statusOf(record[schema.statusField]) : null;
-  if (status && status !== "Draft" && schema.statusField) {
+  // Only a real lifecycle status has a Draft value; other "status" columns (e.g. DRO StepType / CalculationMethod) say nothing about Draft.
+  const hasDraft = !!schema.statusField && fields.some(f => f.name === schema.statusField && f.picklistValues.some(p => p.value === "Draft"));
+  if (status && status !== "Draft" && schema.statusField && hasDraft) {
     health.push({ status: "ok", message: `Status is ${status}. Salesforce won't allow it to return to Draft.` });
   }
 
@@ -198,6 +201,7 @@ export async function prepareUpdate(client: SalesforceClient, moduleKey: string,
   const payload: Record<string, unknown> = {};
   const changes: BillingChange[] = [];
   const references: BillingResolvedReference[] = [];
+  const timeZone = lazyTimeZone(client);
 
   if (draft.recordId !== id) add("object", "error", null, "The edit doesn't belong to the record that was opened — reload the record and try again.");
   if (!schema.updateable) add("object", "error", null, `${singular} records can't be updated through the API in this org.`);
@@ -206,7 +210,7 @@ export async function prepareUpdate(client: SalesforceClient, moduleKey: string,
     const f = byName.get(name);
     if (!f) { add("fields", "warning", name, `${name} doesn't exist on ${schema.label} in this org — ignored.`); continue; }
     if (f.system || f.type === "reference") continue;
-    const coerced = coerceFieldValue(f, raw);
+    const coerced = coerceFieldValue(f, raw, isPlainDateForDateTime(f, raw) ? { timeZone: await timeZone() } : {});
     if (!coerced.ok) { add(f.type === "picklist" ? "picklists" : "types", "error", name, coerced.reason); continue; }
     if (sameValue(f, coerced.value, current[name])) continue;
     if (!f.updateable) { add("fields", "error", name, `Salesforce doesn't allow changing ${f.label} after the record is created.`); continue; }

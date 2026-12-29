@@ -14,6 +14,7 @@
  */
 import { useState, type CSSProperties, type ReactNode } from "react";
 import { Ic, tokens, Section, Pill, PrimaryButton, GhostButton, EmptyState, Spinner, Field, inputStyle, formatCurrency } from "./shared";
+import { RecordAiPrompt, RecordSection, RecordGhostButton, JsonPreviewSection, recordInputStyle } from "@/components/forms/RecordForm";
 import { ExecutionLogPanel } from "./CreationAuditPanels";
 import { useNotify } from "@/components/notifications/SalesforceSuccessContext";
 import { announcePricingProcedure } from "@/components/notifications/announce";
@@ -26,6 +27,8 @@ import type {
 } from "@/lib/pricing-rules/volume-based/types";
 import type { CreateVolumePricingResult, CreateStreamEvent } from "@/lib/pricing-rules/volume-based/create/types";
 import { WarningsDisclosure } from "@/components/ui/Disclosure";
+import { RecordPreviewScreen, RecordSuccessScreen, reviewFields } from "@/components/forms/RecordReview";
+import { salesforceRecordUrl } from "@/lib/salesforce/client/recordLink";
 
 const PIPELINE_STEPS = ["Prompt", "Identify Product", "Verify Product exists in Salesforce", "Validate Tiers", "Build Pricing Procedure"];
 
@@ -67,7 +70,7 @@ function tierValueSuffix(type: TierType): string {
 }
 
 function textareaStyle(t: ReturnType<typeof tokens>): CSSProperties {
-  return { width: "100%", minHeight: 150, padding: "10px 12px", borderRadius: 12, border: `1px solid ${t.inputBorder}`, background: t.inputBg, color: t.heading, fontSize: 13.5, fontFamily: "inherit", resize: "vertical" };
+  return { ...recordInputStyle(t.dark), minHeight: 120, resize: "vertical" };
 }
 
 function defaultTiers(): VolumeTier[] {
@@ -391,10 +394,6 @@ function CreationSummary({ isDark, result }: { isDark: boolean; result: CreateVo
   });
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 6, color: result.status === "success" ? "#22c55e" : t.warn }}>
-        <Ic n={result.status === "success" ? "check-circle" : "alert"} s={18} />
-        <span style={{ fontWeight: 700, fontSize: 14.5 }}>{result.status === "success" ? "Volume-Based Pricing Created" : "Volume-Based Pricing Created (with Verification Warning)"}</span>
-      </div>
       {result.verificationWarning && <div style={{ fontSize: 12.5, color: t.warn }}>{result.verificationWarning}</div>}
       <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5, color: t.body }}>
         <div>Product: {result.product?.name}</div>
@@ -499,18 +498,15 @@ function StepChecklist({ isDark, steps }: { isDark: boolean; steps: ProcedureSte
 }
 
 function ResultStage({
-  isDark, result, creating, createEvents, createResult, createRequestError,
+  isDark, result,
   tiers, basePriceInput, onTierChange, onAddTier, onRemoveTier, onBasePriceChange, ...callbacks
 }: {
   isDark: boolean; result: VolumeBasedAnalysisResult;
-  creating: boolean; createEvents: { step: string; status: string; detail?: string }[];
-  createResult: CreateVolumePricingResult | null; createRequestError: string | null;
   tiers: VolumeTier[]; basePriceInput: string;
   onTierChange: (index: number, field: keyof VolumeTier, value: string | number | null) => void;
   onAddTier: () => void; onRemoveTier: (index: number) => void; onBasePriceChange: (v: string) => void;
 } & AnalysisCallbacks) {
   const t = tokens(isDark);
-  const [reviewed, setReviewed] = useState(false);
 
   switch (result.stage) {
     case "ai-parse-failed":
@@ -551,13 +547,12 @@ function ResultStage({
             <input type="number" value={basePriceInput} onChange={e => onBasePriceChange(e.target.value)} style={{ ...inputStyle(t), maxWidth: 200 }} />
           </Field>
           {tiers.length > 0 && (
-            <PrimaryButton label="Review Pricing" icon="arrow-right" isDark={isDark} onClick={() => callbacks.onConfirmCreate(result.product, tiers, Number(basePriceInput) || 0)} />
+            <PrimaryButton label="Preview Record" icon="arrow-right" isDark={isDark} onClick={() => callbacks.onConfirmCreate(result.product, tiers, Number(basePriceInput) || 0)} />
           )}
         </div>
       );
 
     case "ready-for-review": {
-      const confirmed = creating || !!createResult;
       return (
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, color: "#22c55e" }}>
@@ -571,17 +566,10 @@ function ResultStage({
             <input type="number" value={basePriceInput} onChange={e => onBasePriceChange(e.target.value)} style={{ ...inputStyle(t), maxWidth: 200 }} />
           </Field>
           <WarningsDisclosure isDark={isDark} warnings={result.warnings ?? []} />
-          {!reviewed && !confirmed && <PrimaryButton label="Next" icon="arrow-right" isDark={isDark} onClick={() => setReviewed(true)} disabled={tiers.length === 0} />}
-          {(reviewed || confirmed) && (
-            <div style={{ background: t.surfaceAlt, borderRadius: 10, padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
-              <div style={{ fontSize: 12.5, color: t.body }}>{tiers.length} tier(s) will be created as PriceAdjustmentTier records under a new PriceAdjustmentSchedule (AdjustmentMethod=Range).</div>
-              {!confirmed && (
-                <PrimaryButton label="Create in Salesforce" icon="zap" isDark={isDark} onClick={() => callbacks.onConfirmCreate(result.product, tiers, Number(basePriceInput) || result.basePrice)} />
-              )}
-              {confirmed && <CreationProgress isDark={isDark} createEvents={createEvents} createResult={createResult} createRequestError={createRequestError} />}
-              {!confirmed && <div style={{ fontSize: 11, color: t.dim }}>Nothing has been created in Salesforce yet.</div>}
-            </div>
-          )}
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <PrimaryButton label="Preview Record" icon="arrow-right" isDark={isDark} disabled={tiers.length === 0} onClick={() => callbacks.onConfirmCreate(result.product, tiers, Number(basePriceInput) || result.basePrice)} />
+            <span style={{ fontSize: 11, color: t.dim }}>Nothing is created in Salesforce until you confirm on the preview.</span>
+          </div>
         </div>
       );
     }
@@ -595,8 +583,6 @@ function AnalysisResultArea({
   isDark, loading, result, requestError, ...rest
 }: {
   isDark: boolean; loading: boolean; result: VolumeBasedAnalysisResult | null; requestError: string | null;
-  creating: boolean; createEvents: { step: string; status: string; detail?: string }[];
-  createResult: CreateVolumePricingResult | null; createRequestError: string | null;
   tiers: VolumeTier[]; basePriceInput: string;
   onTierChange: (index: number, field: keyof VolumeTier, value: string | number | null) => void;
   onAddTier: () => void; onRemoveTier: (index: number) => void; onBasePriceChange: (v: string) => void;
@@ -618,8 +604,42 @@ function AnalysisResultArea({
   );
 }
 
-export default function VolumeBasedPricingCreate({ isDark }: { isDark: boolean }) {
+/** Read-only tier table for the Preview Record screen. */
+function TierReviewTable({ isDark, tiers }: { isDark: boolean; tiers: VolumeTier[] }) {
   const t = tokens(isDark);
+  const th: CSSProperties = { textAlign: "left", padding: "8px 12px", fontSize: 10.5, textTransform: "uppercase", color: t.dim };
+  const td: CSSProperties = { padding: "8px 12px", color: t.body };
+  return (
+    <Section title={`Volume Tiers to Create (${tiers.length})`} icon="layers" isDark={isDark} defaultOpen>
+      <div style={{ overflowX: "auto", border: `1px solid ${t.border}`, borderRadius: 10 }}>
+        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+          <thead><tr style={{ background: t.surfaceAlt }}><th style={th}>From Qty</th><th style={th}>To Qty</th><th style={th}>Discount Type</th><th style={th}>Value</th></tr></thead>
+          <tbody>
+            {tiers.map((tier, i) => (
+              <tr key={i} style={{ borderTop: `1px solid ${t.border}` }}>
+                <td style={td}>{tier.lowerBound}</td>
+                <td style={td}>{tier.upperBound ?? "Unlimited"}</td>
+                <td style={td}>{TIER_TYPES.find(tt => tt.value === tier.tierType)?.label ?? tier.tierType}</td>
+                <td style={td}>{tier.tierValue} {tierValueSuffix(tier.tierType)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Section>
+  );
+}
+
+export default function VolumeBasedPricingCreate({ isDark, frame = body => body, onDone }: {
+  isDark: boolean;
+  /** Wraps the form (header/body/footer); the Preview Record and Record Created screens replace it. */
+  frame?: (body: ReactNode) => ReactNode;
+  /** "Back to Pricing Rules" on the Record Created screen. */
+  onDone?: () => void;
+}) {
+  const t = tokens(isDark);
+  const [screen, setScreen] = useState<"form" | "preview" | "success">("form");
+  const [pending, setPending] = useState<{ product: DiscoveredProduct; tiers: VolumeTier[]; basePrice: number } | null>(null);
   const [prompt, setPrompt] = useState("");
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<VolumeBasedAnalysisResult | null>(null);
@@ -689,9 +709,19 @@ export default function VolumeBasedPricingCreate({ isDark }: { isDark: boolean }
     setTiers(prev => prev.filter((_, i) => i !== index));
   }
 
-  async function handleConfirmCreate(product: DiscoveredProduct, confirmedTiers: VolumeTier[], basePrice: number) {
+  /** "Preview Record" — nothing is sent yet; the Preview Record screen shows what Create Record will write. */
+  function handleConfirmCreate(product: DiscoveredProduct, confirmedTiers: VolumeTier[], basePrice: number) {
+    setPending({ product, tiers: confirmedTiers, basePrice });
+    setCreateEvents([]); setCreateResult(null); setCreateRequestError(null);
+    setScreen("preview");
+  }
+
+  async function runCreate() {
+    if (!pending) return;
+    const { product, tiers: confirmedTiers, basePrice } = pending;
     setCreating(true);
     setCreateEvents([]);
+    setCreateResult(null);
     setCreateRequestError(null);
     const procedureName = `${product.name} Volume-Based Pricing Procedure`;
     try {
@@ -701,35 +731,118 @@ export default function VolumeBasedPricingCreate({ isDark }: { isDark: boolean }
       );
       setCreateResult(finalResult);
       announcePricingProcedure(notifier, finalResult, procedureName);
+      if (finalResult.success) setScreen("success");
     } catch (err) {
       setCreateRequestError(err instanceof Error ? err.message : "Network error while creating this pricing procedure.");
+    } finally {
+      setCreating(false);
     }
   }
 
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-      <div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span style={{ color: t.accent, display: "inline-flex" }}><Ic n="package" s={20} /></span>
-          <span style={{ fontSize: 17, fontWeight: 700, color: t.heading }}>Create Volume-Based Pricing Procedure</span>
-        </div>
-        <div style={{ fontSize: 13, color: t.body, marginTop: 6 }}>
-          Describe the product and quantity discount bands you need in plain English, or edit the tier rows directly.
-          Every unit on the line gets the rate of the band the total quantity falls in (Range method) — the system will
-          resolve the product, validate the tiers, and create the required pricing procedure.
-        </div>
-      </div>
+  function handleCreateAnother() {
+    handleClear();
+    setPending(null);
+    setScreen("form");
+  }
 
-      <div style={{ background: t.surface, border: `1px solid ${t.border}`, borderRadius: 14, padding: 18, display: "flex", flexDirection: "column", gap: 14 }}>
-        <div style={{ fontSize: 13.5, fontWeight: 600, color: t.heading }}>Describe this pricing procedure</div>
-        <textarea
-          value={prompt}
-          onChange={e => { setPrompt(e.target.value); resetAnalysis(); }}
-          placeholder={PROMPT_PLACEHOLDER}
-          style={textareaStyle(t)}
-        />
+  // JSON Preview — the request this form sends next, built from the same state the handlers use
+  // (analyze while describing; create once the tiers are ready for review). Display only.
+  const reviewProduct = result && (result.stage === "ready-for-review" || result.stage === "needs-tiers") ? result.product : null;
+  const requestPreview = reviewProduct && result
+    ? {
+      request: "POST /api/pricing-rules/volume-based/create",
+      body: {
+        product: { id: reviewProduct.id, name: reviewProduct.name },
+        tiers,
+        basePrice: result.stage === "ready-for-review" ? Number(basePriceInput) || result.basePrice : Number(basePriceInput) || 0,
+        procedureName: `${reviewProduct.name} Volume-Based Pricing Procedure`,
+        activate: true,
+      },
+    }
+    : { request: "POST /api/pricing-rules/volume-based/analyze", body: { prompt } };
 
+  if (screen === "success" && createResult?.success) {
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Pricing Procedure"
+        title="Volume-Based Pricing Procedure Created"
+        recordId={createResult.expressionSetId ?? createResult.priceAdjustmentScheduleId ?? null}
+        recordName={createResult.expressionSetApiName ?? pending?.product.name ?? null}
+        message={createResult.verificationWarning
+          ?? `${createResult.tierIds?.length ?? 0} volume tier(s) created for ${createResult.product?.name ?? pending?.product.name ?? "the product"} — version ${createResult.versionStatus ?? "created"}.`}
+        salesforceUrl={createResult.expressionSetId ? salesforceRecordUrl(createResult.expressionSetId) : null}
+        onCreateAnother={handleCreateAnother}
+        onReturn={onDone}
+        returnLabel="Back to Pricing Rules"
+      >
+        <CreationProgress isDark={isDark} createEvents={createEvents} createResult={createResult} createRequestError={createRequestError} />
+      </RecordSuccessScreen>
+    );
+  }
 
+  if (screen === "preview" && pending) {
+    const procedureName = `${pending.product.name} Volume-Based Pricing Procedure`;
+    const currency = (result?.stage === "ready-for-review" ? result.extracted.currency : null) ?? pending.product.currency ?? "USD";
+    const failed = createRequestError ?? (createResult && !createResult.success ? createResult.error ?? "Creation stopped." : null);
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Pricing Procedure"
+        recordName={procedureName}
+        icon="package"
+        fields={reviewFields([
+          ["Procedure Name", procedureName],
+          ["Pricing Type", "Volume-Based"],
+          ["Product", pending.product.name],
+          ["Product Code", pending.product.productCode],
+          ["Base Price", formatCurrency(pending.basePrice)],
+          ["Currency", currency],
+          ["Tiers", `${pending.tiers.length} Price Adjustment Tier record(s)`],
+          ["Adjustment Method", "Range — every unit gets the rate of the band the total quantity falls in"],
+          ["Activate", "Yes — version and schedule are activated"],
+        ])}
+        checksTitle="THIS IS THE PREVIEW OF YOUR PRICING PROCEDURE"
+        checks={[
+          { ok: true, icon: "info", text: "Do you want to create it in Salesforce? Nothing has been created yet — click Create Record to continue." },
+          { ok: true, text: `Product "${pending.product.name}" found in Salesforce.` },
+          { ok: pending.tiers.length > 0, text: `${pending.tiers.length} volume tier(s) will be created under a new Price Adjustment Schedule.` },
+        ]}
+        saving={creating}
+        error={failed}
+        createLabel={failed ? "Try Again" : "Create Record"}
+        savingLabel="Creating in Salesforce…"
+        note={creating ? "This can take a minute" : undefined}
+        onBack={() => setScreen("form")}
+        onCancel={onDone}
+        onCreate={runCreate}
+      >
+        <TierReviewTable isDark={isDark} tiers={pending.tiers} />
+        <WarningsDisclosure isDark={isDark} warnings={result?.stage === "ready-for-review" ? result.warnings ?? [] : []} />
+        {(creating || createResult || createRequestError) && (
+          <Section title="Creation Progress" icon="activity" isDark={isDark} defaultOpen>
+            <CreationProgress isDark={isDark} createEvents={createEvents} createResult={createResult} createRequestError={createRequestError} />
+          </Section>
+        )}
+        <JsonPreviewSection isDark={isDark} data={requestPreview} />
+      </RecordPreviewScreen>
+    );
+  }
+
+  return frame(
+    <>
+      <RecordAiPrompt
+        isDark={isDark}
+        subject="pricing procedure"
+        prompt={prompt}
+        onPromptChange={v => { setPrompt(v); resetAnalysis(); }}
+        onGenerate={handleCreate}
+        generating={loading}
+        generateLabel="Create Pricing Procedure"
+        placeholder={PROMPT_PLACEHOLDER}
+        rows={5}
+        status={<RecordGhostButton isDark={isDark} small label="Clear" disabled={!prompt || loading} onClick={handleClear} />}
+      >
         <Section title="Prompt Guide" icon="info" isDark={isDark} defaultOpen={false}>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
             {PIPELINE_STEPS.map((s, i) => (
@@ -749,9 +862,10 @@ export default function VolumeBasedPricingCreate({ isDark }: { isDark: boolean }
           </div>
         </Section>
 
-        <div style={{ background: t.surfaceAlt, borderRadius: 10, padding: 12, fontSize: 12, color: t.body }}>
+        <div style={{ fontSize: 11.5, color: t.dim, lineHeight: 1.6 }}>
           <div>• You don&apos;t need to know any Salesforce Ids — just name the product and the quantity bands.</div>
           <div>• The product must already exist in Salesforce — it is never invented.</div>
+          <div>• Every unit gets the rate of the band the total quantity falls in (Range method).</div>
         </div>
 
         <Section title="Example Prompts" icon="list" isDark={isDark} defaultOpen={false}>
@@ -765,24 +879,20 @@ export default function VolumeBasedPricingCreate({ isDark }: { isDark: boolean }
             ))}
           </div>
         </Section>
+      </RecordAiPrompt>
 
-        <div style={{ display: "flex", gap: 8 }}>
-          <PrimaryButton label={loading ? "Analyzing…" : "Create Pricing Procedure"} icon="zap" isDark={isDark} disabled={!prompt.trim() || loading} onClick={handleCreate} />
-          <GhostButton label="Clear" isDark={isDark} disabled={!prompt || loading} onClick={handleClear} />
-        </div>
-      </div>
-
-      <div style={{ background: t.surface, border: `1px solid ${t.border}`, borderRadius: 14, padding: 18, minHeight: 140 }}>
+      <RecordSection isDark={isDark} icon="package" label="Product & Tiers — Validation and Review" index={1} columns={0}>
         <AnalysisResultArea
           isDark={isDark} loading={loading} result={result} requestError={requestError}
-          creating={creating} createEvents={createEvents} createResult={createResult} createRequestError={createRequestError}
           tiers={tiers} basePriceInput={basePriceInput}
           onTierChange={handleTierChange} onAddTier={handleAddTier} onRemoveTier={handleRemoveTier} onBasePriceChange={setBasePriceInput}
           onSelectProduct={handleSelectProduct} onConfirmCreate={handleConfirmCreate}
         />
-      </div>
+      </RecordSection>
 
       <RcaAnalyzerPanel isDark={isDark} />
-    </div>
+
+      <JsonPreviewSection isDark={isDark} data={requestPreview} />
+    </>
   );
 }

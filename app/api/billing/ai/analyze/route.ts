@@ -3,7 +3,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { resolveAnthropicKey } from "@/lib/config";
 import { SalesforceError } from "@/lib/salesforce/client";
 import { getBillingModule } from "@/lib/billing/registry";
-import { requireBillingClient } from "@/lib/billing/server/discovery";
+import { isDroModuleKey, isTaxModuleKey, isUsageModuleKey, requireBillingClient } from "@/lib/billing/server/discovery";
 import { analyzeBillingPrompt, analyzeBillingEdit, identifyBillingModule, describeBillingAiError } from "@/lib/billing/server/ai";
 import { SALESFORCE_ID } from "@/lib/billing/server/lookup";
 import { billingErrorResponse } from "@/lib/billing/server/errors";
@@ -15,9 +15,6 @@ import { billingErrorResponse } from "@/lib/billing/server/errors";
 // querying Salesforce (AI Ids are rejected), child records, optional links, and validation.
 // NOTHING is written to Salesforce here.
 export async function POST(req: NextRequest) {
-  const auth = requireBillingClient(req);
-  if ("unauthorized" in auth) return auth.unauthorized;
-
   let prompt: string;
   let moduleKey: string | null;
   let recordId: string | null;
@@ -34,6 +31,11 @@ export async function POST(req: NextRequest) {
   } catch {
     return NextResponse.json({ error: "Invalid request body", code: "INVALID_REQUEST" }, { status: 400 });
   }
+
+  // Usage Management and Taxes modules are described on their own API versions (the same ones their create forms use) — on the
+  // billing default (v64) TaxRate has no StartDate/RateUsageType/ApplicationBasis/LegalEntityId, so the AI dropped those values.
+  const auth = requireBillingClient(req, { usage: isUsageModuleKey(moduleKey), taxes: isTaxModuleKey(moduleKey), dro: isDroModuleKey(moduleKey) });
+  if ("unauthorized" in auth) return auth.unauthorized;
 
   const apiKey = resolveAnthropicKey(req);
   if (!apiKey) {

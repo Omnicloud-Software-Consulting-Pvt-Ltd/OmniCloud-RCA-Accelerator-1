@@ -1,7 +1,8 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { Ic, tokens, ErrorPanel, GhostButton, type ErrorPanelData } from "@/components/data/quotes/shared";
+import { Ic, tokens, ErrorPanel, type ErrorPanelData } from "@/components/data/quotes/shared";
+import { JsonPreviewSection, RecordGhostButton, RecordNotice, RecordPrimaryButton, RecordSection, recordFormColors, recordInputStyle } from "@/components/forms/RecordForm";
 import type { ImportFieldDef, ColumnMappingSuggestion } from "@/lib/import/columnMapping";
 
 const NONE_VALUE = "__none__";
@@ -39,86 +40,83 @@ export default function ImportMappingStep<K extends string>({
   const missingRequired = fields.filter(f => f.required && !mapping[f.key]);
   const ambiguousHeaders = suggestions.filter(s => s.ambiguous);
 
+  const c = recordFormColors(isDark);
+  const requiredFields = fields.filter(f => f.required);
+
   return (
-    <div style={{ padding: 24, maxWidth: 920 }}>
-      <p style={{ fontSize: 10, fontWeight: 700, letterSpacing: 1, textTransform: "uppercase", color: t.dim, marginBottom: 10 }}>Column Mapping</p>
+    <div className="px-6 py-6">
+      <div className="max-w-3xl mx-auto flex flex-col gap-6">
+        {missingRequired.length > 0 && (
+          <RecordNotice isDark={isDark} tone="error">
+            Required field{missingRequired.length > 1 ? "s" : ""} not mapped: {missingRequired.map(f => f.label).join(", ")}. Choose a column for {missingRequired.length > 1 ? "each of these" : "this"} below before continuing.
+          </RecordNotice>
+        )}
+        {ambiguousHeaders.length > 0 && (
+          <RecordNotice isDark={isDark} tone="warn">
+            Ambiguous column{ambiguousHeaders.length > 1 ? "s" : ""}: {ambiguousHeaders.map(a => `"${a.header}"`).join(", ")} matched more than one field — pick the correct mapping manually.
+          </RecordNotice>
+        )}
 
-      {missingRequired.length > 0 && (
-        <div style={{ marginBottom: 14, padding: "10px 14px", borderRadius: 10, border: `1px solid ${t.error}50`, background: isDark ? "rgba(255,64,102,0.08)" : "rgba(255,64,102,0.06)", color: t.error, fontSize: 12, display: "flex", alignItems: "center", gap: 8 }}>
-          <Ic n="alert" s={14} />
-          Required field{missingRequired.length > 1 ? "s" : ""} not mapped: {missingRequired.map(f => f.label).join(", ")}. Choose a column for {missingRequired.length > 1 ? "each of these" : "this"} below before continuing.
-        </div>
-      )}
-      {ambiguousHeaders.length > 0 && (
-        <div style={{ marginBottom: 14, padding: "10px 14px", borderRadius: 10, border: `1px solid ${t.warn}50`, background: isDark ? "rgba(245,158,11,0.08)" : "rgba(245,158,11,0.06)", color: t.warn, fontSize: 12, display: "flex", alignItems: "center", gap: 8 }}>
-          <Ic n="alert" s={14} />
-          Ambiguous column{ambiguousHeaders.length > 1 ? "s" : ""}: {ambiguousHeaders.map(a => `"${a.header}"`).join(", ")} matched more than one field — pick the correct mapping manually.
-        </div>
-      )}
-
-      <div style={{ borderRadius: 12, border: `1px solid ${t.border}`, overflow: "hidden" }}>
-        <div style={{ display: "grid", gridTemplateColumns: "1.4fr 1.2fr 1.6fr 0.6fr", gap: 0, padding: "9px 14px", background: t.surfaceAlt, fontSize: 10.5, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim }}>
-          <span>Uploaded Column</span>
-          <span>Sample Value</span>
-          <span>Mapped To</span>
-          <span style={{ textAlign: "center" }}>Status</span>
-        </div>
-        {headers.map((header, i) => {
-          const suggestion = suggestionByHeader.get(header);
-          const mappedField = mapping && (Object.entries(mapping).find(([, v]) => v === header)?.[0] as K | undefined);
-          const sample = sampleRow?.[header] ?? "";
-          const isAmbiguous = suggestion?.ambiguous ?? false;
-          const statusIcon = mappedField
-            ? { n: "check-circle", color: "#22C55E" }
-            : isAmbiguous
-              ? { n: "alert", color: t.warn }
-              : { n: "x", color: t.dim };
-
-          return (
-            <div key={header} style={{ display: "grid", gridTemplateColumns: "1.4fr 1.2fr 1.6fr 0.6fr", gap: 0, padding: "9px 14px", borderTop: `1px solid ${t.border}`, alignItems: "center", background: i % 2 === 0 ? "transparent" : (isDark ? "rgba(255,255,255,0.015)" : "rgba(0,0,0,0.012)") }}>
-              <span style={{ fontSize: 12.5, fontWeight: 600, color: t.heading, overflow: "hidden", textOverflow: "ellipsis" }}>{header}</span>
-              <span style={{ fontSize: 11.5, color: t.dim, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sample || "—"}</span>
-              <select
-                value={mappedField ?? NONE_VALUE}
-                onChange={e => onChangeMapping(header, e.target.value === NONE_VALUE ? null : (e.target.value as K))}
-                style={{
-                  fontSize: 12, padding: "6px 8px", borderRadius: 8, border: `1px solid ${t.inputBorder}`, background: t.inputBg, color: t.heading,
-                }}
-              >
-                <option value={NONE_VALUE}>— Do not import —</option>
-                {fields.map(f => (
-                  <option key={f.key} value={f.key} disabled={mappedFields.has(f.key) && mappedField !== f.key}>
-                    {f.label}{f.required ? " *" : ""}
-                  </option>
-                ))}
-              </select>
-              <span style={{ textAlign: "center", color: statusIcon.color }}>
-                <Ic n={statusIcon.n} s={14} />
-              </span>
-            </div>
-          );
-        })}
-      </div>
-
-      {extraOptions && <div style={{ marginTop: 16 }}>{extraOptions}</div>}
-
-      {error && <div style={{ marginTop: 14 }}><ErrorPanel isDark={isDark} error={error} /></div>}
-
-      <div style={{ display: "flex", gap: 10, marginTop: 18 }}>
-        <GhostButton label="Back" icon="arrow-left" isDark={isDark} onClick={onBack} disabled={validating} />
-        <button
-          onClick={onContinue}
-          disabled={missingRequired.length > 0 || validating}
-          style={{
-            display: "inline-flex", alignItems: "center", gap: 8, padding: "9px 18px", borderRadius: 10, border: "none",
-            fontSize: 13, fontWeight: 700, cursor: missingRequired.length > 0 || validating ? "not-allowed" : "pointer",
-            color: "#04101F",
-            background: missingRequired.length > 0 || validating ? t.dim : `linear-gradient(135deg, ${t.accent}, ${t.accentBlue})`,
-            opacity: missingRequired.length > 0 || validating ? 0.5 : 1,
-          }}
+        <RecordSection
+          isDark={isDark} icon="table" label="Column Mapping" columns={0}
+          right={requiredFields.length > 0
+            ? <span className="text-[10px] font-mono" style={{ color: isDark ? "rgba(0,212,255,0.6)" : "rgba(0,71,171,0.7)" }}>{requiredFields.length - missingRequired.length}/{requiredFields.length} required mapped</span>
+            : undefined}
+          description="Match each uploaded column to a Salesforce field, or leave it as Do not import. Fields marked * are required."
         >
-          {validating ? "Validating…" : continueLabel}
-        </button>
+          <div className="rounded-lg overflow-hidden" style={{ border: c.cardBorder }}>
+            <div className="text-[10.5px] font-semibold" style={{ display: "grid", gridTemplateColumns: "1.4fr 1.2fr 1.6fr 0.6fr", gap: 0, padding: "8px 14px", background: c.stripBg, color: c.label }}>
+              <span>Uploaded Column</span>
+              <span>Sample Value</span>
+              <span>Mapped To</span>
+              <span style={{ textAlign: "center" }}>Status</span>
+            </div>
+            {headers.map(header => {
+              const suggestion = suggestionByHeader.get(header);
+              const mappedField = mapping && (Object.entries(mapping).find(([, v]) => v === header)?.[0] as K | undefined);
+              const sample = sampleRow?.[header] ?? "";
+              const isAmbiguous = suggestion?.ambiguous ?? false;
+              const statusIcon = mappedField
+                ? { n: "check-circle", color: "#22C55E" }
+                : isAmbiguous
+                  ? { n: "alert", color: t.warn }
+                  : { n: "x", color: c.dim };
+
+              return (
+                <div key={header} style={{ display: "grid", gridTemplateColumns: "1.4fr 1.2fr 1.6fr 0.6fr", gap: 8, padding: "8px 14px", borderTop: c.stripBorder, alignItems: "center" }}>
+                  <span className="text-[12px] font-semibold" style={{ color: c.text, overflow: "hidden", textOverflow: "ellipsis" }}>{header}</span>
+                  <span className="text-[11px]" style={{ color: c.dim, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sample || "—"}</span>
+                  <select
+                    value={mappedField ?? NONE_VALUE}
+                    onChange={e => onChangeMapping(header, e.target.value === NONE_VALUE ? null : (e.target.value as K))}
+                    style={{ ...recordInputStyle(isDark), padding: "6px 10px", fontSize: 12, cursor: "pointer" }}
+                  >
+                    <option value={NONE_VALUE}>— Do not import —</option>
+                    {fields.map(f => (
+                      <option key={f.key} value={f.key} disabled={mappedFields.has(f.key) && mappedField !== f.key}>
+                        {f.label}{f.required ? " *" : ""}
+                      </option>
+                    ))}
+                  </select>
+                  <span style={{ textAlign: "center", color: statusIcon.color }}>
+                    <Ic n={statusIcon.n} s={14} />
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </RecordSection>
+
+        {extraOptions && <div>{extraOptions}</div>}
+
+        {error && <ErrorPanel isDark={isDark} error={error} />}
+
+        <JsonPreviewSection isDark={isDark} title="JSON Preview — Column Mapping" data={{ mapping }} description="Salesforce field → uploaded column. This mapping is used to validate and create the records." />
+
+        <div className="flex items-center justify-between gap-3 flex-wrap pt-1">
+          <RecordGhostButton isDark={isDark} label="Back" icon="arrow-left" onClick={onBack} disabled={validating} />
+          <RecordPrimaryButton isDark={isDark} label={continueLabel} busy={validating} busyLabel="Validating…" disabled={missingRequired.length > 0} onClick={onContinue} />
+        </div>
       </div>
     </div>
   );

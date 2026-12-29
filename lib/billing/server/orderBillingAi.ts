@@ -2,7 +2,7 @@
 // sentence into structured instructions from a fixed action list; every name it returns is resolved
 // against the order's real Salesforce state, and each proposed step is re-checked against the same
 // readiness rules the buttons use. Nothing here writes to Salesforce — the user runs each step.
-import type { OrderBillingState } from "./orderBilling";
+import type { BillingAddress, OrderBillingState } from "./orderBilling";
 
 export const ORDER_BILLING_ACTIONS = ["setup", "billing-details", "activate", "schedules", "invoice", "post", "refresh"] as const;
 export type OrderBillingAction = (typeof ORDER_BILLING_ACTIONS)[number];
@@ -15,6 +15,9 @@ export interface OrderBillingPlanStep {
   /** Resolved against real records — only present when the name/choice matched exactly one. */
   contact?: { id: string; name: string } | null;
   addressSuggestion?: number | null;
+  /** An address the user TYPED in the prompt (not one of the suggestions) — pre-filled into Billing Details, saved only by the user. */
+  billingAddress?: BillingAddress | null;
+  shippingAddress?: BillingAddress | null;
 }
 
 export interface OrderBillingAiResult {
@@ -36,11 +39,13 @@ const LABELS: Record<OrderBillingAction, string> = {
 };
 
 export const ORDER_BILLING_SYSTEM = `You interpret instructions for an existing Salesforce Order's Revenue Cloud Billing setup.
-Return ONLY a JSON object: {"summary": string, "actions": string[], "billToContactName": string|null, "addressSource": string|null, "notes": string[]}.
+Return ONLY a JSON object: {"summary": string, "actions": string[], "billToContactName": string|null, "addressSource": string|null, "billingAddress": Address|null, "shippingAddress": Address|null, "notes": string[]}.
+Address = {"street": string|null, "city": string|null, "state": string|null, "postalCode": string|null, "country": string|null}.
 - "actions" may contain only these values, in the order the user wants them: ${ORDER_BILLING_ACTIONS.join(", ")}.
   setup = create/link the Order Action and apply each Order Product's Billing Treatment; billing-details = set the Bill To Contact and/or billing/shipping address;
   activate = activate the order; schedules = ask Salesforce to create billing schedules; invoice = generate the invoice; post = post the draft invoice; refresh = re-read status.
-- billToContactName: a contact NAME exactly as the user wrote it, or null. addressSource: the user's words describing which address to use, or null.
+- billToContactName: a contact NAME exactly as the user wrote it, or null. addressSource: the user's words describing which EXISTING address to use (e.g. "previous order 00000121"), or null.
+- billingAddress / shippingAddress: only when the user TYPES an actual address — copy each part exactly as written (no guessing of missing parts). If the user says the same address is for both, fill both. Otherwise null.
 - Never output Salesforce Ids, field names, amounts, or records that the user didn't mention. Put anything you can't map into "notes".`;
 
 export function orderContextForAi(state: OrderBillingState): string {
@@ -52,6 +57,16 @@ export function orderContextForAi(state: OrderBillingState): string {
     `Schedules: ${state.schedules.length}; invoices: ${state.invoices.map(i => `${i.number} ${i.status}`).join(", ") || "none"}`,
   ].join("\n");
 }
+
+const ADDRESS_KEYS = ["street", "city", "state", "postalCode", "country"] as const;
+/** A typed address from the AI output — only string parts, trimmed; null unless street/city/country are all present. */
+export function typedAddress(raw: unknown): BillingAddress | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const a = Object.fromEntries(ADDRESS_KEYS.map(k => [k, typeof r[k] === "string" && (r[k] as string).trim() ? (r[k] as string).trim() : null])) as unknown as BillingAddress;
+  return a.street && a.city && a.country ? a : null;
+}
+const sameAddress = (a: BillingAddress | null, b: BillingAddress | null) => !!a && !!b && ADDRESS_KEYS.every(k => (a[k] ?? "").trim().toLowerCase() === (b[k] ?? "").trim().toLowerCase());
 
 /** Availability of each action — mirrors the server-side guards of the mutation endpoints. */
 export function actionAvailability(state: OrderBillingState, action: OrderBillingAction): { available: boolean; reason: string } {
@@ -112,12 +127,21 @@ export async function analyzeOrderBillingPrompt(state: OrderBillingState, extrac
     else { addressSuggestion = null; warnings.push(state.addressSuggestions.length ? `Couldn't tell which address "${out.addressSource}" means — pick one in Billing Details.` : "No address is on file in Salesforce for this Account — enter it in Billing Details."); }
     if (!actions.includes("billing-details")) actions.unshift("billing-details");
   }
+  // An address the user typed: offered as a change even when the order already has an (other) address.
+  const billingAddress = typedAddress(out.billingAddress);
+  const shippingAddress = typedAddress(out.shippingAddress);
+  const addressChange = (billingAddress && !sameAddress(billingAddress, state.order.billingAddress)) || (shippingAddress && !sameAddress(shippingAddress, state.order.shippingAddress));
+  if ((billingAddress || shippingAddress) && !actions.includes("billing-details")) actions.unshift("billing-details");
   if (Array.isArray(out.notes)) for (const n of out.notes) if (typeof n === "string" && n.trim()) warnings.push(n.trim());
   if (!actions.length) warnings.push("No supported billing action was recognised in the instruction.");
 
   const steps: OrderBillingPlanStep[] = actions.map(action => {
-    const av = actionAvailability(state, action);
-    return { action, label: LABELS[action], ...av, ...(action === "billing-details" ? { contact, addressSuggestion } : {}) };
+    let av = actionAvailability(state, action);
+    if (action === "billing-details" && !av.available && state.order.activated) av = { available: false, reason: "The order is activated — its addresses can't be changed." };
+    else if (action === "billing-details" && !av.available && (addressChange || (contact && contact.id !== state.order.billToContact?.id))) {
+      av = { available: true, reason: addressChange ? "Replaces the order's current address with the one in your prompt — review it in Billing Details and save." : "Changes the Bill To Contact — review it in Billing Details and save." };
+    }
+    return { action, label: LABELS[action], ...av, ...(action === "billing-details" ? { contact, addressSuggestion, billingAddress, shippingAddress } : {}) };
   });
   return { success: true, summary: typeof out.summary === "string" ? out.summary : "", steps, ignored, warnings };
 }

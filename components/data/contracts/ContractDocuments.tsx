@@ -2,10 +2,11 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Section, Ic, tokens, inputStyle, Field, PrimaryButton, GhostButton,
+  Section, Ic, tokens, Field, PrimaryButton, GhostButton,
   EmptyState, Spinner, ErrorPanel, Pill, type Tokens,
 } from "@/components/data/quotes/shared";
 import RichTextEditor from "@/components/data/contracts/RichTextEditor";
+import { recordInputStyle } from "@/components/forms/RecordForm";
 import { quoteApiGet, quoteApiPost, quoteApiDelete, toErrorPanelData, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
 import * as templateStore from "@/lib/contracts/documents/localTemplateStore";
 import * as draftStore from "@/lib/contracts/documents/draftDocumentStore";
@@ -16,6 +17,8 @@ import type {
   MergeFieldValues, PageOrientation, PageSize, SignatureBlockConfig, SignatureFieldType,
 } from "@/lib/contracts/types";
 import { Z } from "@/lib/ui/overlay";
+import { FONT_OPTIONS, FONT_STYLE_OPTIONS, fontOptionFor, type FontStyleChoice } from "@/lib/contracts/documents/fonts";
+import { SAMPLE_QUOTE, countLines, formatMoney, productsSummary, quoteLineItemsTableHtml } from "@/lib/contracts/documents/quoteTable";
 
 type Mode = "browse" | "edit";
 type CenterView = "editor" | "preview" | "print" | "pdf";
@@ -49,9 +52,13 @@ const SAMPLE_VALUES: MergeFieldValues = {
   CompanyName: "Your Company", CustomerName: "Sample Customer, Inc.",
   StartDate: new Date().toISOString().slice(0, 10),
   EndDate: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-  AuthorizedSigner: "Jane Doe", QuoteNumber: "Q-000456",
-  Products: "Sample Product A, Sample Product B", GrandTotal: "$24,000.00",
+  AuthorizedSigner: "Jane Doe", QuoteNumber: SAMPLE_QUOTE.quoteNumber,
+  Products: productsSummary(SAMPLE_QUOTE.lines), GrandTotal: formatMoney(SAMPLE_QUOTE.grandTotal, SAMPLE_QUOTE.currency),
   BillingFrequency: "Monthly", PaymentTerms: "—",
+  QuoteName: SAMPLE_QUOTE.quoteName, QuoteLineItems: quoteLineItemsTableHtml(SAMPLE_QUOTE), QuoteLineItemCount: String(countLines(SAMPLE_QUOTE.lines)),
+  Subtotal: formatMoney(SAMPLE_QUOTE.subtotal, SAMPLE_QUOTE.currency), Tax: formatMoney(SAMPLE_QUOTE.tax, SAMPLE_QUOTE.currency),
+  QuoteExpirationDate: SAMPLE_QUOTE.expirationDate, Currency: "USD",
+  CustomerAddress: "100 Market Street, Suite 400, San Francisco, CA 94105, United States", CompanyAddress: "1 Innovation Way, Bengaluru, KA 560001, India",
 };
 
 function fmtDateTime(iso: string): string {
@@ -60,10 +67,9 @@ function fmtDateTime(iso: string): string {
 }
 
 function NumberField({ label, value, onChange, isDark, min = 0, max }: { label: string; value: number; onChange: (v: number) => void; isDark: boolean; min?: number; max?: number }) {
-  const t = tokens(isDark);
   return (
     <Field label={label} isDark={isDark}>
-      <input type="number" min={min} max={max} value={value} onChange={e => onChange(Number(e.target.value))} style={inputStyle(t)} />
+      <input type="number" min={min} max={max} value={value} onChange={e => onChange(Number(e.target.value))} style={recordInputStyle(isDark)} />
     </Field>
   );
 }
@@ -490,7 +496,7 @@ export default function ContractDocuments({ isDark, contractId }: {
             <GhostButton label="Back to Documents" icon="arrow-left" isDark={isDark} onClick={backToBrowse} />
             <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 700, color: t.heading, minWidth: 0 }}>
               <Ic n="file-contract" s={14} />
-              <input value={draftName} onChange={e => setDraftName(e.target.value)} style={{ ...inputStyle(t), fontWeight: 700, minWidth: 160 }} />
+              <input value={draftName} onChange={e => setDraftName(e.target.value)} style={{ ...recordInputStyle(isDark), fontWeight: 700, minWidth: 160 }} />
             </div>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -593,50 +599,71 @@ export default function ContractDocuments({ isDark, contractId }: {
                 <NumberField label="Header Margin (px)" value={draftBranding.headerMargin} onChange={v => updateBranding({ headerMargin: v })} isDark={isDark} />
                 <NumberField label="Footer Margin (px)" value={draftBranding.footerMargin} onChange={v => updateBranding({ footerMargin: v })} isDark={isDark} />
                 <Field label="Primary Color" isDark={isDark}>
-                  <input type="color" value={draftBranding.primaryColor} onChange={e => updateBranding({ primaryColor: e.target.value })} style={{ ...inputStyle(t), padding: 4, height: 34 }} />
+                  <input type="color" value={draftBranding.primaryColor} onChange={e => updateBranding({ primaryColor: e.target.value })} style={{ ...recordInputStyle(isDark), padding: 4, height: 34 }} />
                 </Field>
               </div>
             </Section>
 
             <Section title="Typography" icon="edit" isDark={isDark} defaultOpen={false}>
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <Field label="Font Family (preview/HTML)" isDark={isDark}>
-                  <input value={draftBranding.fontFamily} onChange={e => updateBranding({ fontFamily: e.target.value })} style={inputStyle(t)} />
-                </Field>
-                <NumberField label="Font Size (pt)" value={draftBranding.fontSize} onChange={v => updateBranding({ fontSize: v })} isDark={isDark} min={6} max={36} />
-                <Field label="Heading Font" isDark={isDark}>
-                  <input value={draftBranding.headingFont} onChange={e => updateBranding({ headingFont: e.target.value })} style={inputStyle(t)} />
-                </Field>
-                <Field label="Paragraph Font" isDark={isDark}>
-                  <input value={draftBranding.paragraphFont} onChange={e => updateBranding({ paragraphFont: e.target.value })} style={inputStyle(t)} />
-                </Field>
-                <NumberField label="Line Height" value={draftBranding.lineHeight} onChange={v => updateBranding({ lineHeight: v })} isDark={isDark} min={1} max={3} />
-                <NumberField label="Letter Spacing (px)" value={draftBranding.letterSpacing} onChange={v => updateBranding({ letterSpacing: v })} isDark={isDark} min={0} max={10} />
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                  <Field label="Heading Font" isDark={isDark}>
+                    <select value={fontOptionFor(draftBranding.headingFont).css} onChange={e => updateBranding({ headingFont: e.target.value })} style={recordInputStyle(isDark)}>
+                      {FONT_OPTIONS.map(o => <option key={o.css} value={o.css}>{o.label}</option>)}
+                    </select>
+                  </Field>
+                  <Field label="Heading Style" isDark={isDark}>
+                    <select value={draftBranding.headingFontStyle ?? "bold"} onChange={e => updateBranding({ headingFontStyle: e.target.value as FontStyleChoice })} style={recordInputStyle(isDark)}>
+                      {FONT_STYLE_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                    </select>
+                  </Field>
+                  <Field label="Paragraph Font" isDark={isDark}>
+                    {/* The paragraph font is also the document's base font (and the PDF engine font). */}
+                    <select value={fontOptionFor(draftBranding.paragraphFont).css} onChange={e => { const o = fontOptionFor(e.target.value); updateBranding({ paragraphFont: o.css, fontFamily: o.css, font: o.pdf }); }} style={recordInputStyle(isDark)}>
+                      {FONT_OPTIONS.map(o => <option key={o.css} value={o.css}>{o.label}</option>)}
+                    </select>
+                  </Field>
+                  <Field label="Paragraph Style" isDark={isDark}>
+                    <select value={draftBranding.paragraphFontStyle ?? "normal"} onChange={e => updateBranding({ paragraphFontStyle: e.target.value as FontStyleChoice })} style={recordInputStyle(isDark)}>
+                      {FONT_STYLE_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                    </select>
+                  </Field>
+                </div>
+                <div style={{ fontSize: 10.5, color: t.dim }}>PDF uses the closest built-in font (Helvetica, Times or Courier); Word documents use the font you pick.</div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                  <NumberField label="Font Size (pt)" value={draftBranding.fontSize} onChange={v => updateBranding({ fontSize: v })} isDark={isDark} min={6} max={36} />
+                  <NumberField label="Line Height" value={draftBranding.lineHeight} onChange={v => updateBranding({ lineHeight: v })} isDark={isDark} min={1} max={3} />
+                  <NumberField label="Letter Spacing (px)" value={draftBranding.letterSpacing} onChange={v => updateBranding({ letterSpacing: v })} isDark={isDark} min={0} max={10} />
+                </div>
                 <Field label="Text Color" isDark={isDark}>
-                  <input type="color" value={draftBranding.textColor} onChange={e => updateBranding({ textColor: e.target.value })} style={{ ...inputStyle(t), padding: 4, height: 34 }} />
+                  <input type="color" value={draftBranding.textColor} onChange={e => updateBranding({ textColor: e.target.value })} style={{ ...recordInputStyle(isDark), padding: 4, height: 34 }} />
                 </Field>
                 <Field label="Page Background" isDark={isDark}>
-                  <input type="color" value={draftBranding.pageBackground} onChange={e => updateBranding({ pageBackground: e.target.value })} style={{ ...inputStyle(t), padding: 4, height: 34 }} />
+                  <input type="color" value={draftBranding.pageBackground} onChange={e => updateBranding({ pageBackground: e.target.value })} style={{ ...recordInputStyle(isDark), padding: 4, height: 34 }} />
                 </Field>
-                <Field label="PDF Engine Font" isDark={isDark} hint="Only these 3 embed correctly in the generated PDF">
-                  <select value={draftBranding.font} onChange={e => updateBranding({ font: e.target.value as BrandingConfig["font"] })} style={inputStyle(t)}>
-                    <option value="Helvetica">Helvetica</option>
-                    <option value="Times-Roman">Times-Roman</option>
-                    <option value="Courier">Courier</option>
-                  </select>
-                </Field>
+              </div>
+            </Section>
+
+            <Section title="Spacing" icon="sliders" isDark={isDark} defaultOpen={false}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                  <NumberField label="Paragraph Spacing (px)" value={draftBranding.paragraphSpacing ?? 8} onChange={v => updateBranding({ paragraphSpacing: v })} isDark={isDark} min={0} max={40} />
+                  <NumberField label="Section Spacing (px)" value={draftBranding.sectionSpacing ?? 18} onChange={v => updateBranding({ sectionSpacing: v })} isDark={isDark} min={0} max={60} />
+                  <NumberField label="Table Cell Padding (px)" value={draftBranding.tableCellPadding ?? 7} onChange={v => updateBranding({ tableCellPadding: v })} isDark={isDark} min={2} max={20} />
+                </div>
+                <div style={{ fontSize: 10.5, color: t.dim }}>Paragraph spacing is the gap after each paragraph; section spacing is the gap above each heading; cell padding sets the space inside table cells and between columns (parties, key details, line items).</div>
               </div>
             </Section>
 
             <Section title="Page Layout" icon="table" isDark={isDark} defaultOpen={false}>
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <Field label="Page Size" isDark={isDark}>
-                  <select value={draftBranding.pageSize} onChange={e => updateBranding({ pageSize: e.target.value as PageSize })} style={inputStyle(t)}>
+                  <select value={draftBranding.pageSize} onChange={e => updateBranding({ pageSize: e.target.value as PageSize })} style={recordInputStyle(isDark)}>
                     {PAGE_SIZES.map(s => <option key={s} value={s}>{s}</option>)}
                   </select>
                 </Field>
                 <Field label="Orientation" isDark={isDark}>
-                  <select value={draftBranding.orientation} onChange={e => updateBranding({ orientation: e.target.value as PageOrientation })} style={inputStyle(t)}>
+                  <select value={draftBranding.orientation} onChange={e => updateBranding({ orientation: e.target.value as PageOrientation })} style={recordInputStyle(isDark)}>
                     {ORIENTATIONS.map(o => <option key={o} value={o}>{o}</option>)}
                   </select>
                 </Field>
@@ -676,7 +703,7 @@ export default function ContractDocuments({ isDark, contractId }: {
                   </label>
                 ))}
                 <Field label="Footer Text" isDark={isDark}>
-                  <input value={draftBranding.footerText} onChange={e => updateBranding({ footerText: e.target.value })} style={inputStyle(t)} />
+                  <input value={draftBranding.footerText} onChange={e => updateBranding({ footerText: e.target.value })} style={recordInputStyle(isDark)} />
                 </Field>
               </div>
             </Section>
@@ -704,7 +731,7 @@ export default function ContractDocuments({ isDark, contractId }: {
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
               <div style={{ position: "relative", flex: "1 1 220px", maxWidth: 320 }}>
                 <span style={{ position: "absolute", left: 9, top: 9, color: t.dim }}><Ic n="search" s={13} /></span>
-                <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search templates…" style={{ ...inputStyle(t), paddingLeft: 28 }} />
+                <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search templates…" style={{ ...recordInputStyle(isDark), paddingLeft: 28 }} />
               </div>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 <PrimaryButton label={busyId === "new" ? "Creating…" : "New Template"} icon="plus" isDark={isDark} disabled={busyId === "new"} onClick={handleCreateBlank} />
@@ -830,10 +857,10 @@ export default function ContractDocuments({ isDark, contractId }: {
         <Modal isDark={isDark} title="Duplicate Template" onClose={() => setDuplicateDialog(null)}>
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <Field label="Template Name" isDark={isDark}>
-              <input value={duplicateDialog.name} onChange={e => setDuplicateDialog(d => (d ? { ...d, name: e.target.value } : d))} style={inputStyle(t)} />
+              <input value={duplicateDialog.name} onChange={e => setDuplicateDialog(d => (d ? { ...d, name: e.target.value } : d))} style={recordInputStyle(isDark)} />
             </Field>
             <Field label="Description" isDark={isDark}>
-              <textarea rows={3} value={duplicateDialog.description} onChange={e => setDuplicateDialog(d => (d ? { ...d, description: e.target.value } : d))} style={{ ...inputStyle(t), resize: "vertical" }} />
+              <textarea rows={3} value={duplicateDialog.description} onChange={e => setDuplicateDialog(d => (d ? { ...d, description: e.target.value } : d))} style={{ ...recordInputStyle(isDark), resize: "vertical" }} />
             </Field>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <GhostButton label="Cancel" isDark={isDark} onClick={() => setDuplicateDialog(null)} />
@@ -847,7 +874,7 @@ export default function ContractDocuments({ isDark, contractId }: {
         <Modal isDark={isDark} title="Rename Template" onClose={() => setRenameDialog(null)}>
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <Field label="Template Name" isDark={isDark}>
-              <input value={renameDialog.name} onChange={e => setRenameDialog(d => (d ? { ...d, name: e.target.value } : d))} style={inputStyle(t)} />
+              <input value={renameDialog.name} onChange={e => setRenameDialog(d => (d ? { ...d, name: e.target.value } : d))} style={recordInputStyle(isDark)} />
             </Field>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <GhostButton label="Cancel" isDark={isDark} onClick={() => setRenameDialog(null)} />
@@ -945,14 +972,14 @@ function SignatureSectionEditor({ isDark, blocks, onChange, reorder }: {
             </div>
           </div>
           <Field label="Label" isDark={isDark}>
-            <input value={block.label} onChange={e => updateBlock(block.id, { label: e.target.value })} style={inputStyle(t)} />
+            <input value={block.label} onChange={e => updateBlock(block.id, { label: e.target.value })} style={recordInputStyle(isDark)} />
           </Field>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
             <NumberField label="Width" value={block.width} onChange={v => updateBlock(block.id, { width: v })} isDark={isDark} />
             <NumberField label="Height" value={block.height} onChange={v => updateBlock(block.id, { height: v })} isDark={isDark} />
           </div>
           <Field label="Alignment" isDark={isDark}>
-            <select value={block.alignment} onChange={e => updateBlock(block.id, { alignment: e.target.value as SignatureBlockConfig["alignment"] })} style={inputStyle(t)}>
+            <select value={block.alignment} onChange={e => updateBlock(block.id, { alignment: e.target.value as SignatureBlockConfig["alignment"] })} style={recordInputStyle(isDark)}>
               <option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
             </select>
           </Field>
@@ -1005,13 +1032,13 @@ function CompanyInfoEditor({ isDark, settings, onSaved }: { isDark: boolean; set
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
       <div style={{ fontSize: 10.5, color: t.dim }}>Shown in the document header (name and contact details) and used for {"{{CompanyName}}"}. Save applies it to the preview and to generated documents. Saved in this browser.</div>
-      <Field label="Company Name" isDark={isDark}><input value={draft.companyName} onChange={e => setDraft({ ...draft, companyName: e.target.value })} style={inputStyle(t)} /></Field>
-      <Field label="Address" isDark={isDark}><input value={draft.address} onChange={e => setDraft({ ...draft, address: e.target.value })} style={inputStyle(t)} /></Field>
-      <Field label="Phone" isDark={isDark}><input value={draft.phone} onChange={e => setDraft({ ...draft, phone: e.target.value })} style={inputStyle(t)} /></Field>
-      <Field label="Email" isDark={isDark}><input value={draft.email} onChange={e => setDraft({ ...draft, email: e.target.value })} style={inputStyle(t)} /></Field>
-      <Field label="Website" isDark={isDark}><input value={draft.website} onChange={e => setDraft({ ...draft, website: e.target.value })} style={inputStyle(t)} /></Field>
-      <Field label="Tax Number" isDark={isDark}><input value={draft.taxNumber} onChange={e => setDraft({ ...draft, taxNumber: e.target.value })} style={inputStyle(t)} /></Field>
-      <Field label="Registration Number" isDark={isDark}><input value={draft.registrationNumber} onChange={e => setDraft({ ...draft, registrationNumber: e.target.value })} style={inputStyle(t)} /></Field>
+      <Field label="Company Name" isDark={isDark}><input value={draft.companyName} onChange={e => setDraft({ ...draft, companyName: e.target.value })} style={recordInputStyle(isDark)} /></Field>
+      <Field label="Address" isDark={isDark}><input value={draft.address} onChange={e => setDraft({ ...draft, address: e.target.value })} style={recordInputStyle(isDark)} /></Field>
+      <Field label="Phone" isDark={isDark}><input value={draft.phone} onChange={e => setDraft({ ...draft, phone: e.target.value })} style={recordInputStyle(isDark)} /></Field>
+      <Field label="Email" isDark={isDark}><input value={draft.email} onChange={e => setDraft({ ...draft, email: e.target.value })} style={recordInputStyle(isDark)} /></Field>
+      <Field label="Website" isDark={isDark}><input value={draft.website} onChange={e => setDraft({ ...draft, website: e.target.value })} style={recordInputStyle(isDark)} /></Field>
+      <Field label="Tax Number" isDark={isDark}><input value={draft.taxNumber} onChange={e => setDraft({ ...draft, taxNumber: e.target.value })} style={recordInputStyle(isDark)} /></Field>
+      <Field label="Registration Number" isDark={isDark}><input value={draft.registrationNumber} onChange={e => setDraft({ ...draft, registrationNumber: e.target.value })} style={recordInputStyle(isDark)} /></Field>
       <PrimaryButton label={saving ? "Saving…" : "Save Company Info"} icon="save" isDark={isDark} disabled={saving} onClick={save} />
       {result && <div role="status" style={{ fontSize: 11.5, fontWeight: 600, color: result.ok ? "#00C896" : t.error }}>{result.text}</div>}
     </div>

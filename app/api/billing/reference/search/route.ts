@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { requireBillingClient, TAX_SOBJECTS } from "@/lib/billing/server/discovery";
+import { requireBillingClient, TAX_SOBJECTS, USAGE_ONLY_SOBJECTS } from "@/lib/billing/server/discovery";
 import { searchBillingReferences } from "@/lib/billing/server/lookup";
 import { billingErrorResponse } from "@/lib/billing/server/errors";
 
@@ -21,7 +21,8 @@ export async function POST(req: NextRequest) {
   }
 
   // Taxes objects (e.g. TaxTreatmentItem, GeoState) are searched on the taxes API version; everything else on the billing one.
-  const auth = requireBillingClient(req, { taxes: TAX_SOBJECTS.has(objectType) });
+  // Usage-only objects (e.g. UsageOveragePolicy, API 65+) are searched on the Usage Management version.
+  const auth = requireBillingClient(req, { taxes: TAX_SOBJECTS.has(objectType), usage: USAGE_ONLY_SOBJECTS.has(objectType) });
   if ("unauthorized" in auth) return auth.unauthorized;
 
   try {

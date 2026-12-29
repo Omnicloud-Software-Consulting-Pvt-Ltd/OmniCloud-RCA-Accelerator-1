@@ -1,3 +1,5 @@
+import { requestProductIndexRebuild, requestRebuildForDeletedIds, touchesProductIndex } from "./productIndex";
+
 export const SF_API_VERSION = "v60.0";
 // RCA-era objects (Quote, QuoteLineItem, ProductRelatedComponent, ProductSellingModelOption, ...)
 // need a newer API surface than the v60.0 default used elsewhere in the app.
@@ -302,6 +304,7 @@ export class SalesforceClient {
 
     if (res.status === 204) {
       this.recordAudit(method, url, options.body, undefined, res.status, Date.now() - startedAt);
+      if (touchesProductIndex(method, url, options.body)) requestProductIndexRebuild(this);
       return undefined as T;
     }
 
@@ -337,6 +340,8 @@ export class SalesforceClient {
     }
 
     this.recordAudit(method, url, options.body, body, res.status, Date.now() - startedAt);
+    // Catalog data changed → keep Salesforce's product search index (Browse Catalogs) in step, in the background.
+    if (touchesProductIndex(method, url, options.body)) requestProductIndexRebuild(this);
     return body as T;
   }
 
@@ -490,6 +495,8 @@ export class SalesforceClient {
       const qs = `ids=${chunk.join(",")}&allOrNone=${allOrNone}`;
       results.push(...(await this.request<CompositeResult[]>(`/composite/sobjects?${qs}`, { method: "DELETE" })));
     }
+    const deleted = results.filter(r => r.success).map(r => r.id).filter(Boolean) as string[];
+    if (deleted.length) void requestRebuildForDeletedIds(this, deleted);
     return results;
   }
 
@@ -548,6 +555,37 @@ export class SalesforceClient {
     return text;
   }
 
+  /* ── Partner API (SOAP) ──
+   * Only for operations with no REST equivalent — today just Lead conversion (`convertLead`). Envelope in, raw response text out;
+   * an expired session is refreshed once and retried, any SOAP fault becomes a SalesforceError.
+   */
+  get partnerSoapEndpoint(): string {
+    return `${this.instanceUrl}/services/Soap/u/${normalizeApiVersionNumber(this.apiVersion)}`;
+  }
+
+  async partnerSoapCall(bodyXml: string, _retried = false): Promise<string> {
+    if (!_retried) this.logDebug("rest", `SOAP POST ${this.partnerSoapEndpoint}`);
+    const envelope =
+      `<?xml version="1.0" encoding="UTF-8"?>` +
+      `<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:urn="urn:partner.soap.sforce.com">` +
+      `<soapenv:Header><urn:SessionHeader><urn:sessionId>${this.accessToken}</urn:sessionId></urn:SessionHeader></soapenv:Header>` +
+      `<soapenv:Body>${bodyXml}</soapenv:Body>` +
+      `</soapenv:Envelope>`;
+    const res = await fetch(this.partnerSoapEndpoint, {
+      method: "POST",
+      headers: { "Content-Type": "text/xml; charset=UTF-8", SOAPAction: '""' },
+      body: envelope,
+      cache: "no-store",
+    });
+    const text = await res.text();
+    if (!res.ok || /<(?:\w+:)?Fault>/.test(text)) {
+      if (!_retried && this.refresh && text.includes("INVALID_SESSION_ID") && (await this.tryRefresh())) return this.partnerSoapCall(bodyXml, true);
+      const fault = text.match(/<faultstring>([\s\S]*?)<\/faultstring>/);
+      throw new SalesforceError(fault ? fault[1] : "Salesforce SOAP call failed", res.status === 500 ? 400 : res.status || 500, null, text);
+    }
+    return text;
+  }
+
   /**
    * §Never lose the real Salesforce response: unlike `request()` (which
    * throws a SalesforceError on non-2xx and discards the raw text on
@@ -594,6 +632,7 @@ export class SalesforceClient {
         jsonParseError = err instanceof Error ? err.message : "Failed to parse response as JSON.";
       }
     }
+    if (res.ok && touchesProductIndex(options.method ?? "GET", url, options.body)) requestProductIndexRebuild(this);
     return {
       url, status: res.status, statusText: res.statusText,
       contentType: res.headers.get("content-type"),

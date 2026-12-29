@@ -1,4 +1,9 @@
-import type { PromptGuideConfig } from "@/lib/ai/promptGuideConfig";
+import type { PromptGuideConfig, PromptGuideExample } from "@/lib/ai/promptGuideConfig";
+import { DEMO, DEMO_LABEL, STORY, STORY_LABEL } from "@/lib/ai/promptGuides/storyline";
+
+const S = STORY;
+const story = (step: string) => `${STORY_LABEL} · ${step}`;
+const demo = (what: string) => `${DEMO_LABEL} · ${what}`;
 
 /**
  * <PromptGuide> configs for the Tax prompts and the Product Configuration prompt. Same honesty rules as
@@ -33,8 +38,9 @@ function objectGuide(o: {
   optionalFields: PromptGuideConfig["optionalFields"];
   capabilities: string[];
   extraNotes?: string[];
-  example: string;
-  second?: { label: string; prompt: string };
+  example: string | PromptGuideExample;
+  second?: PromptGuideExample;
+  more?: PromptGuideExample[];
 }): PromptGuideConfig {
   return {
     title: `AI Prompt Guide — ${o.label}`,
@@ -47,8 +53,9 @@ function objectGuide(o: {
       "Fields, picklist values and required (*) fields come from the org's live describe — anything the prompt doesn't cover stays blank and is flagged by validation.",
       "Needs the Anthropic key from Setup; without it Analyze returns \"AI key not configured\" and you can still fill the form manually.",
     ],
-    example: { prompt: o.example },
+    example: typeof o.example === "string" ? { prompt: o.example } : o.example,
     ...(o.second ? { multipleExample: o.second } : {}),
+    ...(o.more?.length ? { moreExamples: o.more } : {}),
     multipleNote: `This page creates one ${o.label} (plus any child records its form shows). For a whole configuration (policy, treatments, rates and products together) use Taxes → Configure.`,
     notes: [...(o.extraNotes ?? []), INVOICE_LINK],
     reviewNote: REVIEW_FORM,
@@ -86,8 +93,12 @@ export const taxConfigPromptGuides: Record<string, PromptGuideConfig> = {
       "Records are created as Draft, then treatments are activated, the policy's default treatment is set and the policy activated — Salesforce only activates a policy whose default treatment is Active.",
       "Needs the Anthropic key from Setup. Without it, use the Manual Configuration tab.",
     ],
-    example: { prompt: "Create an India GST tax configuration for Laptop with 18% GST. Make the product taxable and use the standard tax engine." },
-    multipleExample: { label: "Several products, different rates", prompt: "Apply GST 18% to Laptop and Software, and GST 5% to Book." },
+    example: { label: story("tax the story products"), prompt: `Create a Canada HST tax configuration for ${S.laptop} and ${S.dock} with 13% HST, tax code ${S.taxCode}, policy ${S.taxPolicy}, treatment ${S.taxTreatment}. Make the products taxable and use the standard tax engine.`, details: ["Creates a country-level (Canada) rate, so the Ontario address on the story order matches it.", "Use this OR the step-by-step tax pages (Geo Country → … → Tax Treatment Item), not both."] },
+    multipleExample: { label: story("different rates in one policy"), prompt: `Apply HST 13% to ${S.laptop} and ${S.dock}, and GST 5% to ${S.support}, in Canada.` },
+    moreExamples: [
+      { label: demo("existing Laptop"), prompt: "Create an India GST tax configuration for Laptop with 18% GST. Make the product taxable and use the standard tax engine.", details: ["Laptop (Product Code LP001) exists in a Salesforce demo org."] },
+      { label: demo("existing products"), prompt: "Apply GST 18% to Desktop and Monitor, and GST 5% to Keyboard, in India." },
+    ],
     multipleNote: "One prompt plans one policy with as many treatments, items, rates and product mappings as it needs; the plan shows each step as create, update or reuse.",
     notes: [INVOICE_LINK, DT_REFRESH],
     reviewNote: "The AI output is a suggestion: review the plan (create / reuse / blocked steps), use \"Edit in Manual Configuration\" to adjust it, then confirm Create. Reading this guide needs no AI key.",
@@ -118,8 +129,13 @@ export const taxConfigPromptGuides: Record<string, PromptGuideConfig> = {
       "Lifecycle steps a change needs are planned from the record's current status (e.g. a policy activates only after its default treatment is Active).",
       "Configuration requests need the Anthropic key from Setup. Calculation / verification questions fall back to built-in rules without it, and say which interpreter was used.",
     ],
-    example: { prompt: "Assign 'Cloud Storage Standard GST Treatment' as the default treatment for 'Cloud Storage India GST Policy'." },
-    multipleExample: { label: "Several steps in order", prompt: "Activate 'Cloud Storage Standard GST Treatment', then activate 'Cloud Storage India GST Policy' after verifying its default treatment is active." },
+    example: { label: story("set the default treatment"), prompt: `Assign '${S.taxTreatment}' as the default treatment for '${S.taxPolicy}'.` },
+    multipleExample: { label: story("several steps in order"), prompt: `Activate '${S.taxTreatment}', then activate '${S.taxPolicy}' after verifying its default treatment is active.` },
+    moreExamples: [
+      { label: story("assign the policy to products"), prompt: `Assign '${S.taxPolicy}' to the ${S.laptop} product and to the ${S.dock} product.` },
+      { label: story("read only"), prompt: `Show the configuration of '${S.taxPolicy}'.` },
+      { label: demo("existing product"), prompt: `Assign '${S.taxPolicy}' to the Mouse product.` },
+    ],
     multipleNote: "Steps run in the order shown, as separate Salesforce requests, and stop at the first error; every changed record is re-read afterwards.",
     notes: [
       "Delete and deactivate show their dependency impact before you confirm. Changing a rate's tax code or geography creates a replacement rate (the old one is end-dated).",
@@ -152,8 +168,13 @@ export const taxConfigPromptGuides: Record<string, PromptGuideConfig> = {
       NAMES_RESOLVED,
       "The tax shown as the result is only ever Salesforce's InvoiceLineTax — the app never computes tax itself.",
     ],
-    example: { prompt: "Calculate tax for the existing Laptop product for Acme Corporation using its configured tax policy, and show the actual tax calculated by Salesforce." },
-    multipleExample: { label: "Explain a missing tax", prompt: "Why was tax not applied to order <your order number>?" },
+    example: { label: story("test sale"), prompt: `Calculate tax for ${S.laptop} for ${S.account} in Ontario, Canada, quantity 2 at 1200, and show the actual tax calculated by Salesforce.`, details: ["Expected: 13% HST = 312 on 2,400, once the Canada HST configuration and the decision-table refresh are done."] },
+    multipleExample: { label: "Explain a missing tax", prompt: "Why was tax not applied to order <your order number>?", details: ["Use the Order Number shown under Orders — Salesforce numbers orders itself."] },
+    moreExamples: [
+      { label: story("explain an invoice"), prompt: "Explain the tax on invoice DOC-000000003.", details: ["Replace DOC-000000003 with your invoice number."] },
+      { label: story("decision table"), prompt: `Does the decision table have the latest ${S.taxCode} rate?` },
+      { label: demo("existing Laptop"), prompt: `Calculate tax for the existing Laptop product for ${DEMO.account} using its configured tax policy, and show the actual tax calculated by Salesforce.` },
+    ],
     multipleNote: "One question at a time: each prompt produces one plan or answer. Follow-up steps can be run from the answer on the same page.",
     notes: [
       NATIVE_VS_EXTERNAL,
@@ -186,7 +207,9 @@ export const taxConfigPromptGuides: Record<string, PromptGuideConfig> = {
     ],
     capabilities: [NATIVE_VS_EXTERNAL],
     extraNotes: ["No Tax Engine Provider exists in this org, so only the native Revenue Standard Tax type is usable without Salesforce Setup."],
-    example: "Create an active Revenue Standard Tax engine called India Standard Tax Engine.",
+    example: { label: story("tax step 3 · engine"), prompt: `Create an active Revenue Standard Tax engine called ${S.taxEngine}.` },
+    second: { label: "Another country", prompt: "Create an active Revenue Standard Tax engine called India Standard Tax Engine." },
+    more: [{ label: "Draft first", prompt: "Create a Revenue Standard Tax engine called US Sales Tax Engine with status Draft." }],
   }),
 
   "tax-policies": objectGuide({
@@ -203,7 +226,9 @@ export const taxConfigPromptGuides: Record<string, PromptGuideConfig> = {
     ],
     capabilities: ["Default, Manual or Legal Entity treatment selection."],
     extraNotes: ["New policies start as Draft: create the treatment, activate it, set it as the policy's default, then activate the policy.", "To assign a policy to many products, use Tax Policies → Bulk Product Assignment (no AI key needed): it lists only products without a Tax Policy, never overwrites one, and creates or reuses each product's Tax Treatment Item before linking the policy."],
-    example: "Create a Default-selection tax policy called India GST Policy.",
+    example: { label: story("tax step 4 · policy"), prompt: `Create a Default-selection tax policy called ${S.taxPolicy}.` },
+    second: { label: story("selection by legal entity"), prompt: "Create a Legal Entity-selection tax policy called Northwind Multi-Entity Tax Policy." },
+    more: [{ label: "Another country", prompt: "Create a Default-selection tax policy called India GST Policy." }],
   }),
 
   "tax-treatments": objectGuide({
@@ -222,7 +247,9 @@ export const taxConfigPromptGuides: Record<string, PromptGuideConfig> = {
     ],
     capabilities: ["Taxable or exempt treatments, with a tax code and engine."],
     extraNotes: ["New treatments start as Draft — activate before setting it as a policy's default."],
-    example: "Create a taxable GST18 treatment called GST 18 Taxable on India GST Policy using India Standard Tax Engine.",
+    example: { label: story("tax step 5 · treatment"), prompt: `Create a taxable ${S.taxCode} treatment called ${S.taxTreatment} on ${S.taxPolicy} using ${S.taxEngine}, legal entity Default Legal Entity - US.`, details: ["Default Legal Entity - US is the legal entity a Revenue Cloud demo org ships with — name your own if it differs."] },
+    second: { label: story("exempt treatment"), prompt: `Create a non-taxable treatment called Canada Zero Rated on ${S.taxPolicy}.` },
+    more: [{ label: "Another country", prompt: "Create a taxable GST18 treatment called GST 18 Taxable on India GST Policy using India Standard Tax Engine." }],
   }),
 
   "tax-treatment-items": {
@@ -247,8 +274,11 @@ export const taxConfigPromptGuides: Record<string, PromptGuideConfig> = {
       "Fields the object doesn't have, or that can't be set on create, are reported as notices and never sent.",
       "Needs the Anthropic key from Setup; you can always fill the form manually.",
     ],
-    example: { prompt: "Create a tax treatment item named Laptop GST Item under the existing GST 18 Taxable treatment for the existing Laptop product." },
-    multipleExample: { label: "Field: value lines", prompt: "Name: Laptop GST Item\nTax Treatment: GST 18 Taxable\nProduct: Laptop\nTax Code: GST18" },
+    example: { label: story("tax step 7 · per-product item"), prompt: `Create a tax treatment item named Northwind Laptop HST Item under the existing ${S.taxTreatment} treatment for the existing ${S.laptop} product.` },
+    multipleExample: { label: story("Field: value lines"), prompt: `Name: Northwind Dock HST Item\nTax Treatment: ${S.taxTreatment}\nProduct: ${S.dock}\nTax Code: ${S.taxCode}` },
+    moreExamples: [
+      { label: demo("existing Laptop"), prompt: "Create a tax treatment item named Laptop GST Item under the existing GST 18 Taxable treatment for the existing Laptop product." },
+    ],
     multipleNote: "This page creates one item. Other operations in the prompt (e.g. \"and activate the treatment\") are listed as not applied — use Taxes → Configure for those. For many products at once, Tax Policies → Bulk Product Assignment creates or reuses each product's item as it assigns the policy.",
     notes: [INVOICE_LINK],
     reviewNote: REVIEW_FORM,
@@ -271,7 +301,9 @@ export const taxConfigPromptGuides: Record<string, PromptGuideConfig> = {
     ],
     capabilities: ["Country- or state-level rates, optionally per product and legal entity, with effective dates."],
     extraNotes: [DT_REFRESH, "Changing a rate's tax code or geography later creates a replacement rate."],
-    example: "Create an 18% tax rate with tax code GST18 for India, starting today.",
+    example: { label: story("tax step 6 · province rate"), prompt: `Create a 13% tax rate with tax code ${S.taxCode} for Canada, state Ontario, starting today.`, details: ["Needs Geo Country Canada and Geo State Ontario (tax steps 1–2). Then refresh the decision table under Taxes → Engine Readiness."] },
+    second: { label: story("country-wide rate"), prompt: "Create a 5% tax rate with tax code CA-GST-5 for Canada, starting today." },
+    more: [{ label: "Another country", prompt: "Create an 18% tax rate with tax code GST18 for India, starting today." }],
   }),
 
   "geo-countries": objectGuide({
@@ -284,7 +316,9 @@ export const taxConfigPromptGuides: Record<string, PromptGuideConfig> = {
     optionalFields: [{ label: "Description" }],
     capabilities: ["One country with its ISO-2 code."],
     extraNotes: ["Check the list first — the org may already have the country."],
-    example: "Create a Geo Country India with ISO code IN.",
+    example: { label: story("tax step 1 · country"), prompt: "Create a Geo Country Canada with ISO code CA." },
+    second: { label: "Another country", prompt: "Create a Geo Country India with ISO code IN." },
+    more: [{ label: "Another country", prompt: "Create a Geo Country United States with ISO code US." }],
   }),
 
   "geo-states": objectGuide({
@@ -297,7 +331,9 @@ export const taxConfigPromptGuides: Record<string, PromptGuideConfig> = {
     ],
     optionalFields: [],
     capabilities: ["One state or province under an existing country."],
-    example: "Create the Geo State Karnataka (KA) in India.",
+    example: { label: story("tax step 2 · province"), prompt: "Create the Geo State Ontario (ON) in Canada." },
+    second: { label: "Another province", prompt: "Create the Geo State Quebec (QC) in Canada." },
+    more: [{ label: "Another country", prompt: "Create the Geo State Karnataka (KA) in India." }],
   }),
 
   "legal-entities": objectGuide({
@@ -309,7 +345,9 @@ export const taxConfigPromptGuides: Record<string, PromptGuideConfig> = {
       { label: "Address", hint: "City, state, country." },
     ],
     capabilities: ["One legal entity with its company details and address. Tax Treatments, Tax Rates and Tax Policies with Legal Entity selection can then reference it."],
-    example: "Create an active legal entity called Omnicloud India Pvt Ltd based in Hyderabad, India.",
+    example: { label: story("selling company"), prompt: `Create an active legal entity called Northwind Canada Ltd based in ${S.city}, ${S.state}, ${S.country}.` },
+    second: { label: "Another country", prompt: "Create an active legal entity called Omnicloud India Pvt Ltd based in Hyderabad, India." },
+    more: [{ label: "United States", prompt: "Create an active legal entity called Northwind US Inc based in Seattle, Washington, United States." }],
   }),
 
   /* ───────────── Products → Product Configuration ───────────── */
@@ -336,8 +374,13 @@ export const taxConfigPromptGuides: Record<string, PromptGuideConfig> = {
       "A Tax / Billing Treatment, Treatment Item or Tax Engine you mention is verified through the policy, not written to Product2.",
       "A policy mentioned without a name is reported as a blocker instead of being guessed.",
     ],
-    example: { prompt: "Update Laptop and assign the tax policy India GST Policy." },
-    multipleExample: { label: "Read only", prompt: "Show me the configuration of Laptop" },
+    example: { label: story("tax policy on the main product"), prompt: `Update ${S.laptop} and assign the tax policy ${S.taxPolicy}.` },
+    multipleExample: { label: story("read only"), prompt: `Show me the configuration of ${S.laptop}` },
+    moreExamples: [
+      { label: story("billing policy"), prompt: `Update ${S.dock} and assign the billing policy ${S.billingPolicy}.` },
+      { label: demo("existing Laptop"), prompt: "Show me the configuration of Laptop" },
+      { label: demo("existing Mouse"), prompt: "Update Mouse and change the price to 25" },
+    ],
     multipleNote: "One product per prompt; several changes (e.g. a tax policy and a price) can be combined in the same update.",
     notes: ["Creating tax records (policies, treatments, rates) happens under Taxes, not here."],
     reviewNote: "Show is read-only. An update is a preview of before → after; Apply asks for confirmation, then the product is re-read from Salesforce to verify. Reading this guide needs no AI key.",

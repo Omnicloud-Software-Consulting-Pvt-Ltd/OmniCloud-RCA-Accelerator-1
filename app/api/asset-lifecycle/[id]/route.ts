@@ -1,7 +1,7 @@
 import type { NextRequest } from "next/server";
 import { lifecycleRoute } from "@/lib/assetLifecycle/server/context";
 import { lifecycleOrder, lifecycleQuote } from "@/lib/assetLifecycle/server/reads";
-import { deleteTransaction, LifecycleInputError } from "@/lib/assetLifecycle/server/service";
+import { deleteTransaction, discardInSalesforce, LifecycleInputError } from "@/lib/assetLifecycle/server/service";
 import { previewRows, renewalWindow, validateTransaction, initiateRequest, swapRequest } from "@/lib/assetLifecycle/plan";
 
 type Params = { params: Promise<{ id: string }> };
@@ -29,4 +29,15 @@ export async function GET(req: NextRequest, { params }: Params) {
 export async function DELETE(req: NextRequest, { params }: Params) {
   const { id } = await params;
   return lifecycleRoute(req, async ctx => { await deleteTransaction(ctx, id); return { success: true }; }, "Failed to delete the transaction");
+}
+
+// POST /api/asset-lifecycle/[id] { action: "discard", confirmed: true } — delete the never-activated Draft order + lifecycle quote in
+// Salesforce so the asset can be changed again (Discard in Salesforce). Refused for activated / non-Draft orders.
+export async function POST(req: NextRequest, { params }: Params) {
+  const { id } = await params;
+  return lifecycleRoute(req, async (ctx, body) => {
+    if (body.action !== "discard") throw new LifecycleInputError("Unknown action.");
+    if (body.confirmed !== true) throw new LifecycleInputError("Deleting the Draft order and quote in Salesforce must be confirmed (confirmed: true).");
+    return { success: true, transaction: await discardInSalesforce(ctx, id) };
+  }, "Couldn't discard the transaction in Salesforce");
 }

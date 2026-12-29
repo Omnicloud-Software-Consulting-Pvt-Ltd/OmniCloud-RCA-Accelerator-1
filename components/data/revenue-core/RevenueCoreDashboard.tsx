@@ -15,12 +15,12 @@ const ACCENT_BLUE = "#3AABFF";
 const ACCENT_SOFT = "#60B8FF";
 
 const SHORTCUTS: (ActionDef & { target: RevenueCoreNavTarget })[] = [
-  { id: "create-product", title: "Create Product", desc: "Describe a product in plain language — review the generated fields, then create it in Salesforce.", icon: "plus", accent: ACCENT, badge: "AI", target: { tile: "products", view: "choose-type" } },
-  { id: "product-configuration", title: "Product Configuration", desc: "Check a product's selling model, catalog, price book, tax and billing setup and what's still missing.", icon: "layers", accent: ACCENT, badge: "AI", target: { tile: "products", view: "configuration" } },
   { id: "create-attribute", title: "Create Attributes", desc: "Define attributes, picklists and categories, then assign them to products or classifications.", icon: "sliders", accent: ACCENT_SOFT, badge: "AI", target: { tile: "attributes", view: "create" } },
+  { id: "create-product", title: "Create Product", desc: "Describe a product in plain language — review the generated fields, then create it in Salesforce.", icon: "plus", accent: ACCENT, badge: "AI", target: { tile: "products", view: "choose-type" } },
+  { id: "catalogs", title: "Catalogs & Categories", desc: "Organise products into catalogs and categories.", icon: "book-open", accent: ACCENT_BLUE, target: { tile: "catalogs" } },
   { id: "create-bundle", title: "Create Bundle", desc: "Build a bundle with its component groups and quantity rules.", icon: "package", accent: ACCENT_BLUE, badge: "AI", target: { tile: "bundles", view: "create" } },
   { id: "create-pricing-rule", title: "Pricing Rules", desc: "Tier, volume, attribute- and bundle-based pricing on a pricing procedure.", icon: "zap", accent: ACCENT, badge: "AI", target: { tile: "pricing-rules", view: "create" } },
-  { id: "catalogs", title: "Catalogs & Categories", desc: "Organise products into catalogs and categories.", icon: "book-open", accent: ACCENT_BLUE, target: { tile: "catalogs" } },
+  { id: "product-configuration", title: "Product Configuration", desc: "Check a product's selling model, catalog, price book, tax and billing setup and what's still missing.", icon: "layers", accent: ACCENT, badge: "AI", target: { tile: "products", view: "configuration" } },
   { id: "create-quote", title: "Create Quote", desc: "Use configured products on a quote to check pricing end to end.", icon: "file-text", accent: ACCENT_BLUE, target: { tile: "quotes", view: "create" } },
   { id: "billing-policies", title: "Billing Setup", desc: "Next step after pricing: the Billing Policy and Treatment that decide how products are invoiced.", icon: "credit-card", accent: ACCENT_SOFT, target: { tile: "billing-policies" } },
 ];

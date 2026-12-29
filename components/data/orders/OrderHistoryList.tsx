@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { Ic, tokens, inputStyle, formatCurrency, PageShell, EmptyState, Spinner, ErrorPanel, CodeBlock, GhostButton } from "@/components/data/quotes/shared";
+import CloneRecordButton from "@/components/data/quotes/CloneRecordButton";
 import { quoteApiGet, toErrorPanelData, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
 import type { OrderListItem } from "@/lib/orders/types";
 
@@ -103,6 +104,9 @@ export default function OrderHistoryList({ isDark, onOpen, onContinueBilling }: 
                 <div style={{ fontSize: 10.5, color: t.dim }}>{new Date(o.lastModifiedDate).toLocaleDateString()}</div>
               </div>
             </button>
+            <div style={{ flexShrink: 0, display: "flex", alignItems: "center" }}>
+              <CloneRecordButton isDark={isDark} kind="order" id={o.id} label={`order ${o.orderNumber ?? o.id}`} onOpen={onOpen} align="end" />
+            </div>
             {onContinueBilling && (
               <button
                 onClick={() => onContinueBilling(o.id)}

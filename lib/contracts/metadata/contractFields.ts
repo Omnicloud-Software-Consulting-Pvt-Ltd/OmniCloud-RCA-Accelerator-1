@@ -78,6 +78,10 @@ export async function resolveContractFieldSchema(client: SalesforceClient): Prom
 
     const descriptionField = resolveField(describe, "Description", /^description$/i, { requireCreateable: true });
 
+    // Revenue Cloud: Contract.SourceQuoteId ("Source Quote"). Name-first, then the only Quote reference on Contract.
+    const sourceQuoteField = resolveField(describe, "SourceQuoteId", /^(source )?quote$/i, { requireCreateable: true })
+      ?? findReferenceFieldByTargetObject(describe, "Quote", { requireCreateable: true });
+
     // §2.1: ContractNumber — try the exact, unrenamable standard API name first. System-assigned, never createable-gated.
     const contractNumberField = findFieldByExactName(describe, "ContractNumber") ?? findFieldByLabel(describe, /^contract number$/i);
 
@@ -101,6 +105,7 @@ export async function resolveContractFieldSchema(client: SalesforceClient): Prom
       customerSignedTitleField: toFieldRef(customerSignedTitleField),
       customerSignedDateField: toFieldRef(customerSignedDateField),
       descriptionField: toFieldRef(descriptionField),
+      sourceQuoteField: toFieldRef(sourceQuoteField),
       contractNumberField: toFieldRef(contractNumberField),
       recordTypeIdField: toFieldRef(recordTypeIdField),
       updateableApiNames,

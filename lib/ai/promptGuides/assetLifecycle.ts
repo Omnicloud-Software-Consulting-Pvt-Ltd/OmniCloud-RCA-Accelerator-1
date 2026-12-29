@@ -2,32 +2,41 @@
  * AI Prompt Guides (components/ai/PromptGuide) + the quick examples shown under the Amendment / Renewal / Cancellation prompt.
  * Every example was checked against the lifecycle prompt parser (lib/assetLifecycle/ai.ts — the built-in rules used when no AI
  * key is configured, which the AI path is a superset of): see assetLifecyclePromptGuide.test.ts. Account, product, contact and
- * company names here are illustrative only — the prompt resolves them against the connected org; Ids are never taken from a prompt.
+ * company names follow the shared storyline (lib/ai/promptGuides/storyline.ts) — the prompt resolves them against the connected org; Ids are never taken from a prompt.
  */
 import type { PromptGuideConfig, PromptGuideExample } from "@/lib/ai/promptGuideConfig";
 import type { LifecycleKind } from "@/lib/assetLifecycle/types";
+import { DEMO, DEMO_LABEL, STORY, STORY_LABEL } from "@/lib/ai/promptGuides/storyline";
 
 /** Short, clickable examples shown directly under the prompt box (click = fill the prompt). */
+const story = (what: string) => `${STORY_LABEL} · ${what}`;
+const demo = (what: string) => `${DEMO_LABEL} · ${what}`;
+
+/**
+ * Short, clickable examples shown directly under the prompt box (click = fill the prompt). The Northwind ones act on the assets
+ * the story order creates (25 Northwind Pro Laptop 14, 25 Northwind Docking Station, 25 Northwind Premium Support — Term Based -
+ * Yearly, so it is renewable); the demo one uses two bundles that exist in a Salesforce demo org.
+ */
 export const LIFECYCLE_QUICK_EXAMPLES: Record<LifecycleKind, PromptGuideExample[]> = {
   amend: [
-    { label: "Increase quantity", prompt: "Create an amendment for Acme Corporation named Q4 Upsell. Increase Laptop Pro quantity from 2 to 5 effective December 1, 2026." },
-    { label: "Reduce + discount", prompt: "Amend the assets for Acme Corporation, reduce Cloud Storage by 2 and apply a 10% discount effective today." },
-    { label: "Upgrade", prompt: "Upgrade Laptop Basic to Laptop Pro for Acme Corporation effective today." },
-    { label: "Billing frequency", prompt: "Change Cloud Storage to quarterly billing for Acme Corporation effective December 1, 2026." },
+    { label: story("increase quantity"), prompt: `Create an amendment for ${STORY.account} named Q1 Upsell. Increase ${STORY.laptop} quantity from 25 to 30 effective January 15, 2027.` },
+    { label: story("reduce + discount"), prompt: `Amend the assets for ${STORY.account}, reduce ${STORY.dock} by 5 and apply a 10% discount effective today.` },
+    { label: demo("upgrade"), prompt: `Upgrade ${DEMO.bundle} to Laptop Pro Bundle for ${DEMO.account} effective today.` },
+    { label: story("billing frequency"), prompt: `Change ${STORY.support} to quarterly billing for ${STORY.account} effective January 1, 2027.` },
   ],
   renew: [
-    { label: "Renew 12 months", prompt: "Renew Cloud Storage for Acme Corporation for another 12 months starting December 1, 2026." },
-    { label: "Renew with discount", prompt: "Renew Cloud Storage for Acme Corporation for 2 years with a 5% discount." },
-    { label: "Negotiated price", prompt: "Renew Laptop Pro for Acme Corporation for 12 months at unit price 95." },
+    { label: story("renew 12 months"), prompt: `Renew ${STORY.support} for ${STORY.account} for another 12 months starting January 1, 2028.` },
+    { label: story("renew with discount"), prompt: `Renew ${STORY.support} for ${STORY.account} for 2 years with a 5% discount.` },
+    { label: story("negotiated price"), prompt: `Renew ${STORY.support} for ${STORY.account} for 12 months at unit price 450.` },
   ],
   cancel: [
-    { label: "Cancel today", prompt: "Cancel the Cloud Storage asset for Acme Corporation effective today. Reason: budget cuts." },
-    { label: "Future-dated", prompt: "Cancel Laptop Pro for Acme Corporation effective December 31, 2026. Reason: switched vendor." },
-    { label: "Terminate", prompt: "Terminate the Support Plan for Acme Corporation on 2026-12-31." },
+    { label: story("cancel today"), prompt: `Cancel the ${STORY.support} asset for ${STORY.account} effective today. Reason: budget cuts.` },
+    { label: story("future-dated"), prompt: `Cancel ${STORY.dock} for ${STORY.account} effective December 31, 2027. Reason: switched vendor.` },
+    { label: demo("terminate"), prompt: `Terminate the ${DEMO.bundle} for ${DEMO.account} on 2027-12-31.` },
   ],
 };
 
-const BILLING_EXAMPLE = "bill to Jane Doe, billing address 1 Market St, San Francisco, CA 94105, US and shipping same as billing.";
+const BILLING_EXAMPLE = `bill to ${STORY.contact}, billing address ${STORY.street}, ${STORY.city}, ON ${STORY.postalCode}, CA and shipping same as billing.`;
 
 const COMMON_NOTES = [
   "Names are matched against the connected Salesforce org (account → its lifecycle assets → products). Nothing is guessed: an unknown or ambiguous name is listed under \"to resolve\" with the closest matches to pick from.",
@@ -36,8 +45,8 @@ const COMMON_NOTES = [
   "Without an AI key the built-in rules parse the prompt (shown as \"Built-in rules\"); with one, the AI extracts the same fields. Either way you review every field before saving.",
 ];
 const BILLING_OPTIONAL = [
-  { label: "Bill-To Contact", hint: "\"bill to Jane Doe\" — matched to one of the account's contacts." },
-  { label: "Billing address", hint: "\"billing address 1 Market St, San Francisco, CA 94105, US\"." },
+  { label: "Bill-To Contact", hint: "\"bill to Olivia Chen\" — matched to one of the account's contacts." },
+  { label: "Billing address", hint: "\"billing address 100 King Street West, Toronto, ON M5X 1A9, CA\"." },
   { label: "Shipping address", hint: "\"ship to …\" or \"shipping same as billing\"." },
 ];
 const REVIEW = "Parse & preview only reads Salesforce to match names and fills the form below — nothing is saved or sent. You review and edit every field, then Save the plan or Save & create in Salesforce (which asks once more). Order activation always asks separately.";
@@ -52,8 +61,8 @@ export const assetLifecyclePromptGuides: Record<LifecycleKind, PromptGuideConfig
     title: "AI Prompt Guide — Amendment",
     whatItCreates: "Fills the amendment form: the account, the assets to change, and per asset a quantity change, price, discount, billing frequency or an upgrade / downgrade / swap, plus the effective date and billing details. Saving creates the amendment quote in Salesforce (initiateAmendment) only after you confirm.",
     requiredFields: [
-      { label: "Account", hint: "\"for Acme Corporation\"." },
-      { label: "Asset / product", hint: "The product name of the asset to change, e.g. \"Laptop Pro\"." },
+      { label: "Account", hint: "\"for Northwind Traders\"." },
+      { label: "Asset / product", hint: "The product name of the asset to change, e.g. \"Northwind Pro Laptop 14\"." },
       { label: "The change", hint: "\"from 2 to 5\", \"to 5\", \"increase … by 3\", \"reduce … by 2\", \"10% discount\", \"price to 89\", \"quarterly billing\", \"upgrade X to Y\"." },
       { label: "Effective date", hint: "\"effective today\", \"effective December 1, 2026\" — when it's missing you're asked to set it." },
     ],
@@ -76,7 +85,7 @@ export const assetLifecyclePromptGuides: Record<LifecycleKind, PromptGuideConfig
     example: LIFECYCLE_QUICK_EXAMPLES.amend[0],
     moreExamples: [
       ...LIFECYCLE_QUICK_EXAMPLES.amend.slice(1),
-      { label: "With billing details", prompt: `Amend the assets for Acme Corporation, increase Cloud Storage by 3 effective today, ${BILLING_EXAMPLE}` },
+      { label: `${STORY_LABEL} · with billing details`, prompt: `Amend the assets for ${STORY.account}, increase ${STORY.dock} by 3 effective today, ${BILLING_EXAMPLE}` },
     ],
     reviewNote: REVIEW,
     prerequisites: PREREQS,
@@ -91,8 +100,8 @@ export const assetLifecyclePromptGuides: Record<LifecycleKind, PromptGuideConfig
     title: "AI Prompt Guide — Renewal",
     whatItCreates: "Fills the renewal form: the account, the assets to renew, the renewal start, term or end date, and optional negotiated prices or discounts. Saving creates the renewal quote in Salesforce (initiateRenewal) only after you confirm.",
     requiredFields: [
-      { label: "Account", hint: "\"for Acme Corporation\"." },
-      { label: "Asset / product", hint: "\"Renew Cloud Storage …\" — the product name of the asset. Without one, the account's assets are listed for you to pick." },
+      { label: "Account", hint: "\"for Northwind Traders\"." },
+      { label: "Asset / product", hint: "\"Renew Northwind Premium Support …\" — the product name of the asset. Without one, the account's assets are listed for you to pick." },
     ],
     optionalFields: [
       { label: "Term", hint: "\"for another 12 months\", \"for 2 years\" — empty = the asset's renewal term." },
@@ -109,7 +118,7 @@ export const assetLifecyclePromptGuides: Record<LifecycleKind, PromptGuideConfig
     example: LIFECYCLE_QUICK_EXAMPLES.renew[0],
     moreExamples: [
       ...LIFECYCLE_QUICK_EXAMPLES.renew.slice(1),
-      { label: "With billing details", prompt: `Renew Cloud Storage for Acme Corporation for 12 months, ${BILLING_EXAMPLE}` },
+      { label: `${STORY_LABEL} · with billing details`, prompt: `Renew ${STORY.support} for ${STORY.account} for 12 months, ${BILLING_EXAMPLE}` },
     ],
     reviewNote: REVIEW,
     prerequisites: [...PREREQS, "The asset has a renewal term (Term-Defined or Evergreen with renewal settings)."],
@@ -120,8 +129,8 @@ export const assetLifecyclePromptGuides: Record<LifecycleKind, PromptGuideConfig
     title: "AI Prompt Guide — Cancellation",
     whatItCreates: "Fills the cancellation form: the account, the assets to cancel, the cancellation date and a reason. Saving creates the cancellation quote in Salesforce (initiateCancellation) only after you confirm — the asset is never cancelled by just changing its status.",
     requiredFields: [
-      { label: "Account", hint: "\"for Acme Corporation\"." },
-      { label: "Asset / product", hint: "\"Cancel the Cloud Storage asset …\"." },
+      { label: "Account", hint: "\"for Northwind Traders\"." },
+      { label: "Asset / product", hint: "\"Cancel the Northwind Premium Support asset …\"." },
       { label: "Cancellation date", hint: "\"effective today\", \"on 2026-12-31\" — a later date is future-effective; when it's missing you're asked to set it." },
     ],
     optionalFields: [

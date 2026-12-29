@@ -104,6 +104,8 @@ export function tokens(isDark: boolean) {
     error:       "#FF4066",
     warn:        "#F59E0B",
     shadow:      isDark ? "none" : "0 1px 2px rgba(15,35,80,0.06), 0 6px 20px rgba(15,35,80,0.08)",
+    /** Theme flag — lets style helpers (inputStyle, Field) match the Record Form look (components/forms/RecordForm.tsx). */
+    dark:        isDark,
   };
 }
 
@@ -218,30 +220,43 @@ export function GhostButton({ label, icon, onClick, isDark, danger, disabled }: 
   );
 }
 
-/** Form field wrapper. The label gets the app-wide field help icon (lib/help/fieldHelp.ts) when help exists for it; `help={null}` opts out. */
+/**
+ * Form field wrapper — the app-wide Record Form label (same as the Core CRM create form: components/forms/RecordForm.tsx).
+ * The label gets the app-wide field help icon (lib/help/fieldHelp.ts) when help exists for it; `help={null}` opts out.
+ * A trailing " *" in the label renders as the required star.
+ */
 export function Field({ label, isDark, children, hint, apiName, help }: { label: string; isDark: boolean; children: ReactNode; hint?: string; apiName?: string; help?: FieldHelpEntry | null }) {
-  const t = tokens(isDark);
+  const required = /\s\*$/.test(label);
+  const text = required ? label.replace(/\s\*$/, "") : label;
   return (
-    <label style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-      <span style={{ fontSize: 11.5, fontWeight: 600, color: t.dim, letterSpacing: 0.3, textTransform: "uppercase", display: "inline-flex", alignItems: "center", gap: 4 }}>
-        {label}
-        <FieldHelp isDark={isDark} label={label} apiName={apiName} entry={help} />
+    <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      <span style={{ fontSize: 11, fontWeight: 500, color: isDark ? "rgba(130,160,200,0.7)" : "rgba(0,15,55,0.78)", display: "inline-flex", alignItems: "center", gap: 4 }}>
+        <span>{text}{required && <span style={{ color: "#00D4FF", marginLeft: 3 }}>*</span>}</span>
+        <FieldHelp isDark={isDark} label={text} apiName={apiName} entry={help} />
       </span>
       {children}
-      {hint && <span style={{ fontSize: 11, color: t.dim }}>{hint}</span>}
+      {hint && <span style={{ fontSize: 10.5, color: isDark ? "rgba(120,150,190,0.6)" : "rgba(0,15,55,0.55)" }}>{hint}</span>}
     </label>
   );
 }
 
+/** The Record Form input look (Core CRM create form) — used by every text/select/date control and the Salesforce lookups. */
 export function inputStyle(t: Tokens): CSSProperties {
   return {
-    width: "100%", padding: "9px 12px", borderRadius: 9, fontSize: 13,
-    background: t.inputBg, border: `1px solid ${t.inputBorder}`, color: t.heading, outline: "none",
+    width: "100%", padding: "8px 12px", borderRadius: 8, fontSize: 13, fontFamily: "inherit",
+    background: t.dark ? "rgba(0,212,255,0.03)" : "rgba(226,239,255,0.92)",
+    border: t.dark ? "1px solid rgba(0,212,255,0.13)" : "1px solid rgba(0,71,171,0.22)",
+    color: t.dark ? "rgba(200,225,245,0.9)" : "rgba(0,15,45,0.85)", outline: "none",
   };
 }
 
-export function formatCurrency(n: number): string {
-  return n.toLocaleString(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 2 });
+export function formatCurrency(n: number, currency?: string | null): string {
+  const code = currency || "USD";
+  try {
+    return n.toLocaleString(code === "INR" ? "en-IN" : undefined, { style: "currency", currency: code, maximumFractionDigits: 2 });
+  } catch {
+    return n.toLocaleString(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 2 });
+  }
 }
 
 /* ── Layout shell: the ONE scroll pattern every view in this module uses. ── */

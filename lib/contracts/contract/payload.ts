@@ -5,6 +5,8 @@ export interface ResolvedContractLookupIds {
   pricebookId: string | null;
   companySignedById: string | null;
   customerSignedById: string | null;
+  /** Verified by Id on the server (quote names aren't unique). */
+  sourceQuoteId?: string | null;
 }
 
 /**
@@ -34,6 +36,7 @@ export function buildContractPayload(
   if (schema.customerSignedTitleField && formData.customerSignedTitle) payload[schema.customerSignedTitleField.apiName] = formData.customerSignedTitle;
   if (schema.customerSignedDateField && formData.customerSignedDate) payload[schema.customerSignedDateField.apiName] = formData.customerSignedDate;
   if (schema.descriptionField && formData.description) payload[schema.descriptionField.apiName] = formData.description;
+  if (schema.sourceQuoteField && lookups.sourceQuoteId) payload[schema.sourceQuoteField.apiName] = lookups.sourceQuoteId;
 
   // §2.1 defense-in-depth: EndDate must NEVER be written, even if some future
   // caller mistakenly believes it's editable — there is no branch above that
@@ -76,6 +79,7 @@ export function buildContractUpdatePayload(
   setIfEditable(schema.customerSignedTitleField, patch.customerSignedTitle);
   setIfEditable(schema.customerSignedDateField, patch.customerSignedDate);
   setIfEditable(schema.descriptionField, patch.description);
+  setIfEditable(schema.sourceQuoteField, lookups.sourceQuoteId);
 
   return payload;
 }

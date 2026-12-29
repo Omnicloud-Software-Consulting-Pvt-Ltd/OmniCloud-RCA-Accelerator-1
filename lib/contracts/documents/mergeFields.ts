@@ -1,12 +1,12 @@
 import type { SalesforceClient } from "@/lib/salesforce/client";
-import { soqlEscape } from "@/lib/salesforce/client";
-import { describeObjectCached, findReferenceFieldByTargetObject, resolveField } from "@/lib/salesforce/describe";
 import { resolveContractFieldSchema } from "@/lib/contracts/metadata/contractFields";
-import { resolveQuoteListFieldSchema } from "@/lib/quotes/metadata/quoteFields";
+import { loadContractQuoteData } from "@/lib/contracts/documents/quoteMerge";
+import { countLines, formatMoney, productsSummary, quoteLineItemsTableHtml, type ContractQuoteData } from "@/lib/contracts/documents/quoteTable";
 import type { CompanySettings, MergeFieldValues } from "@/lib/contracts/types";
 
 const TOKEN_PATTERN = /\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g;
 const DASH = "—";
+const BLOCK_TOKEN_IN_P = /<p>\s*(?:<br\s*\/?>\s*)*(\{\{\s*QuoteLineItems\s*\}\})\s*(?:<br\s*\/?>\s*)*<\/p>/gi;
 
 /**
  * Pure merge-field substitution (§4.1) — deliberately independent of any
@@ -16,7 +16,10 @@ const DASH = "—";
  */
 export function substituteMergeFields(bodyHtml: string, values: MergeFieldValues): string {
   const dict = values as unknown as Record<string, string>;
-  return bodyHtml.replace(TOKEN_PATTERN, (match, token) => (Object.prototype.hasOwnProperty.call(dict, token) ? dict[token] : match));
+  // Block tokens expand to a <table>; the editor wraps an inserted token in <p>, and a table inside a paragraph breaks the
+  // PDF/DOCX converter, so a token alone in its paragraph replaces the whole paragraph.
+  const unwrapped = bodyHtml.replace(BLOCK_TOKEN_IN_P, "$1");
+  return unwrapped.replace(TOKEN_PATTERN, (match, token) => (Object.prototype.hasOwnProperty.call(dict, token) ? dict[token] : match));
 }
 
 /** Build the merge-field dictionary from an already-loaded Contract detail (§4.1) — never a fresh query at merge time. */
@@ -37,7 +40,11 @@ export function buildMergeFieldValues(input: {
   products?: string | null;
   grandTotal?: string | null;
   billingFrequency?: string | null;
+  quote?: ContractQuoteData | null;
+  customerAddress?: string | null;
+  companyAddress?: string | null;
 }): MergeFieldValues {
+  const q = input.quote ?? null;
   return {
     AccountName: input.accountName ?? DASH,
     ContractNumber: input.contractNumber ?? DASH,
@@ -54,54 +61,21 @@ export function buildMergeFieldValues(input: {
     StartDate: input.startDate ?? DASH,
     EndDate: input.endDate ?? DASH,
     AuthorizedSigner: input.authorizedSigner ?? DASH,
-    QuoteNumber: input.quoteNumber ?? DASH,
-    Products: input.products ?? DASH,
-    GrandTotal: input.grandTotal ?? DASH,
-    BillingFrequency: input.billingFrequency ?? DASH,
+    QuoteNumber: (q ? q.quoteNumber : input.quoteNumber) ?? DASH,
+    Products: (q ? productsSummary(q.lines) : input.products) ?? DASH,
+    GrandTotal: (q ? formatMoney(q.grandTotal, q.currency) : input.grandTotal) ?? DASH,
+    BillingFrequency: (q && q.billingFrequencies.length ? q.billingFrequencies.join(", ") : input.billingFrequency) ?? DASH,
     PaymentTerms: DASH,
+    QuoteName: q?.quoteName ?? DASH,
+    QuoteLineItems: quoteLineItemsTableHtml(q ?? { lines: [], currency: null, subtotal: null, tax: null, grandTotal: null }),
+    QuoteLineItemCount: q ? String(countLines(q.lines)) : "0",
+    Subtotal: q ? formatMoney(q.subtotal, q.currency) : DASH,
+    Tax: q ? formatMoney(q.tax, q.currency) : DASH,
+    QuoteExpirationDate: q?.expirationDate ?? DASH,
+    Currency: q?.currency ?? DASH,
+    CustomerAddress: input.customerAddress || DASH,
+    CompanyAddress: input.companyAddress || DASH,
   };
-}
-
-/**
- * Best-effort {{QuoteNumber}}/{{GrandTotal}} via the most recently modified
- * Order linked to this Contract and, if this org's Order schema resolves a
- * Quote lookup, that Order's Source Quote — every step describe-driven,
- * never a hardcoded field name. Returns all dashes (never throws) if the
- * chain doesn't resolve in this org; {{Products}}/{{BillingFrequency}}
- * would need a further QuoteLineItem aggregation pass that's out of scope
- * here, so they stay dash rather than a partially-guessed value.
- */
-async function resolveQuoteDerivedFields(client: SalesforceClient, contractId: string): Promise<{ quoteNumber: string; grandTotal: string }> {
-  const none = { quoteNumber: DASH, grandTotal: DASH };
-  try {
-    const orders = await client.query<{ Id: string }>(
-      `SELECT Id FROM Order WHERE ContractId = '${soqlEscape(contractId)}' ORDER BY LastModifiedDate DESC LIMIT 1`,
-    );
-    const orderId = orders.records[0]?.Id;
-    if (!orderId) return none;
-
-    const orderDescribe = await describeObjectCached(client, "Order");
-    const quoteField = findReferenceFieldByTargetObject(orderDescribe, "Quote") ?? resolveField(orderDescribe, "QuoteId", /^quote$/i);
-    if (!quoteField) return none;
-
-    const orderRecord = await client.getRecord("Order", orderId, [quoteField.name]);
-    const quoteId = orderRecord[quoteField.name] as string | null;
-    if (!quoteId) return none;
-
-    const quoteSchema = await resolveQuoteListFieldSchema(client);
-    const selectFields = new Set(["Id"]);
-    if (quoteSchema.quoteNumberField) selectFields.add(quoteSchema.quoteNumberField.apiName);
-    if (quoteSchema.grandTotalField) selectFields.add(quoteSchema.grandTotalField.apiName);
-
-    const quoteRecord = await client.getRecord("Quote", quoteId, [...selectFields]);
-    const quoteNumber = quoteSchema.quoteNumberField ? ((quoteRecord[quoteSchema.quoteNumberField.apiName] as string) ?? DASH) : DASH;
-    const grandTotalRaw = quoteSchema.grandTotalField ? (quoteRecord[quoteSchema.grandTotalField.apiName] as number | null) : null;
-    const grandTotal = grandTotalRaw != null ? grandTotalRaw.toLocaleString(undefined, { style: "currency", currency: "USD" }) : DASH;
-
-    return { quoteNumber, grandTotal };
-  } catch {
-    return none;
-  }
 }
 
 /**
@@ -130,12 +104,17 @@ export async function loadMergeFieldValuesForContract(
   if (schema.customerSignedTitleField) fields.add(schema.customerSignedTitleField.apiName);
   if (schema.accountField?.relationshipName) fields.add(`${schema.accountField.relationshipName}.Name`);
   if (schema.customerSignedByField?.relationshipName) fields.add(`${schema.customerSignedByField.relationshipName}.Name`);
+  if (schema.sourceQuoteField) fields.add(schema.sourceQuoteField.apiName);
+  const accountRelName = schema.accountField?.relationshipName ?? null;
+  if (accountRelName) for (const k of ["BillingStreet", "BillingCity", "BillingState", "BillingPostalCode", "BillingCountry"]) fields.add(`${accountRelName}.${k}`);
   if (schema.companySignedByField?.relationshipName) fields.add(`${schema.companySignedByField.relationshipName}.Name`);
 
-  const [record, quoteDerived] = await Promise.all([
-    client.getRecord("Contract", contractId, [...fields]),
-    resolveQuoteDerivedFields(client, contractId),
-  ]);
+  const record = await client.getRecord("Contract", contractId, [...fields]).catch(async () => {
+    // Billing address fields can be hidden by field-level security — retry without them rather than failing the document.
+    return client.getRecord("Contract", contractId, [...fields].filter(x => !/.Billing/.test(x)));
+  });
+  const sourceQuoteId = schema.sourceQuoteField ? ((record[schema.sourceQuoteField.apiName] as string | null) ?? null) : null;
+  const quote = await loadContractQuoteData(client, contractId, sourceQuoteId);
 
   const accountRel = schema.accountField?.relationshipName ? (record[schema.accountField.relationshipName] as Record<string, unknown> | null) : null;
   const customerSignedByRel = schema.customerSignedByField?.relationshipName ? (record[schema.customerSignedByField.relationshipName] as Record<string, unknown> | null) : null;
@@ -156,8 +135,9 @@ export async function loadMergeFieldValuesForContract(
     description: schema.descriptionField ? ((record[schema.descriptionField.apiName] as string) ?? null) : null,
     companyName: companySettings?.companyName || null,
     authorizedSigner,
-    quoteNumber: quoteDerived.quoteNumber,
-    grandTotal: quoteDerived.grandTotal,
+    quote,
+    customerAddress: accountRel ? [accountRel.BillingStreet, accountRel.BillingCity, accountRel.BillingState, accountRel.BillingPostalCode, accountRel.BillingCountry].filter(x => typeof x === "string" && x.trim()).join(", ") || null : null,
+    companyAddress: companySettings?.address || null,
   });
 }
 

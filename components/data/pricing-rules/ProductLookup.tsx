@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import { Ic, tokens, inputStyle, Spinner } from "./shared";
+import { Ic, tokens, Spinner } from "./shared";
+import { recordInputStyle } from "@/components/forms/RecordForm";
 import AnchoredOverlay from "@/components/ui/AnchoredOverlay";
 import { overlayPanelStyle } from "@/lib/ui/overlay";
 
@@ -44,6 +45,7 @@ export default function ProductLookup({
   const [searching, setSearching] = useState(false);
   const [open, setOpen] = useState(false);
   const [highlighted, setHighlighted] = useState(-1);
+  const [focused, setFocused] = useState(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // The name just picked — the parent writes it back into `value`, which must not start a new search that reopens the list.
   const pickedRef = useRef<string | null>(null);
@@ -107,8 +109,9 @@ export default function ProductLookup({
             onChange(next);
             if (!next.trim()) { setResults([]); setOpen(false); } else { setOpen(true); }
           }}
-          onFocus={() => { if (results.length > 0) setOpen(true); }}
+          onFocus={() => { setFocused(true); if (results.length > 0) setOpen(true); }}
           onBlur={e => {
+            setFocused(false);
             onBlur?.(e.target.value);
             window.setTimeout(() => setOpen(false), 150); // lets an option's onMouseDown commit before the dropdown closes
           }}
@@ -118,7 +121,7 @@ export default function ProductLookup({
           autoCorrect="off"
           autoCapitalize="off"
           spellCheck={false}
-          style={{ ...inputStyle(t), paddingRight: 30 }}
+          style={{ ...recordInputStyle(isDark, focused), paddingRight: 30, ...(disabled ? { opacity: 0.55, cursor: "not-allowed" } : {}) }}
           role="combobox"
           aria-expanded={open}
           aria-autocomplete="list"

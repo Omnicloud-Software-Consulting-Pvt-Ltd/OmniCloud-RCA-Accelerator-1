@@ -1,3 +1,4 @@
+import { appUsageApiFromClient, describeAppUsage, ensureRlmAppUsage } from "@/lib/salesforce/appUsage";
 import { NextRequest, NextResponse } from "next/server";
 import { soqlEscape } from "@/lib/salesforce/client";
 import { requireSFClient, sfErrorResponse } from "@/lib/salesforce/serverSession";
@@ -103,6 +104,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Order creation was rejected by Salesforce.", details: result.errors, steps }, { status: 422 });
     }
     step(steps, "salesforce-create", "success", `Created Order ${result.id}.`, result);
+    const usage = await ensureRlmAppUsage(appUsageApiFromClient(client), result.id);
+    step(steps, "app-usage", usage.status === "failed" ? "error" : "success", describeAppUsage(usage, "order") ?? `Application usage: ${usage.status}.`, usage);
 
     let orderNumber: string | null = null;
     try {

@@ -20,6 +20,18 @@ interface ParsedAttribute {
   description: string;
   values: string[];
   defaultValue: string | null;
+  /** True only when the prompt says the attribute affects the price. */
+  priceImpacting?: boolean;
+}
+
+/** The prompt-stated product-level settings (ProductAttributeDefinition.DefaultValue / IsPriceImpacting), limited to
+ *  fields this org has and allows for the operation. Nothing is sent for a setting the prompt didn't state. */
+function promptPadSettings(attr: ParsedAttribute, d: DescribeResult | null, op: "createable" | "updateable"): Record<string, unknown> {
+  const allowed = (name: string) => d?.fields.some((f: DescribeField) => f.name === name && f[op]) ?? false;
+  const out: Record<string, unknown> = {};
+  if (attr.defaultValue && allowed("DefaultValue")) out.DefaultValue = attr.defaultValue;
+  if (attr.priceImpacting === true && allowed("IsPriceImpacting")) out.IsPriceImpacting = true;
+  return out;
 }
 
 interface ParsedRCAData {
@@ -204,6 +216,9 @@ async function findOrCreate(
   searchOn: string[],
   describe: DescribeResult | null = null,
   log: (m: string) => void = () => {},
+  /** Junction records (one row per pair of keys): reuse only an exact match on ALL keys. Matching on one key alone
+   * would hand every attribute the first attribute's link (p16 2026-12-01: 8 attributes → 1 AttributeCategoryAttribute). */
+  exactOnly = false,
 ): Promise<{ id: string; created: boolean }> {
   // Strategy 1: Combined AND query
   const clauses = searchOn
@@ -220,7 +235,7 @@ async function findOrCreate(
     } catch { /* try individual fields */ }
   }
   // Strategy 2: Each field individually
-  for (const key of searchOn) {
+  for (const key of exactOnly ? [] : searchOn) {
     if (fields[key] == null) continue;
     try {
       const r = await client.query<{ Id: string }>(
@@ -233,7 +248,7 @@ async function findOrCreate(
     } catch { /* next */ }
   }
   // Strategy 3: Name fallback
-  if (!searchOn.includes("Name") && fields["Name"] != null) {
+  if (!exactOnly && !searchOn.includes("Name") && fields["Name"] != null) {
     try {
       const r = await client.query<{ Id: string }>(
         `SELECT Id FROM ${sobject} WHERE Name = '${soqlEscape(String(fields["Name"]))}' LIMIT 1`,
@@ -245,7 +260,7 @@ async function findOrCreate(
     } catch { /* fall through to create */ }
   }
   // Strategy 4: DeveloperName / Code alternative lookup (catches records with same code but different Name)
-  for (const extra of ["DeveloperName", "Code"]) {
+  for (const extra of exactOnly ? [] : ["DeveloperName", "Code"]) {
     if (searchOn.includes(extra)) continue;
     if (fields[extra] == null) continue;
     try {
@@ -331,11 +346,19 @@ function toPicklistValueCode(productName: string, attrName: string, value: strin
   return `${p}_${a}_${v}`.slice(0, 200);
 }
 
-function getDisplayType(attr: ParsedAttribute): string {
-  const lower = (attr.dataType ?? "").toLowerCase();
+/**
+ * The PAD DisplayType Salesforce accepts for the attribute's data type. Salesforce rejects a mismatch (p16 2026-12-01:
+ * "Select Date as the Display Type when the data type of the attributes is Date"). Currency and Percent allow
+ * "Slider or Currency/Percent", but the DisplayType picklist only has Slider of those, so Slider is used.
+ */
+function getDisplayType(attr: ParsedAttribute, normalizedType?: string): string {
+  const lower = (normalizedType ?? attr.dataType ?? "").toLowerCase();
   if (lower === "picklist" || lower === "enum" || lower === "select") return "ComboBox";
   if (lower === "boolean" || lower === "checkbox")                     return "Checkbox";
   if (lower === "number"  || lower === "integer" || lower === "float") return "Number";
+  if (lower === "currency" || lower === "percent")                     return "Slider";
+  if (lower === "date")                                                return "Date";
+  if (lower === "datetime")                                            return "Datetime";
   return "Text";
 }
 
@@ -799,7 +822,8 @@ async function executeBatch(
           continue;
         }
 
-        const devName    = toDeveloperName(attr.name);
+        let devName      = toDeveloperName(attr.name);
+        let defName      = attr.name;
         const picklistId = newCtx.attributePicklistIds?.[attr.name];
         const attrIsPicklist = isPicklistAttr(attr);
 
@@ -812,7 +836,25 @@ async function executeBatch(
             (attrIsPicklist && picklistId ? ` | PicklistId=${picklistId}` : attrIsPicklist ? " | PicklistId=MISSING (will create without)" : ""));
 
         // Pre-fetch cache hit — zero extra SOQL
-        const prefetchedId = prefetchByName[attr.name] ?? prefetchByDevName[devName] ?? null;
+        let prefetchedId: string | null = prefetchByName[attr.name] ?? prefetchByDevName[devName] ?? null;
+        // An existing definition with this name that points at ANOTHER picklist (other values) can't be reused: the product
+        // would offer that picklist's values instead of the ones asked for. Use a definition scoped to this product instead.
+        const otherPicklist = prefetchByName[attr.name] ? prefetchByPlId[attr.name] : undefined;
+        if (prefetchedId && attrIsPicklist && picklistId && otherPicklist && otherPicklist.slice(0, 15) !== picklistId.slice(0, 15)) {
+          devName = toPicklistName(data.productName, attr.name);
+          defName = `${data.productName} ${attr.name}`.slice(0, 255);
+          log(`  [SCOPED] "${attr.name}": the existing definition ${prefetchedId} uses another picklist (${otherPicklist}) — using ${devName} for this product`);
+          prefetchedId = null;
+          try {
+            const sr = await client.query<{ Id: string }>(`SELECT Id FROM AttributeDefinition WHERE DeveloperName = '${soqlEscape(devName)}' LIMIT 1`);
+            if (sr.records[0]) {
+              attributeDefIds[attr.name] = sr.records[0].Id;
+              reuseCount++;
+              log(`  [REUSE] ↩ Existing product-scoped AttributeDefinition: "${devName}" → ${sr.records[0].Id}`);
+              continue;
+            }
+          } catch (e) { log(`  [SCOPED] lookup failed: ${e instanceof Error ? e.message : String(e)}`); }
+        }
         if (prefetchedId) {
           attributeDefIds[attr.name] = prefetchedId;
           reuseCount++;
@@ -842,7 +884,7 @@ async function executeBatch(
 
         try {
           const raw: Record<string, unknown> = {
-            Name: attr.name,
+            Name: defName,
             DeveloperName: devName,
             IsActive: attr.active,
           };
@@ -991,7 +1033,7 @@ async function executeBatch(
                   const { id, created: c } = await findOrCreate(
                     client, "AttributeCategoryAttribute",
                     filterCreatable(raw, attrCatAttrD),
-                    [catFKField, defFKField], attrCatAttrD, log,
+                    [catFKField, defFKField], attrCatAttrD, log, true,
                   );
                   attributeCatAttrIds[attr.name] = id;
                   log(`    ${c ? "✓ Mapped" : "[REUSE] ↩ Existing"} AttributeCategoryAttribute: "${attr.name}" → ${id}`);
@@ -1095,8 +1137,40 @@ async function executeBatch(
           } catch { /* continue to create */ }
         }
 
+        // A classification other products are already built on can't take this product's attributes: every product based on it
+        // inherits all of its attributes (a chair would show a desk's Top Size). Use a classification for this product instead.
+        let clsName = data.classificationName;
+        // An existing product already built on a classification stays on it: Salesforce doesn't allow changing it once the
+        // product has inherited attributes, so a new classification would be left unused.
+        if (newCtx.productId) {
+          try {
+            const own = await client.query<{ BasedOnId: string | null; BasedOn?: { Name?: string } | null }>(`SELECT BasedOnId, BasedOn.Name FROM Product2 WHERE Id = '${soqlEscape(newCtx.productId)}' LIMIT 1`);
+            const based = own.records[0]?.BasedOnId;
+            if (based) {
+              classificationId = based; inactiveId = null;
+              log(`  [REUSE] ↩ The product is already based on "${own.records[0]?.BasedOn?.Name ?? based}" → ${based} (Salesforce doesn't allow changing it)`);
+              const shared = await client.query<{ Name: string }>(`SELECT Name FROM Product2 WHERE BasedOnId = '${soqlEscape(based)}' AND Id != '${soqlEscape(newCtx.productId)}' LIMIT 1`);
+              if (shared.records[0]) log(`  ⚠ "${own.records[0]?.BasedOn?.Name ?? based}" is also used by ${shared.records[0].Name}: attributes added here appear on those products too.`);
+            }
+          } catch (e) { log(`  [REUSE] product classification check failed: ${e instanceof Error ? e.message : String(e)}`); }
+        }
+        if (classificationId && !(newCtx.productId && (await client.query<{ BasedOnId: string | null }>(`SELECT BasedOnId FROM Product2 WHERE Id = '${soqlEscape(newCtx.productId)}' LIMIT 1`).catch(() => ({ records: [] as { BasedOnId: string | null }[] }))).records[0]?.BasedOnId === classificationId)) {
+          try {
+            const others = await client.query<{ Id: string; Name: string }>(
+              `SELECT Id, Name FROM Product2 WHERE BasedOnId = '${soqlEscape(classificationId)}'${newCtx.productId ? ` AND Id != '${soqlEscape(newCtx.productId)}'` : ""} LIMIT 1`,
+            );
+            if (others.records[0]) {
+              clsName = `${data.productName} Classification`.slice(0, 255);
+              log(`  [SCOPED] "${data.classificationName}" is used by ${others.records[0].Name} — using "${clsName}" for this product`);
+              classificationId = null; inactiveId = null;
+              const own = await client.query<{ Id: string }>(`SELECT Id FROM ProductClassification WHERE Name = '${soqlEscape(clsName)}' LIMIT 1`);
+              if (own.records[0]) { classificationId = own.records[0].Id; log(`  [REUSE] ↩ "${clsName}" → ${classificationId}`); }
+            }
+          } catch (e) { log(`  [SCOPED] check failed: ${e instanceof Error ? e.message : String(e)}`); }
+        }
+
         if (!classificationId) {
-          const name = inactiveId ? `${data.classificationName} Active` : data.classificationName;
+          const name = inactiveId ? `${clsName} Active` : clsName;
           const raw: Record<string, unknown> = { Name: name, Code: name.replace(/\s+/g, "_").toUpperCase() };
           if (hasIsActive) raw.IsActive = true;
           if (hasStatus)   raw.Status   = "Active";
@@ -1354,8 +1428,9 @@ async function executeBatch(
                 }
               } catch { /* try Name fallback */ }
             }
-            // Lookup 2: attr-specific Name fallback (safe — names are unique per attribute)
-            if (!pcaId) {
+            // Lookup 2: Name fallback, ONLY when the exact match above can't be checked — the same attribute name is used by
+            // other classifications (and other definitions), so a name match could belong to another product.
+            if (!pcaId && !(pcaAttrDefFKField && pcaClassFKField && newCtx.classificationId)) {
               try {
                 const r = await client.query<{ Id: string }>(
                   `SELECT Id FROM ProductClassificationAttr WHERE Name = '${soqlEscape(`${attr.name} Classification`)}' LIMIT 1`,
@@ -1419,8 +1494,10 @@ async function executeBatch(
               }
             } catch { /* try Name fallback */ }
           }
-          // Lookup 2: AttrDefId alone (safe — each AttrDef maps to one PAD per product)
-          if (!padId) {
+          // Lookup 2: AttrDefId alone — ONLY when there is no product to scope by. A ProductAttributeDefinition belongs to
+          // one product, so with a product known, a match on another product (e.g. Mouse's "Wireless" when creating
+          // Headphones) must never be reused: this product gets its own PAD below.
+          if (!padId && !(schemaInfo.padProduct2FKField && newCtx.productId)) {
             try {
               const r = await client.query<{ Id: string }>(
                 `SELECT Id FROM ProductAttributeDefinition WHERE AttributeDefinitionId = '${soqlEscape(attrDefId)}' LIMIT 1`,
@@ -1435,6 +1512,15 @@ async function executeBatch(
           if (padId) {
             padIds[attr.name] = padId;
             trackReuse(health, "ProductAttributeDefinition");
+            const settings = promptPadSettings(attr, padD, "updateable");
+            if (Object.keys(settings).length) {
+              try {
+                await client.updateRecord("ProductAttributeDefinition", padId, settings);
+                log(`  ✓ PAD "${attr.name}": set ${Object.entries(settings).map(([k, v]) => `${k}=${v}`).join(", ")} from the prompt`);
+              } catch (e) {
+                log(`  ⚠ PAD "${attr.name}": couldn't set ${Object.keys(settings).join(", ")} — ${e instanceof Error ? e.message : String(e)}`);
+              }
+            }
             log(`  [REUSE] ↩ Existing ProductAttributeDefinition: "${attr.name}" → ${padId}`);
             log(`  [PCA_DEBUG] PAD linked: padId=${padId} | pcaId=${pcaId} | product2Id=${newCtx.productId}`);
           } else {
@@ -1445,7 +1531,18 @@ async function executeBatch(
             if (schemaInfo.padProduct2FKField && newCtx.productId) padRaw[schemaInfo.padProduct2FKField] = newCtx.productId;
             if (padPCAFKField)                                       padRaw[padPCAFKField]                = pcaId;
             if (fieldExists(padD, "IsActive"))    padRaw.IsActive    = attr.active;
-            if (fieldExists(padD, "DisplayType")) padRaw.DisplayType = getDisplayType(attr);
+            if (fieldExists(padD, "DisplayType")) padRaw.DisplayType = getDisplayType(attr, newCtx.normalizedTypes?.[attr.name]);
+            // A slider needs a step and a range ("Enter a step value when the display type is slider", p16 2026-12-01).
+            if (padRaw.DisplayType === "Slider") {
+              const pct = /^percent$/i.test(newCtx.normalizedTypes?.[attr.name] ?? "");
+              if (fieldExists(padD, "StepValue"))    padRaw.StepValue    = "1";
+              if (fieldExists(padD, "MinimumValue")) padRaw.MinimumValue = "0";
+              if (fieldExists(padD, "MaximumValue")) padRaw.MaximumValue = pct ? "100" : "1000000";
+              // ...and a default inside that range.
+              if (fieldExists(padD, "DefaultValue")) padRaw.DefaultValue = attr.defaultValue && Number.isFinite(Number(attr.defaultValue)) ? attr.defaultValue : "0";
+            }
+            // Prompt-stated default value and "affects the price" (a slider keeps the in-range default set above).
+            for (const [k, v] of Object.entries(promptPadSettings(attr, padD, "createable"))) if (padRaw[k] === undefined) padRaw[k] = v;
             if (fieldExists(padD, "Sequence"))    padRaw.Sequence    = data.attributes.indexOf(attr) + 1;
             if (fieldExists(padD, "IsRequired"))  padRaw.IsRequired  = attr.required;
             if (fieldExists(padD, "Description")) padRaw.Description = attr.description;
@@ -1584,6 +1681,19 @@ async function executeBatch(
         { label: "productId (run Batch 6 first)", value: newCtx.productId },
       ], log)) break;
 
+      // A Technical (fulfillment) product must never be made sellable: a catalog / selling model / price entry here put DRO's fulfillment
+      // product into the quote & order product search (p14 2026-11-24: "DRO V Locker Unit" got a PricebookEntry from this batch, was
+      // ordered directly as order 00000163 and nothing decomposed — no fulfillment lines, no enrichment). Attributes on it are enough.
+      try {
+        const rt = (await client.query<{ RecordType?: { DeveloperName?: string } | null }>(
+          `SELECT RecordType.DeveloperName FROM Product2 WHERE Id = '${String(newCtx.productId).replace(/[^a-zA-Z0-9]/g, "")}' LIMIT 1`,
+        )).records[0]?.RecordType?.DeveloperName;
+        if (rt === "Technical") {
+          log("  ↩ Product is a Technical (fulfillment) product — skipped: it must not get a catalog, selling model or price, or it can be sold directly and DRO never decomposes it.");
+          break;
+        }
+      } catch { /* RecordType not queryable in this org — continue as before */ }
+
       const schemaInfo = await ensureSchemaInfo(newCtx, client, log);
       newCtx.schemaInfo = schemaInfo;
 
@@ -1708,8 +1818,12 @@ async function executeBatch(
         log("  ↩ ProductCategoryProduct skipped — missing productId or categoryId");
       }
 
-      log(`  ProductSellingModel: "${data.sellingModel}"`);
-      try {
+      // Strict: only the selling model the prompt named. None named → no selling model, no selling model option and no
+      // price book entry are created (the product keeps whatever selling models and prices it already has).
+      const sellingModelStated = !!data.sellingModel?.trim();
+      if (!sellingModelStated) log("  ↩ Selling model, selling model option and price book entry skipped — the prompt didn't name a selling model (none is added by default).");
+      else log(`  ProductSellingModel: "${data.sellingModel}"`);
+      if (sellingModelStated) try {
         const { id: smId, created: smCreated } = await findOrCreate(
           client, "ProductSellingModel",
           filterCreatable({ Name: data.sellingModel, SellingModelType: sellingModelType(data.sellingModel), Status: "Active" }, smD),
@@ -1723,7 +1837,9 @@ async function executeBatch(
       }
 
       const smoFK = schemaInfo.smoProductFKField ?? firstExistingField(smoD, ["Product2Id", "ProductId"]);
-      if (newCtx.productId && newCtx.sellingModelId && smoFK) {
+      if (!sellingModelStated) {
+        // nothing to link
+      } else if (newCtx.productId && newCtx.sellingModelId && smoFK) {
         try {
           const ex = await client.query<{ Id: string }>(
             `SELECT Id FROM ProductSellingModelOption WHERE ProductSellingModelId = '${soqlEscape(newCtx.sellingModelId)}' AND ${smoFK} = '${soqlEscape(newCtx.productId)}' LIMIT 1`,
@@ -1751,13 +1867,16 @@ async function executeBatch(
         log(`  ↩ SellingModelOption skipped — productId=${!!newCtx.productId}, sellingModelId=${!!newCtx.sellingModelId}, FK=${smoFK ?? "NONE"}`);
       }
 
-      if (newCtx.productId) {
+      if (newCtx.productId && sellingModelStated && newCtx.sellingModelId) {
         try {
           const pbResult = await client.query<{ Id: string }>("SELECT Id FROM Pricebook2 WHERE IsStandard = true LIMIT 1");
           const pbId     = pbResult.records[0]?.Id as string | undefined;
           if (pbId) {
+            // A price book entry belongs to Product + Price Book + Selling Model: Salesforce quotes look the price up by
+            // all three, so an entry without the selling model is never used (and a later priced entry would sit beside it).
+            const psmId = newCtx.sellingModelId;
             const ex = await client.query<{ Id: string }>(
-              `SELECT Id FROM PricebookEntry WHERE Product2Id = '${soqlEscape(newCtx.productId)}' AND Pricebook2Id = '${soqlEscape(pbId)}' LIMIT 1`,
+              `SELECT Id FROM PricebookEntry WHERE Product2Id = '${soqlEscape(newCtx.productId)}' AND Pricebook2Id = '${soqlEscape(pbId)}'${psmId ? ` AND ProductSellingModelId = '${soqlEscape(psmId)}'` : ""} LIMIT 1`,
             ).catch(() => ({ records: [] as { Id: string }[] }));
             if (ex.records[0]?.Id) {
               log(`  [REUSE] ↩ Existing PricebookEntry → ${ex.records[0].Id}`);
@@ -1765,6 +1884,7 @@ async function executeBatch(
               const pbe = await client.createRecord("PricebookEntry", {
                 Product2Id: newCtx.productId, Pricebook2Id: pbId,
                 UnitPrice: 0, IsActive: data.isActive,
+                ...(psmId ? { ProductSellingModelId: psmId } : {}),
               });
               if (pbe.success) {
                 trackCreate(health);

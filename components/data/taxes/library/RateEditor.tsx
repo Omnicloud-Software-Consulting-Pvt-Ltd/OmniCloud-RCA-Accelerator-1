@@ -2,11 +2,13 @@
 
 import { useMemo, useState, type ReactNode } from "react";
 import { Ic } from "@/components/data/dashboardShell";
-import { tokens, inputStyle, Field, PrimaryButton, GhostButton } from "@/components/data/quotes/shared";
+import { tokens, inputStyle, Field } from "@/components/data/quotes/shared";
+import { RecordFormShell, RecordFormHeader, RecordFormBody, RecordFormFooter, RecordSection, RecordNotice, RecordPrimaryButton, JsonPreviewSection } from "@/components/forms/RecordForm";
 import { Z } from "@/lib/ui/overlay";
 import type { Issue } from "@/lib/taxLibrary/library";
 import { KNOWN_TAX_TYPES, type RateCalculation, type TaxRateInput, type TaxRateReference, type VerificationStatus } from "@/lib/taxLibrary/types";
 import type * as Geo from "@/lib/taxLibrary/jurisdictions";
+import { RecordPreviewScreen } from "@/components/forms/RecordReview";
 
 export type EditorMode = "create" | "edit" | "version";
 
@@ -40,6 +42,10 @@ export default function RateEditor({ isDark, geo, mode, initial, current, onSave
 }) {
   const t = tokens(isDark);
   const [v, setV] = useState<TaxRateInput>(initial);
+  // Form → Preview Record → Save (reference data only). Validation errors from the save send the user back to the form.
+  // The errors array the preview was opened with: a failed save hands back a new one, which returns the user to the form.
+  const [previewFor, setPreviewFor] = useState<Issue[] | null>(null);
+  const previewing = previewFor !== null && previewFor === errors;
   const locked = mode === "version";
   const subs = useMemo(() => (geo && v.jurisdiction.countryCode ? geo.subdivisionsOf(v.jurisdiction.countryCode) : []), [geo, v.jurisdiction.countryCode]);
   const err = (f: string) => errors.find(e => e.field === f)?.message;
@@ -50,35 +56,65 @@ export default function RateEditor({ isDark, geo, mode, initial, current, onSave
     <input value={val ?? ""} onChange={e => on(e.target.value)} type={o.type ?? "text"} placeholder={o.ph} disabled={o.dis} list={o.list} step={o.type === "number" ? "any" : undefined} style={{ ...inputStyle(t), opacity: o.dis ? 0.6 : 1 }} />
   );
   const help = (text: string, example?: string) => ({ text, ...(example ? { example } : {}) });
+  const SECTION_ICON: Record<string, string> = { Jurisdiction: "building", "Tax identity": "file-text", Rate: "dollar-sign", "Product / service classification": "package", "Effective dates & status": "calendar", "Source & verification": "book-open" };
+  let sectionIndex = 0;
   const section = (title: string, children: ReactNode) => (
-    <div style={{ border: `1px solid ${t.border}`, borderRadius: 12, padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
-      <div style={{ fontSize: 11, fontWeight: 800, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim }}>{title}</div>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">{children}</div>
-    </div>
+    <RecordSection isDark={isDark} icon={SECTION_ICON[title] ?? "list"} label={title} index={sectionIndex++}>{children}</RecordSection>
   );
   const eMsg = (f: string) => (err(f) ? <span style={{ fontSize: 11, color: t.error }}>{err(f)}</span> : null);
+
+  const req = [v.jurisdiction.countryCode, v.tax.taxCode, v.tax.taxName, v.tax.taxType, v.tax.taxStructure, v.effective.effectiveFrom];
+  const progress = { filled: req.filter(x => !!String(x ?? "").trim()).length, total: req.length };
+  const title = mode === "version" ? `New Version of ${current?.tax.taxName}` : mode === "edit" ? `Edit ${current?.tax.taxName}` : "New Reference Rate";
+  const saveLabel = mode === "version" ? "Create New Version" : mode === "edit" ? "Save Changes" : "Add Reference Rate";
+  const preview = useMemo(() => ({ action: saveLabel, target: "Global Tax Rate Library (reference data — not Salesforce)", mode, ...(current?.id ? { referenceId: current.id } : {}), record: v }), [saveLabel, mode, current?.id, v]);
 
   return (
     <div role="dialog" aria-modal="true" aria-label={mode === "version" ? "New version" : mode === "edit" ? "Edit reference rate" : "New reference rate"}
       style={{ position: "fixed", inset: 0, zIndex: Z.dialog, background: "rgba(0,5,15,0.5)", display: "flex", justifyContent: "flex-end" }}>
-      <div style={{ width: "min(760px, 100vw)", height: "100%", background: t.surface, borderLeft: `1px solid ${t.border}`, display: "flex", flexDirection: "column" }}>
-        <div style={{ padding: "14px 18px", borderBottom: `1px solid ${t.border}`, display: "flex", alignItems: "center", gap: 10 }}>
-          <span style={{ color: t.accent, display: "inline-flex" }}><Ic n={mode === "version" ? "refresh" : mode === "edit" ? "edit" : "plus"} s={16} /></span>
-          <div style={{ flex: 1 }}>
-            <div style={{ fontSize: 15, fontWeight: 800, color: t.heading }}>{mode === "version" ? `New Version of ${current?.tax.taxName}` : mode === "edit" ? `Edit ${current?.tax.taxName}` : "New Reference Rate"}</div>
-            <div style={{ fontSize: 11.5, color: t.dim }}>Reference data only — saving never creates or changes a Salesforce Tax Rate.</div>
-          </div>
-          <button onClick={onCancel} aria-label="Close" style={{ background: "transparent", border: "none", color: t.dim, cursor: "pointer" }}><Ic n="x" s={16} /></button>
-        </div>
-
-        <div style={{ flex: 1, overflowY: "auto", padding: 18, display: "flex", flexDirection: "column", gap: 12 }}>
+      <div style={{ width: "min(820px, 100vw)", height: "100%", background: t.bg, borderLeft: `1px solid ${t.border}` }}>
+        {previewing ? (
+          <RecordPreviewScreen
+            isDark={isDark}
+            objectLabel="Reference Tax Rate"
+            recordName={`${v.tax.taxName || v.tax.taxCode || "Reference rate"}${v.rate.ratePercent !== null ? ` · ${v.rate.ratePercent}%` : ""}`}
+            icon={mode === "version" ? "refresh" : mode === "edit" ? "edit" : "plus"}
+            fields={[
+              { label: "Country", value: v.jurisdiction.countryName || v.jurisdiction.countryCode || "—" },
+              { label: "Subdivision", value: v.jurisdiction.subdivisionName ?? v.jurisdiction.subdivisionCode ?? "Country level" },
+              { label: "Tax Code", value: v.tax.taxCode || "—" },
+              { label: "Tax Name", value: v.tax.taxName || "—" },
+              { label: "Tax Type", value: v.tax.taxType || "—" },
+              { label: "Tax Structure", value: v.tax.taxStructure || "—" },
+              { label: "Rate", value: v.rate.ratePercent !== null ? `${v.rate.ratePercent}%` : v.rate.fixedAmount !== null ? `${v.rate.fixedAmount} ${v.rate.fixedAmountCurrency ?? ""}` : "—" },
+              { label: "Effective", value: `${v.effective.effectiveFrom}${v.effective.effectiveTo ? ` → ${v.effective.effectiveTo}` : ""}` },
+              ...(v.classification.code ? [{ label: "Classification", value: `${v.classification.code}${v.classification.system ? ` (${v.classification.system})` : ""}` }] : []),
+              { label: "Status", value: v.lifecycle },
+              ...(v.source.sourceName ? [{ label: "Source", value: v.source.sourceName }] : []),
+            ]}
+            checks={[
+              { ok: true, icon: "info", text: "Saves to the Global Tax Rate Library (reference data). No Salesforce Tax Rate is created or changed." },
+              ...(mode === "version" && current ? [{ ok: true, icon: "info", text: `Version ${current.version} is kept in history and closed the day before the new Effective From.` }] : []),
+            ]}
+            saving={false}
+            createLabel={saveLabel}
+            onBack={() => setPreviewFor(null)}
+            onCancel={onCancel}
+            onCreate={() => onSave(v)}
+          />
+        ) : (
+        <RecordFormShell
+          header={<RecordFormHeader isDark={isDark} icon={mode === "version" ? "refresh" : mode === "edit" ? "edit" : "plus"} title={title} onCancel={onCancel} cancelLabel="Close"
+            subtitle="6 sections · reference data only — saving never creates or changes a Salesforce Tax Rate" progress={progress} />}
+          footer={<RecordFormFooter isDark={isDark} onCancel={onCancel}><RecordPrimaryButton isDark={isDark} label={saveLabel} icon="check" onClick={() => setPreviewFor(errors)} /></RecordFormFooter>}>
+        <RecordFormBody>
           {mode === "version" && current && (
-            <div style={{ fontSize: 12, color: t.body, padding: "9px 12px", borderRadius: 10, border: `1px solid ${t.accent}40`, background: `${t.accent}0c` }}>
+            <RecordNotice isDark={isDark} tone="info">
               Version {current.version} ({current.rate.ratePercent ?? "—"}%, from {current.effective.effectiveFrom}) stays in history and is closed the day before the new Effective From. Jurisdiction, tax code and classification stay the same.
-            </div>
+            </RecordNotice>
           )}
           {mode === "edit" && current?.lifecycle === "published" && (
-            <div style={{ fontSize: 12, color: t.dim }}>The rate and start date of a published rate can&apos;t be overwritten — use <b>New Version</b> for a rate change. Other fields can be corrected here.</div>
+            <RecordNotice isDark={isDark} tone="warn">The rate and start date of a published rate can&apos;t be overwritten — use <b>New Version</b> for a rate change. Other fields can be corrected here.</RecordNotice>
           )}
 
           {section("Jurisdiction", <>
@@ -172,12 +208,10 @@ export default function RateEditor({ isDark, geo, mode, initial, current, onSave
               {warnings.map((w, k) => <div key={`w${k}`} style={{ fontSize: 12, color: t.warn, display: "flex", gap: 6 }}><Ic n="alert" s={12} />{w.message}</div>)}
             </div>
           )}
-        </div>
-
-        <div style={{ padding: "12px 18px", borderTop: `1px solid ${t.border}`, display: "flex", justifyContent: "flex-end", gap: 8 }}>
-          <GhostButton label="Cancel" isDark={isDark} onClick={onCancel} />
-          <PrimaryButton label={mode === "version" ? "Create New Version" : mode === "edit" ? "Save Changes" : "Add Reference Rate"} icon="check" isDark={isDark} onClick={() => onSave(v)} />
-        </div>
+          <JsonPreviewSection isDark={isDark} data={preview} description="The reference rate this form saves to the Global Tax Rate Library. Nothing is sent to Salesforce from here." />
+        </RecordFormBody>
+        </RecordFormShell>
+        )}
       </div>
     </div>
   );

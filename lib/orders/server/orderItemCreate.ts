@@ -4,6 +4,7 @@ import { describeObjectCached, findPicklistFieldByLabel } from "@/lib/salesforce
 import { resolveOrderItemFieldSchema, resolveOrderItemAttributeFieldSchema } from "@/lib/orders/metadata/lineItemFields";
 import { resolveOrderItemRelationshipSchema } from "@/lib/orders/metadata/relationshipFields";
 import { checkOrderMutability } from "@/lib/orders/metadata/orderStatus";
+import { resolveLineServiceDate, resolveOrderActionForNewItems, type OrderActionResolution } from "@/lib/orders/server/orderAction";
 import { resolveBundleObjectDiscovery } from "@/lib/quotes/metadata/relationshipFields";
 import { expandBundle } from "@/lib/quotes/bundles/expansion";
 import { validateDraftForest, type DraftValidationProductInfo } from "@/lib/quotes/bundles/validate";
@@ -19,11 +20,12 @@ import { rollbackRecords } from "@/lib/quotes/bundles/relationshipCreate";
 import { fetchCatalogProductsByIds } from "@/lib/quotes/catalog/search";
 import { choosePricebookEntry, fetchActivePricebookEntries } from "@/lib/quotes/catalog/pricebookEntries";
 import { resolveSellingModelsBatch } from "@/lib/quotes/catalog/sellingModel";
-import { resolveProductAttributesBatch } from "@/lib/quotes/catalog/attributes";
+import { applyAttributeDefaults, picklistValueId, resolveProductAttributesBatch } from "@/lib/quotes/catalog/attributes";
 import { validateBillingTreatment } from "@/lib/quotes/billing/treatment";
 import { resolveBillingFrequency } from "@/lib/quotes/billing/frequency";
 import { repriceOrder } from "@/lib/orders/pricing/reprice";
 import { stampOrderItemTaxTreatments } from "@/lib/tax/server/orderItemTax";
+import { applyProportionalQuantities, readComponentRules } from "@/lib/quotes/bundles/proportionalQuantity";
 import type { BillingTreatmentValidation, BundleHierarchyStep, QuoteLineItemDraft } from "@/lib/quotes/types";
 import type {
   OrderLineItemCreationError,
@@ -155,6 +157,9 @@ export async function createOrderItems(
   const flatItems = flattenForestWithParentIndex(draftRoots);
   const dependencyGraph = flatItems.map(i => ({ index: i.index, product: i.draft.product.name, parentIndex: i.parentIndex, depth: i.path.length - 1 }));
   logStep("Dependency Graph", "success", { draftRootCount: draftRoots.length }, dependencyGraph, `${flatItems.length} line item(s) flattened; ${flatItems.filter(i => i.parentIndex === null).length} root (parent) line(s), ${flatItems.filter(i => i.parentIndex !== null).length} child line(s).`);
+  // Proportional bundle components follow the bundle's quantity (else Salesforce's price refresh fails on a fractional multiplier).
+  const proportional = applyProportionalQuantities(flatItems, await readComponentRules(client, flatItems.map(i => i.draft.relatedComponentId ?? "").filter(Boolean)));
+  if (proportional.length) logStep("Bundle Component Quantities", "success", null, proportional, `${proportional.length} component line(s) scaled to their bundle's quantity (Proportional): ${proportional.map(c => `${c.product} ${c.from} → ${c.to}`).join(", ")}.`);
   // §TEMP DIAGNOSTIC (remove once Antivirus-class Billing Frequency
   // failures are confirmed resolved): the EXACT request payload this server
   // call received, per line, before any server-side re-resolution — proves
@@ -351,6 +356,8 @@ export async function createOrderItems(
   const attributesByProduct = await resolveProductAttributesBatch(client, distinctProductIds);
   for (const item of flatItems) {
     const attrs = attributesByProduct.get(item.draft.productId) ?? [];
+    // Empty attributes take their default (incl. ones inherited from the product classification), so the line carries a value.
+    applyAttributeDefaults(item.draft.attributeValues, attrs);
     for (const attr of attrs) {
       if (attr.required && (item.draft.attributeValues[attr.attributeId] == null || item.draft.attributeValues[attr.attributeId] === "")) {
         return fail({
@@ -503,8 +510,50 @@ export async function createOrderItems(
     }
   }
 
+  // §Order Action: Revenue Cloud orgs can require OrderItem.OrderActionId at insert ("Required fields are missing:
+  // [OrderActionId]"). Every new line is linked to the order's "Add" Order Action — reused if it exists, created otherwise.
+  logStep("Resolve Order Action", "start", { orderId }, null, "Finding or creating the order's \"Add\" Order Action for the new order products.");
+  let orderAction: OrderActionResolution;
+  try {
+    orderAction = await resolveOrderActionForNewItems(client, orderId);
+  } catch (err) {
+    return fail({
+      currentStep: "Resolve Order Action",
+      validationRule: "each Order Product must be linked to the order's \"Add\" Order Action (OrderItem.OrderActionId)",
+      reason: err instanceof Error ? err.message : "Could not find or create the Order Action for this order.",
+      salesforceObject: "OrderAction", missingField: "OrderActionId", code: "ORDER_ACTION_UNAVAILABLE",
+    });
+  }
+  logStep("Resolve Order Action", "success", { orderId }, orderAction, orderAction.message);
+  const lineHeaderFields: Record<string, unknown> = orderAction.field && orderAction.orderActionId ? { [orderAction.field]: orderAction.orderActionId } : {};
+
+  // §Service Date: Revenue Cloud rejects subscription Order Products (Evergreen/Termed — incl. bundle components) without a
+  // start date ("Required fields are missing: [ServiceDate]"). Every new line starts on the Order's Start Date (EffectiveDate),
+  // the same default Salesforce's own order UI applies.
+  const serviceDate = await resolveLineServiceDate(client, orderId);
+  if (serviceDate.field && serviceDate.date) lineHeaderFields[serviceDate.field] = serviceDate.date;
+  logStep("Resolve Service Date", serviceDate.date ? "success" : "info", { orderId }, serviceDate, serviceDate.message);
+  const createdOrderActionIds = orderAction.created && orderAction.orderActionId ? [orderAction.orderActionId] : [];
+
+  // §Period Boundary: Salesforce rejects subscription Order Products without one — Evergreen ("Evergreen order products must
+  // have an Anniversary period boundary") and Termed ("Required fields are missing: [PeriodBoundary]"). Subscription lines
+  // (bundle components included) get "Anniversary", Salesforce's own default; one-time lines are left alone.
+  const periodBoundaryField = (await describeObjectCached(client, "OrderItem")).fields.find(x => x.name === "PeriodBoundary" && x.createable !== false)
+    ? "PeriodBoundary" : null;
+  const isSubscription = (item: FlatDraftItem) =>
+    /evergreen|term/i.test(item.draft.sellingModelType ?? sellingModels.get(item.draft.productId)?.chosen?.type ?? "");
+  const lineFields = (item: FlatDraftItem): Record<string, unknown> => ({
+    ...lineHeaderFields,
+    ...(periodBoundaryField && isSubscription(item) ? { [periodBoundaryField]: "Anniversary" } : {}),
+  });
+  const subscriptionLines = flatItems.filter(isSubscription).map(i => i.draft.product.name);
+  if (subscriptionLines.length) {
+    logStep("Resolve Period Boundary", periodBoundaryField ? "success" : "info", { subscriptionLines }, { field: periodBoundaryField },
+      periodBoundaryField ? `Subscription line(s) get Period Boundary "Anniversary": ${subscriptionLines.join(", ")}.` : "This org's OrderItem has no writable PeriodBoundary — subscription lines sent without one.");
+  }
+
   logStep("Create Parent Lines", "start", { rootCount: flatItems.filter(i => i.parentIndex === null).length }, null, "Creating order line items in dependency order (parents first, then children).");
-  const creation = await createInDependencyOrderedPasses(client, flatItems, orderId, oiSchema, s => steps.push(s));
+  const creation = await createInDependencyOrderedPasses(client, flatItems, orderId, oiSchema, s => steps.push(s), lineFields);
   if (!creation.success) {
     const failedItem = creation.failedIndex != null ? flatItems[creation.failedIndex] : null;
     const failedSellingModel = failedItem ? sellingModels.get(failedItem.draft.productId) ?? null : null;
@@ -513,13 +562,14 @@ export async function createOrderItems(
       validationRule: "Salesforce must accept the OrderItem create call",
       reason: creation.error ?? "Failed to create order line items.",
       salesforceObject: "OrderItem",
-      generatedPayload: creation.failedIndex != null ? builtPayloads[creation.failedIndex]?.payload : builtPayloads.map(b => b.payload),
+      generatedPayload: creation.failedIndex != null ? { ...lineFields(flatItems[creation.failedIndex]), ...builtPayloads[creation.failedIndex]?.payload } : builtPayloads.map(b => ({ ...lineFields(b.item), ...b.payload })),
       productId: failedItem?.draft.productId ?? null,
       productName: failedItem?.draft.product.name ?? null,
       sellingModel: failedSellingModel,
       billingFrequency: failedItem ? { draftValue: failedItem.draft.billingFrequency, source: failedItem.draft.billingFrequencySource } : null,
       code: "CREATE_FAILED",
-      rollbackRecords: [{ sobject: "OrderItem", ids: [...creation.idByIndex.values()] }],
+      // Order Products first, then the Order Action this run created (it can't be deleted while lines reference it).
+      rollbackRecords: [{ sobject: "OrderItem", ids: [...creation.idByIndex.values()] }, { sobject: "OrderAction", ids: createdOrderActionIds }],
     });
   }
   logStep("Create Parent Lines", "success", null, { createdCount: creation.idByIndex.size }, `Created ${creation.idByIndex.size} order line item(s) across dependency-ordered passes.`);
@@ -595,6 +645,8 @@ export async function createOrderItems(
           [oiAttrSchema.orderItemField.apiName]: oiId,
           [oiAttrSchema.attributeField.apiName]: attributeId,
           [oiAttrSchema.valueField.apiName]: value,
+          ...(oiAttrSchema.picklistValueField && picklistValueId(attributesByProduct.get(item.draft.productId) ?? [], attributeId, value)
+            ? { [oiAttrSchema.picklistValueField.apiName]: picklistValueId(attributesByProduct.get(item.draft.productId) ?? [], attributeId, value) } : {}),
         });
       }
     }

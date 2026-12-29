@@ -1,12 +1,15 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { AnimatePresence } from "framer-motion";
 import { Ic } from "@/components/data/dashboardShell";
+import BillingDocCards from "@/components/data/billing/BillingDocCards";
 import { tokens, inputStyle, PrimaryButton, GhostButton, PageShell, FooterBar, Spinner, ErrorPanel, CodeBlock } from "@/components/data/quotes/shared";
+import {
+  RecordFormShell, RecordFormHeader, RecordFormBody, RecordFormFooter, RecordAiPrompt, RecordNotice, JsonPreviewSection, RecordPrimaryButton,
+} from "@/components/forms/RecordForm";
 import ReferenceLookup from "@/components/data/shared/ReferenceLookup";
 import { BILLING_SEARCH_ENDPOINT } from "@/components/data/billing/BillingFieldInput";
-import { Panel, StatusPill, Modal, Row, LoadingRow, StatTile, useBillingData } from "@/components/data/billing/billingUi";
+import { Panel, StatusPill, Row, LoadingRow, StatTile, useBillingData } from "@/components/data/billing/billingUi";
 import { InvoicePicker, Field, Stepper } from "@/components/data/billing/BillingPaymentsWorkspace";
 import { useSalesforceSuccess, useNotify } from "@/components/notifications/SalesforceSuccessContext";
 import { quoteApiGet, quoteApiPost, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
@@ -15,10 +18,10 @@ import type { PaymentInvoice } from "@/lib/billing/server/payments";
 import { money } from "@/components/data/billing/creditMemoFormat";
 import type { CreditMemoDetail, CreditMemoModel, CreditMemoRow, CreditPreview } from "@/lib/billing/server/creditMemos";
 import { WarningsDisclosure } from "@/components/ui/Disclosure";
-import PromptGuide from "@/components/ai/PromptGuide";
 import { billingPromptGuides } from "@/lib/ai/promptGuides/billing";
+import { RecordPreviewScreen, RecordSuccessScreen } from "@/components/forms/RecordReview";
 
-export type CreditMemosView = { mode: "dashboard" } | { mode: "create"; invoiceId?: string | null } | { mode: "detail"; id: string };
+export type CreditMemosView = { mode: "dashboard" } | { mode: "history" } | { mode: "create"; invoiceId?: string | null } | { mode: "detail"; id: string };
 
 interface Nav {
   onNavigate: (view: CreditMemosView) => void;
@@ -65,7 +68,8 @@ function Capabilities({ isDark, model }: { isDark: boolean; model: CreditMemoMod
 
 /* ───────────────────────── Dashboard / history ───────────────────────── */
 
-function Dashboard({ isDark, nav }: { isDark: boolean; nav: Nav }) {
+/** Credit Memos dashboard ("cards": stats + Create / History cards) and Credit Memo History ("history": the full list). */
+function Dashboard({ isDark, nav, section }: { isDark: boolean; nav: Nav; section: "cards" | "history" }) {
   const t = tokens(isDark);
   const model = useBillingData<CreditMemoModel>("Discover credit memos", "/api/billing/credit-memos/model");
   const [search, setSearch] = useState("");
@@ -90,16 +94,16 @@ function Dashboard({ isDark, nav }: { isDark: boolean; nav: Nav }) {
   return (
     <PageShell footer={
       <FooterBar isDark={isDark}>
+        {section === "history" ? <GhostButton label="Back to Credit Memos" icon="arrow-left" isDark={isDark} onClick={() => nav.onNavigate({ mode: "dashboard" })} /> : <span />}
         <GhostButton label="Refresh" icon="refresh" isDark={isDark} onClick={() => { list.reload(); model.reload(); }} />
-        <PrimaryButton label="Create Credit Memo" icon="plus" isDark={isDark} disabled={!m} onClick={() => nav.onNavigate({ mode: "create" })} />
       </FooterBar>}>
       <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
         <div>
-          <div style={{ fontSize: 16, fontWeight: 800, color: t.heading, letterSpacing: "-0.02em" }}>Credit Memos</div>
-          <div style={{ fontSize: 11.5, color: t.dim }}>Salesforce CreditMemo records, their lines and applications to invoices — read live from the connected org.</div>
+          <div style={{ fontSize: 16, fontWeight: 800, color: t.heading, letterSpacing: "-0.02em" }}>{section === "history" ? "Credit Memo History" : "Credit Memos"}</div>
+          <div style={{ fontSize: 11.5, color: t.dim }}>{section === "history" ? "Every Salesforce credit memo with its invoice and applications — search, filter, sort and open one." : "Create credit memos against invoices and see every credit memo in the org — read live from Salesforce."}</div>
         </div>
         {model.error && <ErrorPanel isDark={isDark} error={model.error} />}
-        {data && (
+        {section === "cards" && data && (
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <StatTile isDark={isDark} label={filtered ? "Credit Memos (filtered)" : "Total Credit Memos"} value={String(data.totalSize)} />
             {data.statusValues.map(st => <StatTile key={st} isDark={isDark} label={st} value={String(data.stats.byStatus.find(s => s.status === st)?.count ?? 0)} color={statusColor(st)} />)}
@@ -108,9 +112,15 @@ function Dashboard({ isDark, nav }: { isDark: boolean; nav: Nav }) {
             <StatTile isDark={isDark} label="Remaining Balance" value={money(data.stats.balance, data.currency)} color={t.warn} />
           </div>
         )}
-        {m && !canCreate && <CreditUnavailable isDark={isDark} model={m} />}
-        {m && <Panel isDark={isDark} title="Org capabilities" icon="database"><Capabilities isDark={isDark} model={m} /></Panel>}
-        <Panel isDark={isDark} title="Credit Memo History" icon="list" right={list.loading ? <Spinner isDark={isDark} size={13} /> : null}>
+        {section === "cards" && m && !canCreate && <CreditUnavailable isDark={isDark} model={m} />}
+        {section === "cards" && (
+          <BillingDocCards isDark={isDark} onLaunch={id => nav.onNavigate(id === "create" ? { mode: "create" } : { mode: "history" })} cards={[
+            { id: "create", title: "Create Credit Memo", desc: "Credit an invoice (AI prompt or form): pick the invoice, allocate the credit across its lines, preview and create in Salesforce.", icon: "plus", accent: "#00D4FF", workflow: m ? "create" : undefined, badge: m && !canCreate ? "Not available" : undefined },
+            { id: "history", title: "Credit Memo History", desc: "Every credit memo in the org — search, filter by status, account or date, and open one to post, apply or void it.", icon: "list", accent: "#7C83FF", workflow: "history", badge: data ? String(data.totalSize) : undefined },
+          ]} />
+        )}
+        {section === "cards" && m && <Panel isDark={isDark} title="Org capabilities" icon="database"><Capabilities isDark={isDark} model={m} /></Panel>}
+        {section === "history" && <Panel isDark={isDark} title="Credit Memo History" icon="list" right={list.loading ? <Spinner isDark={isDark} size={13} /> : null}>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 8, marginBottom: 12 }}>
             <input value={search} onChange={e => { setSearch(e.target.value); setPage(1); }} placeholder="Search number, account or description…" style={{ ...inputStyle(t), fontSize: 12.5 }} />
             <select value={status} onChange={e => { setStatus(e.target.value); setPage(1); }} style={{ ...inputStyle(t), fontSize: 12.5 }}>
@@ -160,7 +170,7 @@ function Dashboard({ isDark, nav }: { isDark: boolean; nav: Nav }) {
               </div>
             </div>
           )}
-        </Panel>
+        </Panel>}
       </div>
     </PageShell>
   );
@@ -264,13 +274,22 @@ function CreateCreditMemo({ isDark, nav, initialInvoiceId }: { isDark: boolean; 
   if (result) {
     const cm = result.creditMemo;
     return (
-      <PageShell>
-        <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
-          <Stepper isDark={isDark} current={5} steps={CREATE_STEPS} />
-          <div style={{ borderRadius: 16, padding: 18, border: `1px solid ${cm ? "rgba(0,200,117,0.35)" : t.warn + "55"}`, background: cm ? "rgba(0,200,117,0.06)" : `${t.warn}0c` }}>
-            <div style={{ fontSize: 16, fontWeight: 800, color: t.heading }}>{cm ? `Credit Memo ${cm.creditMemo.number} created ✓` : "⏳ Salesforce is processing the credit memo"}</div>
-            <div style={{ fontSize: 12, color: t.dim }}>{result.message} {cm ? "Values below were re-read from Salesforce." : "Nothing is shown as created until Salesforce has created it."}</div>
-          </div>
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Credit Memo"
+        title={cm ? "Credit Memo Created" : "Credit Memo Submitted"}
+        recordId={cm?.creditMemo.id}
+        recordName={cm?.creditMemo.number ?? null}
+        salesforceUrl={cm?.creditMemo.salesforceUrl}
+        message={<>{result.message} {cm ? "Values below were re-read from Salesforce." : "Salesforce is processing the credit memo — nothing is shown as created until Salesforce has created it."}</>}
+        onReturn={() => nav.onNavigate({ mode: "dashboard" })}
+        returnLabel="Back to Credit Memos"
+        extraActions={<>
+          {!cm && <GhostButton label={busy === "status" ? "Checking…" : "Refresh Status"} icon="refresh" isDark={isDark} disabled={!!busy} onClick={refreshStatus} />}
+          {cm && <GhostButton label="View Credit Memo" icon="eye" isDark={isDark} onClick={() => nav.onNavigate({ mode: "detail", id: cm.creditMemo.id })} />}
+          <GhostButton label="View Invoice" icon="file-text" isDark={isDark} onClick={() => nav.onOpenInvoice(result.invoice.id)} />
+        </>}
+      >
           {error && <ErrorPanel isDark={isDark} error={error} />}
           <Panel isDark={isDark} title="Result (from Salesforce)" icon="file-text">
             <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
@@ -287,57 +306,102 @@ function CreateCreditMemo({ isDark, nav, initialInvoiceId }: { isDark: boolean; 
               <Row isDark={isDark} label="Credits Applied">{money(result.invoice.creditsApplied)}</Row>
             </div>
           </Panel>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            {!cm && <PrimaryButton label={busy === "status" ? "Checking…" : "Refresh Status"} icon="refresh" isDark={isDark} disabled={!!busy} onClick={refreshStatus} />}
-            {cm && <PrimaryButton label="View Credit Memo" icon="eye" isDark={isDark} onClick={() => nav.onNavigate({ mode: "detail", id: cm.creditMemo.id })} />}
-            <GhostButton label="View Invoice" icon="file-text" isDark={isDark} onClick={() => nav.onOpenInvoice(result.invoice.id)} />
-            <GhostButton label="Back to Credit Memos" icon="list" isDark={isDark} onClick={() => nav.onNavigate({ mode: "dashboard" })} />
-          </div>
-        </div>
-      </PageShell>
+      </RecordSuccessScreen>
     );
   }
 
   const pv = preview?.data;
+
+  /* ── Preview Record (Review Credit Memo) ── */
+  if (pv && preview) {
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Credit Memo"
+        recordName={`${money(pv.preview?.amount ?? amountNum)} credit → ${pv.invoice.number}`}
+        icon="file-text"
+        fields={pv.preview ? [
+          { label: "Invoice", value: pv.invoice.number },
+          { label: "Account", value: pv.invoice.account?.name ?? "—" },
+          { label: "Current Invoice Balance", value: money(pv.preview.balanceBefore) },
+          { label: "Credit Amount", value: money(pv.preview.amount) },
+          { label: "Allocation", value: pv.preview.allocation.map(a => `${a.label}: ${money(a.amount)}`).join(" · ") || "—", span: 2 },
+          { label: "Reason", value: pv.preview.description ?? "—" },
+          { label: "Tax Strategy / Effective", value: `${pv.preview.taxStrategy} · ${pv.preview.effectiveDate}` },
+          { label: "Expected Invoice Balance", value: <span style={{ color: "#00C875" }}>{money(pv.preview.expectedBalance)}</span> },
+          ...(pv.preview.statusAfter ? [{ label: "Expected status after creation", value: `${pv.preview.statusAfter} (Salesforce's credit API creates and posts the credit memo)` }] : []),
+        ] : [{ label: "Invoice", value: pv.invoice.number }]}
+        checks={[
+          ...pv.checks.filter(c => c.id !== "permission").map(c => ({ ok: c.status !== "failed", text: c.detail ?? c.id })),
+          ...(permissionBlocked ? [{ ok: false, icon: "lock", text: "Credit Memo creation is not available for your Salesforce user." }] : []),
+          { ok: true, icon: "info", text: "“Expected” values are projections. On confirm the server re-reads the invoice, its lines and your permissions; Salesforce then processes the credit, and the result shows Salesforce's actual values." },
+        ]}
+        checksTitle="PRE-SAVE CHECKS"
+        saving={busy === "confirm"}
+        createLabel="Confirm & Create Credit Memo"
+        disabled={!canConfirm && busy !== "confirm"}
+        error={error ? <><strong>{error.title}:</strong> {error.message}</> : undefined}
+        onBack={() => { setPreview(null); setError(null); }}
+        onCancel={() => nav.onNavigate({ mode: "dashboard" })}
+        onCreate={() => { void confirm(); }}
+      >
+        {permissionBlocked && m && <CreditUnavailable isDark={isDark} model={m} />}
+        {permissionBlocked && (
+          <div>
+            <button type="button" onClick={() => setShowTech(v => !v)} style={{ background: "none", border: "none", padding: 0, color: t.dim, fontSize: 11, cursor: "pointer", textDecoration: "underline" }}>{showTech ? "Hide technical details" : "Technical details"}</button>
+            {showTech && <div style={{ marginTop: 6 }}><CodeBlock open isDark={isDark} data={{ capability: m?.capabilities.find(c => c.id === "create") ?? null, permission: m?.permission ?? null, block: m?.block ?? null }} /></div>}
+          </div>
+        )}
+        {error && <ErrorPanel isDark={isDark} error={error} />}
+        <WarningsDisclosure isDark={isDark} warnings={pv.warnings} />
+      </RecordPreviewScreen>
+    );
+  }
+  const header = (
+    <RecordFormHeader
+      isDark={isDark}
+      icon="file-text"
+      title="Create Credit Memo"
+      subtitle={<>Uses Salesforce&apos;s credit API for invoices, which creates, posts and applies the credit memo to the invoice&apos;s lines. Nothing is written until you confirm.</>}
+      onCancel={() => nav.onNavigate({ mode: "dashboard" })}
+      steps={CREATE_STEPS.map((label, i) => ({ id: String(i), label }))}
+      activeStep={String(Math.min(step, CREATE_STEPS.length - 1))}
+      progress={{ filled: (invoice ? 1 : 0) + (amountOk ? 1 : 0) + (taxValue ? 1 : 0), total: 3 }}
+    />
+  );
   return (
-    <PageShell footer={
-      <FooterBar isDark={isDark}>
-        <GhostButton label="Cancel" icon="x" isDark={isDark} onClick={() => nav.onNavigate({ mode: "dashboard" })} />
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          {busy && <Spinner isDark={isDark} size={13} />}
-          <PrimaryButton label={busy === "review" ? "Validating…" : "Review Credit Memo"} icon="check-circle" isDark={isDark} disabled={!invoice || !m || !!busy || !amountOk || allocMismatch} onClick={review} />
-        </div>
-      </FooterBar>}>
-      <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
-        <div>
-          <div style={{ fontSize: 16, fontWeight: 800, color: t.heading }}>Create Credit Memo</div>
-          <div style={{ fontSize: 11.5, color: t.dim }}>Uses Salesforce&apos;s credit API for invoices, which creates, posts and applies the credit memo to the invoice&apos;s lines. Nothing is written until you confirm; the server re-reads the invoice, lines and your permissions first.</div>
-        </div>
+    <RecordFormShell header={header} footer={
+      <RecordFormFooter isDark={isDark} onCancel={() => nav.onNavigate({ mode: "dashboard" })} note={busy && busy !== "review" ? <Spinner isDark={isDark} size={13} /> : undefined}>
+        <RecordPrimaryButton isDark={isDark} label="Review Credit Memo" busyLabel="Validating…" busy={busy === "review"} icon="check-circle" disabled={!invoice || !m || !!busy || !amountOk || allocMismatch} onClick={review} />
+      </RecordFormFooter>}>
+      <RecordFormBody>
         <Stepper isDark={isDark} current={step} steps={CREATE_STEPS} />
         {m && !canCreate && <CreditUnavailable isDark={isDark} model={m} />}
         {model.error && <ErrorPanel isDark={isDark} error={model.error} />}
 
-        <div style={{ borderRadius: 16, padding: 16, border: `1px solid ${t.accent}45`, background: isDark ? "linear-gradient(135deg, rgba(0,212,255,0.08), rgba(30,144,255,0.04))" : "linear-gradient(135deg, rgba(0,152,204,0.07), rgba(9,104,211,0.03))" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, fontWeight: 800, color: t.heading }}>
-            <span style={{ color: t.accent, display: "inline-flex" }}><Ic n="sparkles" s={15} /></span> Describe the credit
-            <span style={{ fontSize: 10.5, fontWeight: 700, color: t.dim, border: `1px solid ${t.border}`, borderRadius: 999, padding: "1px 8px" }}>OPTIONAL</span>
-          </div>
-          <div style={{ fontSize: 12, color: t.dim, margin: "4px 0 10px" }}>The AI only fills this form — the invoice is resolved by its number and lines by their names in Salesforce. You review and confirm.</div>
-          <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
-            <textarea value={prompt} onChange={e => setPrompt(e.target.value)} rows={2} placeholder='e.g. "Credit the Keyboard line of DOC-000000001 by 5."' style={{ ...inputStyle(t), flex: "1 1 380px", resize: "vertical", fontSize: 13.5 }} />
-            <PrimaryButton label={busy === "ai" ? "Analyzing…" : "Analyze & Fill"} icon="sparkles" isDark={isDark} disabled={!prompt.trim() || !!busy} onClick={analyze} />
-          </div>
+        <RecordAiPrompt
+          isDark={isDark}
+          subject="credit"
+          prompt={prompt}
+          onPromptChange={setPrompt}
+          onGenerate={() => { if (!busy) void analyze(); }}
+          generating={busy === "ai"}
+          generateLabel="Analyze & Fill"
+          rows={2}
+          placeholder='e.g. "Credit the Keyboard line of DOC-000000001 by 5."'
+          guide={billingPromptGuides.creditMemo}
+          status={<span style={{ fontSize: 10.5, color: t.dim }}>The AI only fills this form — the invoice and lines are resolved in Salesforce. You review and confirm.</span>}
+        >
           {ai && (
-            <div style={{ marginTop: 10, fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
+            <div style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
               <span style={{ color: ai.invoice ? "#00C875" : t.error, fontWeight: 700 }}>{ai.invoice ? `✓ Invoice ${ai.invoice.number} found in Salesforce${ai.line ? ` · line ${ai.line.name}` : ""}` : `✗ ${ai.invoiceMessage}`}</span>
               <WarningsDisclosure isDark={isDark} warnings={ai.warnings} />
             </div>
           )}
-          <div style={{ marginTop: 10 }}><PromptGuide isDark={isDark} config={billingPromptGuides.creditMemo} onUseExample={setPrompt} /></div>
-        </div>
+        </RecordAiPrompt>
 
         {error && <ErrorPanel isDark={isDark} error={error} />}
-        {notice && <div style={{ fontSize: 12.5, color: t.warn, fontWeight: 600, padding: "8px 12px", borderRadius: 10, border: `1px solid ${t.warn}55`, background: `${t.warn}0c` }}>⚠ {notice}</div>}
+        {notice && <RecordNotice isDark={isDark} tone="warn">{notice}</RecordNotice>}
 
         <Panel isDark={isDark} title="1. Invoice" icon="file-text" right={invoice ? <GhostButton label="Change" icon="edit" isDark={isDark} onClick={() => choose(null)} /> : null}>
           {initialInvoiceId && prefill.loading && picked === undefined && <LoadingRow isDark={isDark} label="Loading the invoice from Salesforce…" />}
@@ -404,41 +468,15 @@ function CreateCreditMemo({ isDark, nav, initialInvoiceId }: { isDark: boolean; 
             </Panel>
           </>
         )}
-      </div>
 
-      <AnimatePresence>
-        {pv && preview && (
-          <Modal isDark={isDark} title="Credit Memo Preview" tone={pv.valid && !permissionBlocked ? "accent" : "warn"} actions={<>
-            <GhostButton label="Cancel" isDark={isDark} onClick={() => setPreview(null)} />
-            <span title={permissionBlocked ? "Credit Memo creation is not available for your Salesforce user" : !pv.valid ? "Fix the issues above first" : undefined} aria-disabled={!canConfirm} style={{ display: "inline-flex" }}>
-              <PrimaryButton label={busy === "confirm" ? "Creating…" : "Confirm & Create Credit Memo"} icon={permissionBlocked ? "lock" : "check"} isDark={isDark} disabled={!canConfirm} onClick={confirm} />
-            </span>
-          </>}>
-            {pv.preview && <>
-              <Row isDark={isDark} label="Invoice">{pv.invoice.number}</Row>
-              <Row isDark={isDark} label="Account">{pv.invoice.account?.name ?? "—"}</Row>
-              <Row isDark={isDark} label="Current Invoice Balance">{money(pv.preview.balanceBefore)}</Row>
-              <Row isDark={isDark} label="Credit Amount">{money(pv.preview.amount)}</Row>
-              <Row isDark={isDark} label="Allocation">{pv.preview.allocation.map(a => `${a.label}: ${money(a.amount)}`).join(" · ") || "—"}</Row>
-              <Row isDark={isDark} label="Reason">{pv.preview.description ?? "—"}</Row>
-              <Row isDark={isDark} label="Tax Strategy / Effective">{pv.preview.taxStrategy} · {pv.preview.effectiveDate}</Row>
-              <Row isDark={isDark} label="Expected Invoice Balance"><span style={{ color: "#00C875" }}>{money(pv.preview.expectedBalance)}</span></Row>
-              {pv.preview.statusAfter && <Row isDark={isDark} label="Expected status after creation">{pv.preview.statusAfter} (Salesforce&apos;s credit API creates and posts the credit memo)</Row>}
-            </>}
-            {permissionBlocked && m && <CreditUnavailable isDark={isDark} model={m} />}
-            {pv.checks.filter(c => c.status === "failed" && c.id !== "permission").map(c => <div key={c.id} style={{ color: t.error, fontWeight: 600 }}>✗ {c.detail}</div>)}
-            <WarningsDisclosure isDark={isDark} warnings={pv.warnings} />
-            {permissionBlocked && (
-              <div>
-                <button type="button" onClick={() => setShowTech(v => !v)} style={{ background: "none", border: "none", padding: 0, color: t.dim, fontSize: 11, cursor: "pointer", textDecoration: "underline" }}>{showTech ? "Hide technical details" : "Technical details"}</button>
-                {showTech && <div style={{ marginTop: 6 }}><CodeBlock open isDark={isDark} data={{ capability: m?.capabilities.find(c => c.id === "create") ?? null, permission: m?.permission ?? null, block: m?.block ?? null }} /></div>}
-              </div>
-            )}
-            <div style={{ fontSize: 11.5, color: t.dim }}>&ldquo;Expected&rdquo; values are projections. On confirm the server re-reads the invoice, its lines and your permissions; Salesforce then processes the credit, and the result shows Salesforce&apos;s actual values.</div>
-          </Modal>
-        )}
-      </AnimatePresence>
-    </PageShell>
+        {/* ── JSON Preview — the request Confirm & Create Credit Memo sends (hidden by default) ── */}
+        <JsonPreviewSection
+          isDark={isDark}
+          data={{ request: "POST /api/billing/credit-memos", body: { ...body(), invoiceToken: preview?.data.invoice.token ?? "(set by Review Credit Memo)", idempotencyKey: preview?.key ?? "(set by Review Credit Memo)" } }}
+          description={<>Review Credit Memo first sends the same fields to <code>POST /api/billing/credit-memos/validate</code>; the invoice token and request key come from that review.</>}
+        />
+      </RecordFormBody>
+    </RecordFormShell>
   );
 }
 
@@ -552,5 +590,6 @@ function Detail({ isDark, nav, id }: { isDark: boolean; nav: Nav; id: string }) 
 export default function BillingCreditMemosWorkspace({ isDark, view, ...nav }: { isDark: boolean; view: CreditMemosView } & Nav) {
   if (view.mode === "create") return <CreateCreditMemo isDark={isDark} nav={nav} initialInvoiceId={view.invoiceId} />;
   if (view.mode === "detail") return <Detail isDark={isDark} nav={nav} id={view.id} />;
-  return <Dashboard isDark={isDark} nav={nav} />;
+  if (view.mode === "history") return <Dashboard isDark={isDark} nav={nav} section="history" />;
+  return <Dashboard isDark={isDark} nav={nav} section="cards" />;
 }

@@ -6,23 +6,10 @@ import { ObjectWorkspace, type DashboardObject, type StatDef, type ActionDef, ty
 import { Spinner, ErrorPanel, GhostButton, tokens, type ErrorPanelData } from "@/components/data/pricing-rules/shared";
 import { formatRelativeTime } from "@/lib/dashboard/relativeTime";
 import { pickBestEffortStatus, activityColorFor, type StatusCount } from "@/lib/dashboard/statusStats";
-import { PRICING_TYPE_LABELS, type PricingType } from "@/lib/pricing-rules/types";
+import { PROCEDURE_BUILDERS } from "./procedureBuilders";
 import type { PricingRuleStatsResponse } from "@/app/api/pricing-rules/stats/route";
 
 type ModuleTarget = { mode: "history" | "create" };
-
-const PRICING_TYPE_ICONS: Record<PricingType, string> = {
-  "tier-based": "layers",
-  "volume-based": "package",
-  "attribute-based": "sliders",
-  "bundle-based": "cube",
-};
-const PRICING_TYPE_DESCRIPTIONS: Record<PricingType, string> = {
-  "tier-based": "Slab quantity bands — each unit priced at its own tier's rate.",
-  "volume-based": "Quantity discount bands — every unit gets the rate of the band the total falls in.",
-  "attribute-based": "Price adjustments driven by product attribute values.",
-  "bundle-based": "Component-level pricing for bundle configurations.",
-};
 
 /**
  * "Pricing Rules" tile landing page — rebuilt on the same `ObjectWorkspace`
@@ -78,19 +65,12 @@ export default function PricingRulesDashboard({ isDark, onNavigate }: { isDark: 
       { label: "New (7d)", value: data.createdLast7d !== null ? String(data.createdLast7d) : "—" },
     ];
 
-    const typeActions: ActionDef[] = (Object.keys(PRICING_TYPE_LABELS) as PricingType[]).map(pt => ({
-      id: `create-${pt}`,
-      title: `${PRICING_TYPE_LABELS[pt]} Rule`,
-      desc: PRICING_TYPE_DESCRIPTIONS[pt],
-      icon: PRICING_TYPE_ICONS[pt],
-      accent,
-      badge: "AI-Guided",
-      workflow: `create-type:${pt}`,
-    }));
+    // The app's procedure builders (same list as the Create Pricing Rule chooser).
+    const builderActions: ActionDef[] = PROCEDURE_BUILDERS.map(b => ({ id: b.id, title: b.title, desc: b.desc, icon: b.icon, accent, ...(b.badge ? { badge: b.badge } : {}), workflow: `builder:${b.route}` }));
 
     const actions: ActionDef[] = [
-      { id: "create-rule", title: "Create Pricing Rule", desc: "Choose a pricing type and build a new procedure.", icon: "plus", accent, badge: "AI", workflow: "create" },
-      ...typeActions,
+      { id: "create-rule", title: "Create Pricing Rule", desc: "Pick one of the app's pricing procedure builders (attribute, tier, volume, bundle, formula, or the unified generator).", icon: "plus", accent, badge: "AI", workflow: "create" },
+      ...builderActions,
       { id: "rule-history", title: "Rule History", desc: "Browse deployed Pricing Procedures.", icon: "list", accent: accentBlue, workflow: "history" },
     ];
 
@@ -118,10 +98,7 @@ export default function PricingRulesDashboard({ isDark, onNavigate }: { isDark: 
   const handleLaunch = (workflow: string) => {
     if (workflow === "create") { onNavigate({ mode: "create" }); return; }
     if (workflow === "history") { onNavigate({ mode: "history" }); return; }
-    if (workflow.startsWith("create-type:")) {
-      const pt = workflow.slice("create-type:".length) as PricingType;
-      router.push(`/pricing-rules/create/${pt}`);
-    }
+    if (workflow.startsWith("builder:")) router.push(workflow.slice("builder:".length));
   };
 
   if (loading) {

@@ -4,6 +4,7 @@ import { resolveContractFieldSchema } from "@/lib/contracts/metadata/contractFie
 import { checkContractMutability } from "@/lib/contracts/metadata/contractStatus";
 import { resolveReferenceByName } from "@/lib/quotes/quote/reference";
 import { verifyContactById } from "@/lib/contracts/contract/contact";
+import { verifyQuoteById } from "@/lib/contracts/contract/quote";
 import { buildContractUpdatePayload } from "@/lib/contracts/contract/payload";
 import { resolveRecordDisplay } from "@/lib/salesforce/recordReferences";
 import type { ContractDetail, ContractFormData } from "@/lib/contracts/types";
@@ -73,11 +74,13 @@ export async function PATCH(req: NextRequest, { params }: Params) {
       patch.companySignedByName?.trim() ? resolveReferenceByName(client, "User", patch.companySignedByName) : Promise.resolve(null),
     ]);
     const customerSignedBy = patch.customerSignedById?.trim() ? await verifyContactById(client, patch.customerSignedById) : null;
+    const sourceQuote = patch.sourceQuoteId?.trim() ? await verifyQuoteById(client, patch.sourceQuoteId.trim()) : null;
 
     const payload = buildContractUpdatePayload(schema, patch, {
       accountId: account?.id ?? null,
       companySignedById: companySignedBy?.id ?? null,
       customerSignedById: customerSignedBy?.id ?? null,
+      sourceQuoteId: sourceQuote?.id ?? null,
     });
 
     if (Object.keys(payload).length === 0) {

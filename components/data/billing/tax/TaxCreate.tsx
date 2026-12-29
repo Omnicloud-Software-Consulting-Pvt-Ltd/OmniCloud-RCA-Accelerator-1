@@ -1,8 +1,10 @@
 "use client";
 
-import { useState } from "react";
-import { tokens, inputStyle, PrimaryButton, GhostButton, ErrorPanel, Tabs, Field } from "@/components/data/quotes/shared";
-import { Panel, Modal, LoadingRow, useBillingData } from "@/components/data/billing/billingUi";
+import { useMemo, useState } from "react";
+import { tokens, PrimaryButton, GhostButton, ErrorPanel, Field } from "@/components/data/quotes/shared";
+import { LoadingRow, useBillingData } from "@/components/data/billing/billingUi";
+import { RecordPreviewScreen, RecordSuccessScreen } from "@/components/forms/RecordReview";
+import { RecordAiPrompt, RecordFormHeader, RecordFormFooter, RecordSection, RecordToggle, RecordGhostButton, RecordPrimaryButton, JsonPreviewSection, recordFormColors, recordInputStyle } from "@/components/forms/RecordForm";
 import { useSalesforceSuccess } from "@/components/notifications/SalesforceSuccessContext";
 import { quoteApiGet, quoteApiPost, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
 import { toBillingErrorPanel } from "@/lib/billing/client";
@@ -19,7 +21,6 @@ import { OrderRemediation } from "@/components/data/taxes/RemediationPanel";
 import type { InterpretationInfo } from "@/lib/tax/server/calculationAi";
 import type { TaxQueryAnswer } from "@/lib/tax/server/taxQuery";
 import { Disclosure, DISCLOSURE_LABELS, WarningsDisclosure } from "@/components/ui/Disclosure";
-import PromptGuide from "@/components/ai/PromptGuide";
 import { taxConfigPromptGuides } from "@/lib/ai/promptGuides/taxConfig";
 
 /** What the Create flow needs from the workspace: open a calculation run, and whether Salesforce can calculate tax right now. */
@@ -36,7 +37,6 @@ type AssistantInterpretation = { success: false; requiresInput: boolean; message
 /* ───────────────────────────── Shared preview → create flow ───────────────────────────── */
 
 function ConfigFlow({ isDark, spec, plan, setPlan, onDone, nav, transaction }: { isDark: boolean; spec: TaxConfigSpec; plan: TaxPlan; setPlan: (p: TaxPlan) => void; onDone: () => void; nav: CreateNav; transaction?: TestTransaction | null }) {
-  const t = tokens(isDark);
   const notify = useSalesforceSuccess();
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -46,47 +46,99 @@ function ConfigFlow({ isDark, spec, plan, setPlan, onDone, nav, transaction }: {
     setBusy(true); setError(null);
     try {
       const r = await quoteApiPost<TaxExecutionReport>("Create tax configuration", "/api/billing/tax/configure", { spec, token: plan.token, confirm: true });
-      setReport(r); setPlan(r.plan);
+      setReport(r); setPlan(r.plan); setConfirm(false);
       const made = r.steps.filter(s => s.status === "created" && s.recordId);
       if (made.length) notify({ title: "Tax Configuration Created", message: r.message, records: made.map(s => ({ objectApiName: s.object, recordId: s.recordId!, recordName: s.label, salesforceUrl: "" })) });
       onDone();
     } catch (err) { setError(toBillingErrorPanel(err, "The tax configuration wasn't created")); }
-    finally { setBusy(false); setConfirm(false); }
+    finally { setBusy(false); }
   }
   const writes = plan.steps.filter(s => s.action === "create" || s.action === "update");
+  const names = (action: string) => plan.steps.filter(s => s.action === action).map(s => s.label).join(", ");
+  const r = plan.resolved;
+
+  /* ── Record Created (verified configuration) ── */
+  if (report && report.failure === null) {
+    const policyStep = report.steps.find(s => /TaxPolicy$/.test(s.object) && s.recordId);
+    const made = report.steps.filter(s => s.status === "created" || s.status === "updated");
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Tax Configuration"
+        title={report.outcome === "NOTHING TO CREATE" ? "Tax Configuration Verified" : report.outcome === "UPDATED" ? "Tax Configuration Updated" : "Tax Configuration Created"}
+        recordId={policyStep?.recordId ?? report.plan.resolved.policy.id}
+        recordName={report.plan.resolved.policy.name}
+        message={<>{report.message} {made.length ? `${made.length} record${made.length === 1 ? "" : "s"} written.` : ""}</>}
+        onReturn={() => setReport(null)}
+        returnLabel="Back to Configuration"
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <ExecutionResult isDark={isDark} report={report} />
+          {report.verification?.passed && (() => {
+            // Configuration is verified — now prove CALCULATION: a real Salesforce transaction for one of the configured products.
+            const products = [...new Map([...report.plan.resolved.products, ...report.plan.resolved.items.map(i => ({ ...i.product, currentPolicy: null }))].map(x => [x.id, { id: x.id, name: x.name, code: x.code }])).values()];
+            return products.length
+              ? <StartRunForm isDark={isDark} title="Calculate the tax on a real sale" products={products} blockedReason={nav.calculationBlocked} onStarted={nav.onOpenRun}
+                  defaults={{ productName: transaction?.productName ?? null, accountName: transaction?.accountName ?? null, quantity: transaction?.quantity ?? null, unitPrice: transaction?.unitPrice ?? null }} />
+              : <Notice isDark={isDark} tone="info">No product is mapped to this configuration yet — map one to calculate tax on a real sale.</Notice>;
+          })()}
+        </div>
+      </RecordSuccessScreen>
+    );
+  }
+
+  /* ── Preview Record ── */
+  if (confirm) {
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Tax Configuration"
+        recordName={r.policy.name}
+        icon="shield"
+        fields={[
+          { label: "Org", value: `${plan.connection.orgName ?? "—"} (${plan.connection.orgId ?? "—"})` },
+          { label: "User", value: plan.connection.username ?? "—" },
+          { label: "Tax Engine", value: r.engine ? `${r.engine.name}${r.engine.type ? ` · ${r.engine.type}` : ""}` : "—" },
+          { label: "Tax Policy", value: `${r.policy.name} · ${r.policy.selection} selection` },
+          { label: "Legal Entity", value: r.legalEntity?.name ?? "—" },
+          { label: "Country", value: r.country ? `${r.country.name} (${r.country.iso})` : "—" },
+          { label: "Treatments", value: r.treatments.map(x => `${x.name}${x.taxCode ? ` · ${x.taxCode}` : ""}${x.rate !== null ? ` · ${x.rate}%` : ""}${x.isDefault ? " (default)" : ""}`).join("; ") || "—", span: 2 },
+          ...(r.items.length ? [{ label: "Treatment Items", value: r.items.map(i => `${i.product.name} → ${i.taxCode ?? "—"}`).join("; "), span: 2 as const }] : []),
+          ...(r.products.length ? [{ label: "Products", value: r.products.map(p => p.name).join(", "), span: 2 as const }] : []),
+          { label: "Create", value: names("create") || "nothing", span: 2 },
+          ...(plan.steps.some(s => s.action === "update") ? [{ label: "Update", value: names("update"), span: 2 as const }] : []),
+          { label: "Reuse", value: names("reuse") || "nothing", span: 2 },
+        ]}
+        checks={[
+          { ok: plan.ok, text: plan.ok ? "Every item resolved in Salesforce — nothing is blocked." : "Resolve the blocked items first — nothing is created while any item is blocked." },
+          ...plan.issues.filter(i => i.severity === "warning").map(w => ({ ok: false, text: w.message })),
+          { ok: true, icon: "info", text: "Each step is all-or-nothing in Salesforce; every record is re-read and verified afterwards." },
+        ]}
+        checksTitle="PRE-SAVE CHECKS"
+        saving={busy}
+        savingLabel={writes.length ? "Creating in Salesforce…" : "Verifying…"}
+        createLabel={writes.length ? "Create Record" : "Verify Configuration"}
+        disabled={!plan.ok}
+        error={error ? <><strong>{error.title}:</strong> {error.message}</> : undefined}
+        onBack={() => { if (!busy) { setConfirm(false); setError(null); } }}
+        onCreate={() => { void create(); }}
+      >
+        <PlanPreview isDark={isDark} plan={plan} />
+        {busy && <LoadingRow isDark={isDark} label="Creating in dependency order and verifying in Salesforce…" />}
+        {error && <ErrorPanel isDark={isDark} error={error} />}
+      </RecordPreviewScreen>
+    );
+  }
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <PlanPreview isDark={isDark} plan={plan} />
       <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-        <PrimaryButton label={busy ? "Creating in Salesforce…" : writes.length ? "Create in Salesforce" : "Verify (nothing to create)"} icon="upload-cloud" isDark={isDark} disabled={!plan.ok || busy} onClick={() => setConfirm(true)} />
+        <PrimaryButton label={writes.length ? "Create in Salesforce" : "Verify (nothing to create)"} icon="upload-cloud" isDark={isDark} disabled={!plan.ok || busy} onClick={() => { setError(null); setConfirm(true); }} />
         {!plan.ok && <span style={{ fontSize: 12, color: "#E2445C" }}>Resolve the blocked items above first — nothing is created while any item is blocked.</span>}
       </div>
-      {busy && <LoadingRow isDark={isDark} label="Creating in dependency order and verifying in Salesforce…" />}
       {error && <ErrorPanel isDark={isDark} error={error} />}
       {report && <ExecutionResult isDark={isDark} report={report} />}
-      {report && report.failure === null && report.verification?.passed && (() => {
-        // Configuration is verified — now prove CALCULATION: a real Salesforce transaction for one of the configured products.
-        const products = [...new Map([...report.plan.resolved.products, ...report.plan.resolved.items.map(i => ({ ...i.product, currentPolicy: null }))].map(x => [x.id, { id: x.id, name: x.name, code: x.code }])).values()];
-        return products.length
-          ? <StartRunForm isDark={isDark} title="Calculate the tax on a real sale" products={products} blockedReason={nav.calculationBlocked} onStarted={nav.onOpenRun}
-              defaults={{ productName: transaction?.productName ?? null, accountName: transaction?.accountName ?? null, quantity: transaction?.quantity ?? null, unitPrice: transaction?.unitPrice ?? null }} />
-          : <Notice isDark={isDark} tone="info">No product is mapped to this configuration yet — map one to calculate tax on a real sale.</Notice>;
-      })()}
-      {confirm && (
-        <Modal isDark={isDark} title={writes.length ? "Create this tax configuration in Salesforce?" : "Verify the existing configuration?"} tone="accent" actions={<>
-          <GhostButton label="Back" isDark={isDark} onClick={() => setConfirm(false)} />
-          <PrimaryButton label={busy ? "Working…" : "Confirm"} icon="check" isDark={isDark} disabled={busy} onClick={() => void create()} />
-        </>}>
-          <div style={{ fontSize: 12.5, color: t.body, display: "grid", gap: 6 }}>
-            <div>Org: <b>{plan.connection.orgName}</b> ({plan.connection.orgId}) · user <b>{plan.connection.username}</b>.</div>
-            <div><b>Create:</b> {plan.steps.filter(s => s.action === "create").map(s => s.label).join(", ") || "nothing"}.</div>
-            {plan.steps.some(s => s.action === "update") && <div><b>Update:</b> {plan.steps.filter(s => s.action === "update").map(s => s.label).join(", ")}.</div>}
-            <div><b>Reuse:</b> {plan.steps.filter(s => s.action === "reuse").map(s => s.label).join(", ") || "nothing"}.</div>
-            {plan.issues.filter(i => i.severity === "warning").map(w => <div key={w.message} style={{ color: "#F5A623" }}>⚠ {w.message}</div>)}
-            <div style={{ color: t.dim }}>Each step is all-or-nothing in Salesforce; every record is re-read and verified afterwards.</div>
-          </div>
-        </Modal>
-      )}
     </div>
   );
 }
@@ -166,25 +218,27 @@ export function AiPrompt({ isDark, onEdit, onDone, nav, assistant = false, varia
   const s = result?.spec;
   const calc = variant === "calculation";
   const examples = calc ? CALC_EXAMPLES : assistant ? ASSISTANT_EXAMPLES : EXAMPLES.map(x => ({ label: x.length > 46 ? `${x.slice(0, 44)}…` : x, prompt: x }));
+  const jsonPreview = useMemo(() => ({
+    request: assistant ? "POST /api/taxes/assistant/interpret" : "POST /api/billing/tax/interpret",
+    body: { prompt },
+    ...(result ? { onConfirm: { request: "POST /api/billing/tax/configure", body: { spec: result.spec, token: result.plan.token, confirm: true } } } : {}),
+  }), [assistant, prompt, result]);
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <Panel isDark={isDark} title={calc ? "Ask about tax — calculate, verify or explain (natural language)" : assistant ? "Describe the tax configuration or change" : "Describe the tax configuration"} icon="sparkles">
-        <textarea value={prompt} onChange={e => setPrompt(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && prompt.trim()) void interpret(); }} rows={3}
-          placeholder={`e.g. "${examples[0].prompt}"`} style={{ ...inputStyle(t), resize: "vertical", fontSize: 13.5, lineHeight: 1.5 }} />
-        <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap", alignItems: "center" }}>
-          <PrimaryButton label={busy ? "Interpreting…" : calc ? "Interpret & plan" : "Generate Preview"} icon="sparkles" isDark={isDark} disabled={!prompt.trim() || busy} onClick={() => void interpret()} />
-          {!assistant && examples.map(x => <GhostButton key={x.prompt} label={x.label} isDark={isDark} onClick={() => setPrompt(x.prompt)} />)}
+      <RecordAiPrompt isDark={isDark} subject={calc ? "tax question (calculate, verify or explain)" : assistant ? "tax configuration or change" : "tax configuration"}
+        prompt={prompt} onPromptChange={setPrompt} onGenerate={() => void interpret()} generating={busy}
+        generateLabel={calc ? "Interpret & plan" : "Generate Preview"} placeholder={`e.g. "${examples[0].prompt}"`}
+        guide={taxConfigPromptGuides[calc ? "taxCalculation" : assistant ? "taxAssistant" : "taxConfigure"]}>
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <span className="text-[10.5px] mr-1" style={{ color: t.dim }}>Examples:</span>
+          {examples.map(x => <RecordGhostButton key={x.label + x.prompt} isDark={isDark} small label={x.label} onClick={() => setPrompt(x.prompt)} />)}
         </div>
-        {assistant && (
-          <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <span style={{ fontSize: 11.5, color: t.dim, marginRight: 2 }}>Examples:</span>
-            {examples.map(x => <GhostButton key={x.label} label={x.label} isDark={isDark} onClick={() => setPrompt(x.prompt)} />)}
-          </div>
-        )}
-        {calc && <div style={{ fontSize: 11.5, color: t.dim, marginTop: 6 }}>The AI (when configured) only extracts what you wrote — product, order, invoice, customer, jurisdiction, code, rate. Every record is resolved in Salesforce, every write is shown and approved on its own, and the tax shown as the result is only ever Salesforce&apos;s InvoiceLineTax.</div>}
-        <div style={{ fontSize: 11.5, color: t.dim, marginTop: 6, display: calc ? "none" : undefined }}>{assistant && "Create, update, assign, activate / deactivate, end-date, replace, delete or show tax records — or describe a whole new configuration. "}The AI only extracts intent (names, taxability, rates, codes, products). Every record, field and picklist value is resolved in Salesforce, and nothing is created until you confirm the preview.</div>
-        <div style={{ marginTop: 10 }}><PromptGuide isDark={isDark} config={taxConfigPromptGuides[calc ? "taxCalculation" : assistant ? "taxAssistant" : "taxConfigure"]} onUseExample={setPrompt} /></div>
-      </Panel>
+        <p className="text-[10.5px] leading-relaxed" style={{ color: t.dim, margin: 0 }}>
+          {calc
+            ? <>The AI (when configured) only extracts what you wrote — product, order, invoice, customer, jurisdiction, code, rate. Every record is resolved in Salesforce, every write is shown and approved on its own, and the tax shown as the result is only ever Salesforce&apos;s InvoiceLineTax.</>
+            : <>{assistant && "Create, update, assign, activate / deactivate, end-date, replace, delete or show tax records — or describe a whole new configuration. "}The AI only extracts intent (names, taxability, rates, codes, products). Every record, field and picklist value is resolved in Salesforce, and nothing is created until you confirm the preview.</>}
+        </p>
+      </RecordAiPrompt>
       {busy && <LoadingRow isDark={isDark} label="Interpreting with AI and resolving in Salesforce…" />}
       {error && <ErrorPanel isDark={isDark} error={error} />}
       {message && <Notice isDark={isDark} tone="warn">{message}</Notice>}
@@ -233,6 +287,7 @@ export function AiPrompt({ isDark, onEdit, onDone, nav, assistant = false, varia
           <ConfigFlow isDark={isDark} spec={s} plan={result.plan} setPlan={p => setResult(r => (r ? { ...r, plan: p } : r))} onDone={onDone} nav={nav} transaction={result.transaction} />
         </>
       )}
+      <JsonPreviewSection isDark={isDark} data={jsonPreview} description="The interpret request this prompt sends, and — once a configuration is previewed — the create request sent after you confirm." />
     </div>
   );
 }
@@ -299,7 +354,7 @@ function ProductPicker({ isDark, onPick, label = "Add product" }: { isDark: bool
   return (
     <div style={{ display: "grid", gap: 6 }}>
       <div style={{ display: "flex", gap: 6 }}>
-        <input value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void search(); } }} placeholder="Search Salesforce products by name or code" style={{ ...inputStyle(t), padding: "7px 10px" }} />
+        <input value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void search(); } }} placeholder="Search Salesforce products by name or code" style={recordInputStyle(isDark)} />
         <GhostButton label={busy ? "Searching…" : label} icon="search" isDark={isDark} disabled={busy} onClick={() => void search()} />
       </div>
       {hits && (
@@ -320,7 +375,7 @@ function ProductPicker({ isDark, onPick, label = "Add product" }: { isDark: bool
 function LegalEntitySelect({ isDark, entities, value, onChange, allowDefault }: { isDark: boolean; entities: TaxDashboard["legalEntities"]; value: string; onChange: (v: string) => void; allowDefault: string }) {
   const t = tokens(isDark);
   return (
-    <select value={value} onChange={e => onChange(e.target.value)} style={{ ...inputStyle(t), padding: "7px 10px" }}>
+    <select value={value} onChange={e => onChange(e.target.value)} style={recordInputStyle(isDark)}>
       <option value="">{allowDefault}</option>
       {entities.map(l => <option key={l.id} value={l.id} disabled={!!l.status && l.status !== "Active"}>{l.name}{l.status && l.status !== "Active" ? ` (${l.status})` : ""}</option>)}
     </select>
@@ -339,11 +394,16 @@ function Manual({ isDark, initial, conn, onDone, nav }: { isDark: boolean; initi
   const set = (patch: Partial<ManualForm>) => { setF(x => ({ ...x, ...patch })); setPlan(null); };
   const setT = (k: string, patch: Partial<TreatmentForm>) => set({ treatments: f.treatments.map(x => (x.key === k ? { ...x, ...patch } : patch.isDefault ? { ...x, isDefault: false } : x)) });
   const setI = (k: string, patch: Partial<ItemForm>) => set({ items: f.items.map(x => (x.key === k ? { ...x, ...patch } : x)) });
+  const jsonPreview = useMemo(() => ({
+    request: "POST /api/billing/tax/plan",
+    body: { spec: formToSpec(f) },
+    ...(plan && planSpec ? { onConfirm: { request: "POST /api/billing/tax/configure", body: { spec: planSpec, token: plan.token, confirm: true } } } : {}),
+  }), [f, plan, planSpec]);
   if (!meta.data || !dash.data) return (meta.error || dash.error) ? <ErrorPanel isDark={isDark} error={(meta.error ?? dash.error)!} /> : <LoadingRow isDark={isDark} label="Reading the org's tax metadata…" />;
   const m = meta.data, d = dash.data;
   const pick = (obj: string, field: string) => { const o = m.objects[obj]; return o?.exists ? (o.fields[field]?.picklist ?? []) : []; };
   const has = (obj: string, field: string) => { const o = m.objects[obj]; return !!(o?.exists && o.fields[field]); };
-  const input = { ...inputStyle(t), padding: "7px 10px" };
+  const input = recordInputStyle(isDark);
   const codes = [...new Set(d.rates.map(r => r.taxCode).filter((c): c is string => !!c))];
   async function preview() {
     setBusy(true); setError(null);
@@ -351,16 +411,13 @@ function Manual({ isDark, initial, conn, onDone, nav }: { isDark: boolean; initi
     try { setPlan(await quoteApiPost<TaxPlan>("Preview tax configuration", "/api/billing/tax/plan", { spec })); setPlanSpec(spec); }
     catch (err) { setError(toBillingErrorPanel(err, "Preview failed")); } finally { setBusy(false); }
   }
-  const grid = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10 } as const;
+  const grid = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 16 } as const;
   const leSelect = (value: string, onChange: (v: string) => void, allowDefault: string) => <LegalEntitySelect isDark={isDark} entities={d.legalEntities} value={value} onChange={onChange} allowDefault={allowDefault} />;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {m.problems.map(p => <Notice key={p} isDark={isDark} tone="error">{p}</Notice>)}
-      <Panel isDark={isDark} title="1 · Tax Engine" icon="cpu">
-        <div style={{ display: "flex", gap: 14, marginBottom: 8, fontSize: 12.5, color: t.body }}>
-          <label><input type="radio" checked={f.engineMode === "existing"} onChange={() => set({ engineMode: "existing" })} /> Use an existing engine</label>
-          <label><input type="radio" checked={f.engineMode === "new"} onChange={() => set({ engineMode: "new" })} /> New engine (reused automatically if an equivalent active one exists)</label>
-        </div>
+      <RecordSection isDark={isDark} label="Tax Engine" icon="cpu" index={0} columns={0} description="Use an existing engine, or a new one (reused automatically if an equivalent active one exists).">
+        <div style={{ marginBottom: 14 }}><RecordToggle isDark={isDark} value={f.engineMode} onChange={v => set({ engineMode: v })} options={[{ label: "Use an existing engine", value: "existing" as const }, { label: "New engine", value: "new" as const }]} /></div>
         {f.engineMode === "existing" ? (
           <select value={f.engineId} onChange={e => set({ engineId: e.target.value })} style={input}>
             <option value="">— choose —</option>
@@ -380,12 +437,9 @@ function Manual({ isDark, initial, conn, onDone, nav }: { isDark: boolean; initi
             {has("TaxEngine", "TaxEngineCountry") && <Field label="Country" isDark={isDark}><input value={f.engine.country} onChange={e => set({ engine: { ...f.engine, country: e.target.value } })} style={input} /></Field>}
           </div>
         )}
-      </Panel>
-      <Panel isDark={isDark} title="2 · Tax Policy" icon="shield">
-        <div style={{ display: "flex", gap: 14, marginBottom: 8, fontSize: 12.5, color: t.body }}>
-          <label><input type="radio" checked={f.policyMode === "existing"} onChange={() => set({ policyMode: "existing" })} /> Add to an existing policy</label>
-          <label><input type="radio" checked={f.policyMode === "new"} onChange={() => set({ policyMode: "new" })} /> New policy</label>
-        </div>
+      </RecordSection>
+      <RecordSection isDark={isDark} label="Tax Policy" icon="shield" index={1} columns={0}>
+        <div style={{ marginBottom: 14 }}><RecordToggle isDark={isDark} value={f.policyMode} onChange={v => set({ policyMode: v })} options={[{ label: "Add to an existing policy", value: "existing" as const }, { label: "New policy", value: "new" as const }]} /></div>
         {f.policyMode === "existing" ? (
           <select value={f.policyId} onChange={e => set({ policyId: e.target.value })} style={input}>
             <option value="">— choose —</option>
@@ -400,8 +454,8 @@ function Manual({ isDark, initial, conn, onDone, nav }: { isDark: boolean; initi
             <Field label="Description" isDark={isDark}><input value={f.policy.description} onChange={e => set({ policy: { ...f.policy, description: e.target.value } })} style={input} /></Field>
           </div>
         )}
-      </Panel>
-      <Panel isDark={isDark} title="3 · Tax Treatments" icon="layers" right={<GhostButton label="Add treatment" icon="plus" isDark={isDark} onClick={() => set({ treatments: [...f.treatments, blankTreatment()] })} />}>
+      </RecordSection>
+      <RecordSection isDark={isDark} label="Tax Treatments" icon="layers" index={2} columns={0} right={<RecordGhostButton isDark={isDark} small label="Add treatment" icon="plus" onClick={() => set({ treatments: [...f.treatments, blankTreatment()] })} />}>
         <datalist id="tax-codes">{codes.map(c => <option key={c} value={c} />)}</datalist>
         <div style={{ display: "grid", gap: 10 }}>
           {f.treatments.map((x, n) => (
@@ -422,8 +476,8 @@ function Manual({ isDark, initial, conn, onDone, nav }: { isDark: boolean; initi
             </div>
           ))}
         </div>
-      </Panel>
-      <Panel isDark={isDark} title="4 · Tax Treatment Items" icon="list">
+      </RecordSection>
+      <RecordSection isDark={isDark} label="Tax Treatment Items" icon="list" index={3} columns={0}>
         {!f.treatments.some(x => x.useItems) ? <div style={{ fontSize: 12.5, color: t.dim }}>Turn on &quot;Use Tax Treatment Items&quot; on a treatment to give products their own tax codes without a treatment per product.</div> : (
           <div style={{ display: "grid", gap: 8 }}>
             {f.items.map(i => (
@@ -438,8 +492,8 @@ function Manual({ isDark, initial, conn, onDone, nav }: { isDark: boolean; initi
             <ProductPicker isDark={isDark} label="Add item" onPick={p => set({ items: [...f.items, { key: key("i"), treatmentKey: f.treatments.find(x => x.useItems)!.key, product: p, taxCode: "", rate: "" }] })} />
           </div>
         )}
-      </Panel>
-      <Panel isDark={isDark} title="5 · Product Mapping" icon="package">
+      </RecordSection>
+      <RecordSection isDark={isDark} label="Product Mapping" icon="package" index={4} columns={0}>
         <div style={{ display: "grid", gap: 8 }}>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             {f.products.map(p => <span key={p.id ?? p.name} style={{ fontSize: 12, padding: "4px 9px", borderRadius: 999, border: `1px solid ${t.border}`, color: t.body }}>{p.name} <button type="button" onClick={() => set({ products: f.products.filter(x => x !== p) })} style={{ border: "none", background: "none", color: t.dim, cursor: "pointer" }}>✕</button></span>)}
@@ -448,18 +502,19 @@ function Manual({ isDark, initial, conn, onDone, nav }: { isDark: boolean; initi
           <ProductPicker isDark={isDark} onPick={p => set({ products: f.products.some(x => x.id === p.id) ? f.products : [...f.products, p] })} />
           <div style={{ fontSize: 11.5, color: t.dim }}>Each product&apos;s Salesforce tax policy (Product2 → Tax Policy) is set to this policy.</div>
         </div>
-      </Panel>
-      <Panel isDark={isDark} title="6 · Legal Entity & Country" icon="building">
+      </RecordSection>
+      <RecordSection isDark={isDark} label="Legal Entity & Country" icon="building" index={5} columns={0}>
         <div style={grid}>
           <Field label="Legal Entity" isDark={isDark} hint="Resolved, never created. Blank uses the org's only active legal entity.">{leSelect(f.legalEntityId, v => set({ legalEntityId: v }), "(org's only active legal entity)")}</Field>
           <Field label="Tax Country" isDark={isDark} hint="ISO-2 or name; tax rates are keyed by country."><input value={f.country} onChange={e => set({ country: e.target.value })} placeholder="IN / India" style={input} /></Field>
         </div>
-      </Panel>
-      <Panel isDark={isDark} title="7 · Review & Create" icon="check-square">
-        <PrimaryButton label={busy ? "Resolving in Salesforce…" : "Preview Configuration"} icon="eye" isDark={isDark} disabled={busy} onClick={() => void preview()} />
-      </Panel>
+      </RecordSection>
+      <RecordFormFooter isDark={isDark} note="Nothing is created until you confirm the preview">
+        <RecordPrimaryButton isDark={isDark} label="Preview Configuration" busyLabel="Resolving in Salesforce…" busy={busy} icon="eye" onClick={() => void preview()} />
+      </RecordFormFooter>
       {error && <ErrorPanel isDark={isDark} error={error} />}
       {plan && planSpec && <ConfigFlow isDark={isDark} spec={planSpec} plan={plan} setPlan={setPlan} onDone={() => { dash.reload(); onDone(); }} nav={nav} />}
+      <JsonPreviewSection isDark={isDark} data={jsonPreview} description="The preview request built from the sections above, and — after a preview — the create request sent once you confirm." />
     </div>
   );
 }
@@ -467,9 +522,17 @@ function Manual({ isDark, initial, conn, onDone, nav }: { isDark: boolean; initi
 export default function TaxCreate({ isDark, conn, onDone, nav, initialTab = "ai", assistant = false }: { isDark: boolean; conn: string; onDone: () => void; nav: CreateNav; initialTab?: "ai" | "manual"; assistant?: boolean }) {
   const [tab, setTab] = useState<"ai" | "manual">(initialTab);
   const [seed, setSeed] = useState<{ spec: TaxConfigSpec; n: number } | null>(null);
+  const c = recordFormColors(isDark);
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <Tabs isDark={isDark} tabs={[{ id: "ai", label: "AI Prompt", icon: "sparkles" }, { id: "manual", label: "Manual Configuration", icon: "edit" }]} active={tab} onChange={id => setTab(id as "ai" | "manual")} />
+    <div className="max-w-3xl w-full mx-auto flex flex-col gap-6">
+      <div className="rounded-xl overflow-hidden" style={{ background: c.cardBg, border: c.cardBorder }}>
+        <RecordFormHeader isDark={isDark} icon="shield" title="Configure Tax"
+          subtitle={tab === "ai" ? "Describe it with the AI Prompt — or switch to Manual Configuration and fill the sections" : "6 sections · Engine → Policy → Treatments → Items → Products → Legal Entity"}
+          steps={[{ id: "ai", label: "AI Prompt" }, { id: "manual", label: "Manual Configuration" }]} activeStep={tab} />
+        <div className="px-6 py-3">
+          <RecordToggle isDark={isDark} value={tab} onChange={v => setTab(v)} options={[{ label: "AI Prompt", value: "ai" as const }, { label: "Manual Configuration", value: "manual" as const }]} />
+        </div>
+      </div>
       {tab === "ai"
         ? <AiPrompt key={conn} isDark={isDark} onDone={onDone} nav={nav} assistant={assistant} onEdit={spec => { setSeed({ spec, n: Date.now() }); setTab("manual"); }} />
         : <Manual key={`${conn}:${seed?.n ?? 0}`} isDark={isDark} conn={conn} initial={seed?.spec ?? null} onDone={onDone} nav={nav} />}

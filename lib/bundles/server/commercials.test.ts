@@ -284,3 +284,14 @@ test("Product Creation chooser: cards centered in the content area, side by side
   assert.match(grid, /marginLeft: "auto", marginRight: "auto"/);
   assert.match(src, /title="Single Product"[\s\S]*title="Multiple Products"/, "both cards unchanged and in order");
 });
+
+test("B2. existing product reused as a component with NO stated price: keeps its own selling model, no new model or entry", async () => {
+  const org = fakeOrg({ entries: [existingOneTimeX()], options: [linkedOneTime()] });
+  const { p1, p2, failures } = await run(org, [item({ unitPrice: 0, sellingModel: "Term Monthly" })]);
+  assert.deepEqual(failures, []);
+  assert.equal(p1.linked[0].model.id, ONE_TIME, "the product's own model is used");
+  assert.deepEqual(p1.linked[0].keptExisting, { requested: "Term Monthly" });
+  assert.equal(p1.linked[0].alreadyLinked, true);
+  assert.equal(org.db.PricebookEntry.length, 1, "no new entry");
+  assert.equal(p2.priced[0].entry.unitPrice, 150);
+});

@@ -25,7 +25,7 @@ export async function POST(req: NextRequest, { params }: Params) {
   try {
     const state = await loadOrderBilling(auth.client, id);
     const anthropic = new Anthropic({ apiKey });
-    return NextResponse.json(await analyzeOrderBillingPrompt(state, (system, p) => callClaude(anthropic, system, p, 500), prompt));
+    return NextResponse.json(await analyzeOrderBillingPrompt(state, (system, p) => callClaude(anthropic, system, p, 900), prompt));
   } catch (err) {
     if (err instanceof SalesforceError) return billingErrorResponse(err, "Order billing analysis failed", { objectLabel: "Order" });
     if (err instanceof Error && /Invalid Order Id|Order not found/.test(err.message)) return NextResponse.json({ error: err.message, code: "NOT_FOUND" }, { status: 404 });

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   Section, Ic, tokens, formatCurrency, PrimaryButton, GhostButton, inputStyle,
   PageShell, Tabs, EmptyState, Spinner, ErrorPanel, Pill,
@@ -14,6 +14,10 @@ import { replayServerSteps } from "@/lib/quotes/client/executionLog";
 import { updateResponseSummary } from "@/lib/quotes/client/responseSummary";
 import type { QuoteLineItemDraft } from "@/lib/quotes/types";
 import type { ExistingOrderItem, OrderDetail, OrderLineItemCreationResult, OrderLineItemFailureDetail } from "@/lib/orders/types";
+import CloneRecordButton from "@/components/data/quotes/CloneRecordButton";
+import { RecordPreviewScreen, RecordSuccessScreen, reviewFields } from "@/components/forms/RecordReview";
+import { displayLineTotal, flattenDraftTree, sumDraftTreeTotal } from "@/lib/quotes/pricing/calc";
+import { salesforceRecordUrl } from "@/lib/salesforce/client/recordLink";
 
 type Tab = "overview" | "lines" | "bundle-tree" | "diagnostics";
 
@@ -31,10 +35,13 @@ export default function OrderWorkspace({
   initialTab,
   onTabChange,
   onContinueBilling,
+  onOpenOrder,
 }: {
   isDark: boolean;
   orderId: string;
   onBack: () => void;
+  /** Opens another order (e.g. the copy just created by Clone). */
+  onOpenOrder?: (orderId: string) => void;
   initialTab?: string;
   /** Bubbles tab changes up to OrdersModule (and from there to the page's URL) so a refresh reopens the same tab. */
   onTabChange?: (tab: Tab) => void;
@@ -57,6 +64,9 @@ export default function OrderWorkspace({
   const [pendingConfiguring, setPendingConfiguring] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ErrorPanelDataLike | null>(null);
+  /** "Add More Products" save flow: Preview Record → Save → "Order Items Added". */
+  const [addReview, setAddReview] = useState<"preview" | "success" | null>(null);
+  const [addResult, setAddResult] = useState<OrderLineItemCreationResult | null>(null);
 
   function setTab(next: Tab) {
     setTabState(next);
@@ -137,6 +147,8 @@ export default function OrderWorkspace({
       );
       replayServerSteps("Add Order Line Items", res.steps);
       updateResponseSummary({ orderLineItems: { count: res.createdCount, ids: res.createdIds }, orderBundleResult: res, repricing: res.repricing });
+      setAddResult(res);
+      setAddReview("success");
       setAddingMore(false);
       setPendingRoots([]);
       await refresh();
@@ -160,6 +172,7 @@ export default function OrderWorkspace({
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           {onContinueBilling && <GhostButton label={mutable ? "Set Up Billing" : "Revenue Cloud Billing"} icon="calendar" isDark={isDark} onClick={() => onContinueBilling(orderId)} />}
+          <CloneRecordButton isDark={isDark} kind="order" id={orderId} label="this order" onOpen={onOpenOrder} align="end" />
           <GhostButton label="Back to History" icon="arrow-left" isDark={isDark} onClick={onBack} />
         </div>
       </div>
@@ -178,6 +191,68 @@ export default function OrderWorkspace({
           )}
         </div>
       </PageShell>
+    );
+  }
+
+  if (addReview === "preview") {
+    const flat = flattenDraftTree(pendingRoots);
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Order Items"
+        recordName={`New items for Order ${detail.orderNumber ?? orderId}`}
+        icon="shopping-cart"
+        color="#1E90FF"
+        fields={reviewFields([
+          ["Order", `${detail.orderNumber ?? ""} (${orderId})`.trim()],
+          ["Status", detail.status],
+          ["Existing Order Items", lineItems.length],
+          ["New Order Items", flat.length],
+          ["New Items Total (pricing & discounts applied)", formatCurrency(sumDraftTreeTotal(pendingRoots))],
+        ])}
+        checks={[
+          { ok: true, icon: "info", text: "Adds the items below to this existing Order in Salesforce and reprices it." },
+          { ok: flat.length > 0, text: `${flat.length} new order item${flat.length === 1 ? "" : "s"} staged, including bundle components.` },
+        ]}
+        saving={busy}
+        error={error ? error.message || error.title : undefined}
+        onBack={() => setAddReview(null)}
+        onCreate={handleSaveNewLines}
+        onCancel={() => { setAddReview(null); setAddingMore(false); setPendingRoots([]); }}
+        createLabel="Save New Order Items"
+        savingLabel="Saving…"
+      >
+        <Section title={`New Order Items & Bundle Hierarchy (${flat.length})`} icon="layers" isDark={isDark}>
+          <PendingLineTree isDark={isDark} roots={pendingRoots} />
+        </Section>
+        {error?.failureDetail ? (
+          <Section title="Why did this fail?" icon="alert" isDark={isDark}><OrderLineItemFailureView isDark={isDark} detail={error.failureDetail as OrderLineItemFailureDetail} /></Section>
+        ) : error ? <ErrorPanel isDark={isDark} error={error} /> : null}
+      </RecordPreviewScreen>
+    );
+  }
+
+  if (addReview === "success" && addResult) {
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Order Items"
+        title="Order Items Added"
+        recordId={orderId}
+        recordName={detail.orderNumber ? `Order ${detail.orderNumber}` : null}
+        message={`${addResult.createdCount} order item${addResult.createdCount === 1 ? "" : "s"} added in Salesforce.`}
+        salesforceUrl={salesforceRecordUrl(orderId)}
+        onCreateAnother={() => { setAddReview(null); setAddResult(null); setAddingMore(true); }}
+        createAnotherLabel="+ Add More Products"
+        onReturn={() => { setAddReview(null); setAddResult(null); }}
+        returnLabel="Back to Order Items"
+      >
+        {addResult.issues.length > 0 && (
+          <div style={{ padding: 10, borderRadius: 10, border: `1px solid ${t.warn}50`, fontSize: 12 }}>
+            {addResult.issues.map((issue, i) => <div key={i} style={{ color: t.body }}>• {issue}</div>)}
+          </div>
+        )}
+      </RecordSuccessScreen>
     );
   }
 
@@ -213,7 +288,7 @@ export default function OrderWorkspace({
             </Section>
 
             {mutable && (
-              <Section title="Add More Products" icon="plus" isDark={isDark} defaultOpen={false}>
+              <Section title="Add More Products" icon="plus" isDark={isDark} defaultOpen={addingMore}>
                 {!addingMore ? (
                   <PrimaryButton label="Add More Products" icon="plus" isDark={isDark} onClick={() => setAddingMore(true)} />
                 ) : detail.pricebookId ? (
@@ -221,6 +296,7 @@ export default function OrderWorkspace({
                     <LineItemsEditor
                       isDark={isDark}
                       pricebookId={detail.pricebookId}
+                      initialRoots={pendingRoots}
                       onChange={(roots, valid, isConfiguring) => { setPendingRoots(roots); setPendingValid(valid); setPendingConfiguring(isConfiguring); }}
                       existingLineItems={lineItems}
                       onAdjustExistingQuantity={handleAdjustExistingQuantity}
@@ -228,10 +304,10 @@ export default function OrderWorkspace({
                     <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 10 }}>
                       <GhostButton label="Cancel" isDark={isDark} onClick={() => { setAddingMore(false); setPendingRoots([]); }} />
                       <PrimaryButton
-                        label={busy ? "Saving…" : pendingConfiguring ? "Resolving product configuration…" : "Save New Order Items"}
-                        icon="check" isDark={isDark}
+                        label={pendingConfiguring ? "Resolving product configuration…" : "Preview & Save"}
+                        icon="eye" isDark={isDark}
                         disabled={!pendingValid || pendingRoots.length === 0 || busy || pendingConfiguring}
-                        onClick={handleSaveNewLines}
+                        onClick={() => { setError(null); setAddReview("preview"); }}
                       />
                     </div>
                   </>
@@ -302,4 +378,24 @@ function ExistingLineItemTree({ isDark, items, selected, onToggleSelect, onUpdat
   }
   if (items.length === 0) return <EmptyState isDark={isDark} icon="list" title="No order items on this order yet" />;
   return <div>{renderRows(items, 0)}</div>;
+}
+
+/** Staged (not yet saved) order items shown on the Preview Record screen. */
+function PendingLineTree({ isDark, roots }: { isDark: boolean; roots: QuoteLineItemDraft[] }) {
+  const t = tokens(isDark);
+  if (roots.length === 0) return <EmptyState isDark={isDark} icon="layers" title="No order items staged" />;
+  function renderRows(nodes: QuoteLineItemDraft[], depth: number): ReactNode[] {
+    return nodes.flatMap(node => [
+      <div key={node.draftId} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12.5, padding: "7px 0", marginLeft: depth * 18, borderBottom: `1px solid ${t.border}` }}>
+        <Ic n={node.isBundleParent ? "layers" : "cube"} s={13} />
+        <span style={{ flex: 1, color: t.heading, fontWeight: depth === 0 ? 600 : 400 }}>{node.product.name}</span>
+        {node.sellingModelName && <span style={{ color: t.dim, fontSize: 11 }}>{node.sellingModelName}</span>}
+        <span style={{ color: t.dim, width: 50 }}>{node.quantity}×</span>
+        <span style={{ color: t.dim, width: 60 }}>{node.discountPercent}% off</span>
+        <span style={{ fontWeight: 700, color: t.heading, width: 90, textAlign: "right" }}>{formatCurrency(displayLineTotal(node))}</span>
+      </div>,
+      ...renderRows(node.children, depth + 1),
+    ]);
+  }
+  return <div>{renderRows(roots, 0)}</div>;
 }

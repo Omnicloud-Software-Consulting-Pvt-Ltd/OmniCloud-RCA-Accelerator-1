@@ -23,7 +23,7 @@ export const ATTRIBUTE_FIELDS: ImportFieldDef<AttributeCanonicalField>[] = [
   { key: "attributeName", label: "Attribute Name", required: true, aliases: ["attribute name", "attributename", "attribute"],
     toolkit: { format: "Text", example: "RAM", description: "The attribute's name/label. Skipped (not duplicated) if this exact Product already has an attribute with this name." } },
   { key: "dataType", label: "Data Type", required: true, aliases: ["data type", "datatype", "type"],
-    toolkit: { format: "Text", example: "Picklist", description: "Attribute data type.", expectedValues: ["Picklist", "Checkbox", "Text", "Number", "Decimal", "Currency", "Date"] } },
+    toolkit: { format: "Text", example: "Picklist", description: "Attribute data type.", expectedValues: ["Picklist", "Checkbox", "Text", "Number", "Decimal", "Currency", "Percent", "Date", "DateTime"] } },
   { key: "values", label: "Values", required: false, aliases: ["values", "value", "picklist values", "options"],
     toolkit: {
       format: "Comma-separated list", example: "8GB,16GB,32GB",

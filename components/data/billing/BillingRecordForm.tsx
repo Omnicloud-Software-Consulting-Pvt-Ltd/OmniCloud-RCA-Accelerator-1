@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from "react";
 import { Ic } from "@/components/data/dashboardShell";
-import { tokens, Section, GhostButton } from "@/components/data/quotes/shared";
+import { tokens, GhostButton } from "@/components/data/quotes/shared";
+import { RecordSection, recordFormColors } from "@/components/forms/RecordForm";
 import ReferenceLookup from "@/components/data/shared/ReferenceLookup";
 import BillingFieldInput, { BillingLookupInput, BILLING_SEARCH_ENDPOINT } from "@/components/data/billing/BillingFieldInput";
 import { LoadingRow } from "@/components/data/billing/billingUi";
@@ -61,9 +62,9 @@ function FieldRow({ isDark, field, schema, draft, onChange, fields, issue, edit 
   const unresolved = draft.unresolved?.[field.name];
 
   return (
-    <div style={{ gridColumn: wide ? "1 / -1" : undefined, display: "flex", flexDirection: "column", gap: 5 }}>
-      <span style={{ fontSize: 11, fontWeight: 700, color: t.dim, letterSpacing: 0.3, textTransform: "uppercase", display: "flex", alignItems: "center", gap: 4 }}>
-        {field.label}{field.required && <span style={{ color: t.error }} title="Required by Salesforce">*</span>}
+    <div className={wide ? "sm:col-span-2" : undefined} style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
+      <span style={{ fontSize: 11, fontWeight: 500, color: recordFormColors(isDark).label, display: "flex", alignItems: "center", gap: 4 }}>
+        {field.label}{field.required && <span style={{ color: recordFormColors(isDark).required, marginLeft: 2 }} title="Required by Salesforce">*</span>}
         <FieldHelp isDark={isDark} label={field.label} apiName={field.name} sobject={schema.sobject} salesforceHelp={field.helpText} />
         {changed && <span style={{ fontSize: 9.5, fontWeight: 800, letterSpacing: 0.3, color: t.warn, border: `1px solid ${t.warn}60`, borderRadius: 999, padding: "0 6px" }}>CHANGED</span>}
         {lockReason && <span title={lockReason} style={{ display: "inline-flex", color: t.dim }}><Ic n="lock" s={10} /></span>}
@@ -71,7 +72,7 @@ function FieldRow({ isDark, field, schema, draft, onChange, fields, issue, edit 
       </span>
 
       {lockReason ? (
-        <div title={lockReason} style={{ padding: "9px 12px", borderRadius: 9, border: `1px dashed ${t.border}`, background: t.surfaceAlt, fontSize: 13, color: t.body, display: "flex", alignItems: "center", gap: 8 }}>
+        <div title={lockReason} style={{ padding: "8px 12px", borderRadius: 8, border: `1px dashed ${t.border}`, background: t.surfaceAlt, fontSize: 13, color: t.body, display: "flex", alignItems: "center", gap: 8 }}>
           <span style={{ color: t.dim, display: "inline-flex" }}><Ic n="lock" s={12} /></span>
           <span style={{ fontWeight: 600, color: t.heading }}>{field.type === "reference" ? draft.references[field.name]?.name ?? "—" : formatBillingValue(draft.fields[field.name], field.type)}</span>
         </div>
@@ -165,24 +166,21 @@ export default function BillingRecordForm({ isDark, schema, draft, onChange, par
   const t = tokens(isDark);
   const fields = formFields(schema, parentField, edit ? "edit" : "create");
   const issueFor = (name: string) => issues.find(i => i.path === path && i.field === name);
-  const grid = { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 14 } as const;
   // Required first within each section, then Describe order.
   const bySection = (id: keyof typeof SECTION_META) => fields
     .filter(f => billingFieldSection(f, schema) === id)
     .sort((a, b) => Number(b.required) - Number(a.required));
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      {(Object.keys(SECTION_META) as (keyof typeof SECTION_META)[]).map(id => {
+    <div style={{ display: "flex", flexDirection: "column", gap: depth === 0 ? 24 : 12 }}>
+      {(Object.keys(SECTION_META) as (keyof typeof SECTION_META)[]).map((id, sectionIdx) => {
         const sectionFields = bySection(id);
         if (sectionFields.length === 0) return null;
         const req = sectionFields.filter(f => f.required).length;
         return (
-          <Section key={id} title={`${SECTION_META[id].title}${req ? ` · ${req} required` : ""}`} icon={SECTION_META[id].icon} isDark={isDark}>
-            <div style={grid}>
-              {sectionFields.map(f => <FieldRow key={f.name} isDark={isDark} field={f} schema={schema} draft={draft} onChange={onChange} fields={fields} issue={issueFor(f.name)} edit={edit} />)}
-            </div>
-          </Section>
+          <RecordSection key={id} index={sectionIdx} label={`${SECTION_META[id].title}${req ? ` · ${req} required` : ""}`} icon={<Ic n={SECTION_META[id].icon} s={14} />} isDark={isDark}>
+            {sectionFields.map(f => <FieldRow key={f.name} isDark={isDark} field={f} schema={schema} draft={draft} onChange={onChange} fields={fields} issue={issueFor(f.name)} edit={edit} />)}
+          </RecordSection>
         );
       })}
 
@@ -250,7 +248,7 @@ function ChildRecordsEditor({ isDark, child, parent, parentLabel, onChange, issu
   };
 
   return (
-    <Section title={`${child.label} (${rows.length})`} icon="list" isDark={isDark}>
+    <RecordSection columns={0} label={`${child.label} (${rows.length})`} icon={<Ic n="list" s={14} />} isDark={isDark}>
       {error && <div style={{ fontSize: 12, color: t.error }}>{error}</div>}
       {!schema && !error && <LoadingRow isDark={isDark} label={`Loading ${child.singular} fields from Salesforce…`} />}
       {schema && (
@@ -305,7 +303,7 @@ function ChildRecordsEditor({ isDark, child, parent, parentLabel, onChange, issu
           );
         })}
       </div>
-    </Section>
+    </RecordSection>
   );
 }
 
@@ -424,19 +422,30 @@ export function BillingLinksEditor({ isDark, links, onChange, rootDraft, schema 
   return (
     <>
       {product.length > 0 && (
-        <Section title="Product Association" icon="package" isDark={isDark}>
+        <RecordSection columns={0} label="Product Association" icon={<Ic n="package" s={14} />} isDark={isDark}>
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             {product.map(l => <LinkCard key={l.key} isDark={isDark} link={l} schema={schema} rootDraft={rootDraft} update={update} />)}
           </div>
-        </Section>
+        </RecordSection>
       )}
       {other.length > 0 && (
-        <Section title="Link to existing records (optional)" icon="link" isDark={isDark} defaultOpen={other.some(l => l.enabled || l.targets.length > 0)}>
+        <RecordSection columns={0} label="Link to existing records (optional)" icon={<Ic n="link" s={14} />} isDark={isDark}>
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             {other.map(l => <LinkCard key={l.key} isDark={isDark} link={l} schema={schema} rootDraft={rootDraft} update={update} />)}
           </div>
-        </Section>
+        </RecordSection>
       )}
     </>
   );
+}
+
+/** Required root fields filled / total — drives the Record Form header progress pill (display only). */
+export function billingRequiredProgress(schema: BillingModuleSchema, draft: BillingDraftRecord, mode: "create" | "edit" = "create"): { filled: number; total: number } {
+  const req = formFields(schema, null, mode).filter(f => f.required);
+  const filled = req.filter(f => {
+    if (f.type === "reference") return !!draft.references[f.name] || !!draft.childReferences?.[f.name];
+    const v = draft.fields[f.name];
+    return v !== undefined && v !== null && v !== "";
+  }).length;
+  return { filled, total: req.length };
 }

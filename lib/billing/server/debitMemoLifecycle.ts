@@ -107,7 +107,7 @@ interface Snapshot {
   lines: Record<string, unknown>[];
   invoice: PaymentInvoice | null;
   invoiceLinesForMemo: { id: string; amount: number; debitLineId: string }[];
-  billing: Omit<BillingState, "mode" | "eligible" | "eligibility" | "preview" | "dueSchedules" | "errorLog"> & { accountNextBillingDate: string | null; accountDueSchedules: { id: string; number: string | null; nextBillingDate: string | null }[] };
+  billing: Omit<BillingState, "mode" | "eligible" | "eligibility" | "preview" | "dueSchedules" | "errorLog"> & { accountNextBillingDate: string | null; accountDueSchedules: { id: string; number: string | null; nextBillingDate: string | null; lastModified?: string | null }[] };
   errorLog: { number: string | null; code: string | null; message: string | null } | null;
 }
 
@@ -130,7 +130,7 @@ async function snapshot(client: SalesforceClient, id: string): Promise<Snapshot>
   const [scheds, mine, due, bsg, ps] = await Promise.all([
     queryAt(client, version, "SELECT Id, BillingSchedulerName, Status, FrequencyCadence, NextRunTime FROM BillingBatchScheduler WHERE JobType = 'Invoice' AND Status = 'Active' ORDER BY NextRunTime LIMIT 20").catch(() => []),
     queryAt(client, version, `SELECT Id, BillingSchedulerName, Status, ShouldStartRunImmediately, StartTime, RunCriteriaId, CreatedDate FROM BillingBatchScheduler WHERE BillingSchedulerName LIKE '${soqlEscape(runNamePrefix(doc))}%' ORDER BY CreatedDate`),
-    accountId ? queryAt(client, version, `SELECT Id, BillingScheduleNumber, NextBillingDate FROM BillingSchedule WHERE BillingAccountId = '${soqlEscape(accountId)}' AND Status = 'ReadyForInvoicing' AND NextBillingDate <= TODAY ORDER BY NextBillingDate LIMIT 50`) : Promise.resolve([]),
+    accountId ? dueInvoiceableSchedules(client, version, accountId, "TODAY") : Promise.resolve([]),
     accountId ? queryAt(client, version, `SELECT EffectiveNextBillingDate FROM BillingScheduleGroup WHERE BillingAccountId = '${soqlEscape(accountId)}' AND EffectiveNextBillingDate >= TODAY ORDER BY EffectiveNextBillingDate LIMIT 1`).catch(() => []) : Promise.resolve([]),
     queryAt(client, version, "SELECT Id, Name, Label FROM PermissionSet WHERE Name = 'RevenueLifecycleManagementBillingOperations' OR Label = 'Data Pipelines Base User'").catch(() => []),
   ]);
@@ -153,7 +153,7 @@ async function snapshot(client: SalesforceClient, id: string): Promise<Snapshot>
     invoiceLinesForMemo: invLines.filter(l => l.InvoiceId === invoiceId).map(l => ({ id: l.Id as string, debitLineId: l.ReferenceEntityItemId as string, amount: typeof l.ChargeAmount === "number" ? l.ChargeAmount : typeof l.LineAmount === "number" ? l.LineAmount : 0 })),
     billing: {
       nextBillingDate: (memo.NextBillingDate as string) ?? null, accountNextBillingDate: (bsg[0]?.EffectiveNextBillingDate as string) ?? null,
-      accountDueSchedules: due.map(b => ({ id: b.Id as string, number: (b.BillingScheduleNumber as string) ?? null, nextBillingDate: (b.NextBillingDate as string) ?? null })),
+      accountDueSchedules: due.map(b => ({ id: b.Id as string, number: (b.BillingScheduleNumber as string) ?? null, nextBillingDate: (b.NextBillingDate as string) ?? null, lastModified: (b.LastModifiedDate as string) ?? null })),
       schedulers: scheds.map(r => ({ id: r.Id as string, name: String(r.BillingSchedulerName), status: (r.Status as string) ?? null, cadence: (r.FrequencyCadence as string) ?? null, nextRunTime: (r.NextRunTime as string) ?? null })),
       runNow: { available: missing.length === 0, reason: missing.length ? `Salesforce's Invoice Scheduler API needs the ${missing.map(p => `"${p.label}"`).join(" and ")} permission set${missing.length > 1 ? "s" : ""} for your user (Salesforce dev guide: Batch Invoice Scheduler). Ask an admin to assign them, or to run an invoice batch run for this account from Billing → Invoice Scheduler.` : null, permissions },
       runs: mine.map(m => {
@@ -180,13 +180,28 @@ async function snapshot(client: SalesforceClient, id: string): Promise<Snapshot>
   };
 }
 
+/**
+ * The account's billing schedules a Salesforce invoice batch run will actually invoice by `dateLiteral` — the "matching invoice" a
+ * debit memo's lines are added to. Usage-method schedules are excluded: a run bills them only from usage summaries, so with no
+ * usage they produce no invoice (verified p18 2026-12-09: 5 ₹0 Usage schedules → IBR NO_ELIGIBLE_BILLING_SCHEDULE, memos unbilled).
+ * Orgs whose BillingSchedule has no BillingMethod field fall back to every ReadyForInvoicing schedule.
+ */
+async function dueInvoiceableSchedules(client: SalesforceClient, version: string, accountId: string, dateLiteral: string, extraFields = ""): Promise<Record<string, unknown>[]> {
+  const base = `SELECT Id, BillingScheduleNumber, NextBillingDate, LastModifiedDate${extraFields} FROM BillingSchedule WHERE BillingAccountId = '${soqlEscape(accountId)}' AND Status = 'ReadyForInvoicing' AND NextBillingDate <= ${dateLiteral}`;
+  try {
+    return await queryAt(client, version, `${base} AND (BillingMethod = null OR BillingMethod != 'Usage') ORDER BY NextBillingDate LIMIT 50`);
+  } catch {
+    return queryAt(client, version, `${base} ORDER BY NextBillingDate LIMIT 50`);
+  }
+}
+
 /** Everything a Salesforce invoice batch run for this account and target date may pick up (it can't be narrowed to one memo). */
 async function runPreview(client: SalesforceClient, s: Snapshot, targetDate: string): Promise<NonNullable<BillingState["preview"]>> {
   const accountId = s.memo.AccountId as string;
   const [memos, schedules] = await Promise.all([
     queryAt(client, s.version, `SELECT Id, DocumentNumber, AccountId, Account.Name, TotalAmount, NextBillingDate FROM DebitMemo WHERE Status = 'Posted' AND InvoiceGenerationStatus = 'Ready for Invoice Generation' AND NextBillingDate <= ${targetDate} ORDER BY AccountId, NextBillingDate LIMIT 200`),
-    queryAt(client, s.version, `SELECT Id, BillingScheduleNumber, BillingAccountId, BillingAccount.Name, TotalAmount, NextBillingDate FROM BillingSchedule WHERE BillingAccountId = '${soqlEscape(accountId)}' AND Status = 'ReadyForInvoicing' AND NextBillingDate <= ${targetDate} ORDER BY NextBillingDate LIMIT 200`).catch(() =>
-      queryAt(client, s.version, `SELECT Id, BillingScheduleNumber, BillingAccountId, BillingAccount.Name, NextBillingDate FROM BillingSchedule WHERE BillingAccountId = '${soqlEscape(accountId)}' AND Status = 'ReadyForInvoicing' AND NextBillingDate <= ${targetDate} ORDER BY NextBillingDate LIMIT 200`)),
+    dueInvoiceableSchedules(client, s.version, accountId, targetDate, ", BillingAccountId, BillingAccount.Name, TotalAmount").catch(() =>
+      dueInvoiceableSchedules(client, s.version, accountId, targetDate, ", BillingAccountId, BillingAccount.Name")),
   ]);
   const items: RunPreviewItem[] = [
     ...memos.map(m => ({ kind: "Debit Memo" as const, id: m.Id as string, number: (m.DocumentNumber as string) ?? null, account: String((m.Account as { Name?: string } | null)?.Name ?? m.AccountId), amount: typeof m.TotalAmount === "number" ? m.TotalAmount : null, nextBillingDate: (m.NextBillingDate as string) ?? null, certainty: (m.AccountId === accountId ? "included" : "may be included") as RunPreviewItem["certainty"], isThisMemo: m.Id === s.memo.Id })),
@@ -286,6 +301,10 @@ function derive(s: Snapshot, target: LifecycleTarget, mode: BillingMode, failure
   ];
   const billable = eligibility.filter(e => e.label !== "Next billing date reached" && e.label !== "Matching invoice in the billing run").every(e => e.ok);
   const hasMatchingInvoice = s.billing.accountDueSchedules.length > 0;
+  // A finished run that billed nothing is only worth repeating when a due schedule changed after it (Salesforce date-time strings
+  // share one format, so they compare as text). Without this, the same unbillable account got a new run on every click.
+  const lastRunEnd = lastRun?.completionTime ?? lastRun?.startTime ?? null;
+  const changedSinceLastRun = !(runDone || runFailed) || !lastRunEnd || s.billing.accountDueSchedules.some(b => !b.lastModified || b.lastModified > lastRunEnd);
   const dateReached = !!nbd && nbd <= t;
   const eligible = billable && dateReached;
   const configured = s.lines.length > 0 && s.lines.every(l => !!l.TaxTreatmentId) && !!nbd;
@@ -335,6 +354,7 @@ function derive(s: Snapshot, target: LifecycleTarget, mode: BillingMode, failure
       else if (!dateReached) waiting = `Waiting for billing cycle — next billing date ${nbd}. Salesforce bills it in the first invoice run on or after that date.`;
       else if (!billable) waiting = `Not eligible for billing: ${eligibility.filter(e => !e.ok).map(e => e.label).join(", ")}.`;
       else if (!hasMatchingInvoice && !runNeedsActivation) waiting = `Waiting for the account's next billing invoice: Salesforce's invoice batch run adds debit memo lines to the invoice it generates for ${String((memo.Account as { Name?: string } | null)?.Name ?? "the account")} (same currency and legal entity), and no billing schedule of the account is due yet. When one is due, the next run bills the debit memo with it.`;
+      else if (!changedSinceLastRun) waiting = `Nothing changed since Salesforce invoice batch run ${lastRun!.runNumber ?? lastRun!.schedulerName} billed nothing for this account — another run would bill nothing too. Salesforce adds a debit memo's lines only to an invoice it generates for a due billing schedule of the same account (usage schedules need usage to invoice).`;
       else if (s.billing.runNow.available) next = { action: "run-billing", label: "Run eligible billing now (Salesforce invoice batch run)", needsConfirmation: true, irreversible: true };
       else waiting = `${schedulerText}. ${s.billing.runNow.reason}`;
     } else if (needInvoice && inv && !invoicePosted) next = /draft$/i.test(inv.status ?? "") ? { action: "post-invoice", label: `Post invoice ${inv.number}`, needsConfirmation: false, irreversible: true } : { action: "wait", label: `Waiting for Salesforce (${inv.status})`, needsConfirmation: false, irreversible: false };

@@ -1,8 +1,11 @@
 import { NextRequest } from "next/server";
 import { SalesforceClient, SESSION_COOKIE, decodeSession, clientFromSession } from "@/lib/salesforce/client";
-import { addBundleComponent } from "@/lib/bundles/server/relationships";
+import { addBundleComponent, ensureComponentGroup, setComponentRequired } from "@/lib/bundles/server/relationships";
 import { checkBundleDuplicate } from "@/lib/bundles/server/duplicateCheck";
+import { effectiveBundleCode, isSameBundle } from "@/lib/bundles/bundleCode";
 import { isContinuableBundleDuplicate } from "@/lib/duplicateDetection";
+import { describeRefresh, refreshPricingTables, stalePricingDataFor } from "@/lib/pricing/pricingDataFreshness";
+import { rampApiFor } from "@/lib/ramp/server/api";
 import { planBundleCommercials, priceAndVerify, resolveAndLinkSellingModels, type CommercialItem } from "@/lib/bundles/server/commercials";
 
 /* ─────────────────────────────────────────────────────────────────────────────
@@ -26,8 +29,12 @@ interface ParsedProduct {
   priceBook?: string;
   category?: string;
   attributes?: AttributeDefinition[];
-  /** ProductRelatedComponent.IsComponentRequired — defaults to true (the existing, unchanged behavior) when absent, so AI-parsed bundles are never affected. Only the Bundle Importer sets this explicitly today. */
+  /** ProductRelatedComponent.IsComponentRequired — defaults to true when absent. Set false for a component the prompt (AI parse) or the Bundle Importer marks optional. */
   isRequired?: boolean;
+  /** ProductRelatedComponent.Quantity — how many of this component one bundle contains; absent = 1. */
+  quantity?: number;
+  /** true = priced separately (DoesBundlePriceIncludeChild false); false = included in the bundle price; absent/null = Salesforce's default. */
+  pricedSeparately?: boolean | null;
 }
 
 interface ParsedBundle {
@@ -163,17 +170,37 @@ async function resolveLeafProduct(
   return null;
 }
 
+/**
+ * Reuse an existing Product2 only when it is the SAME bundle: identical name AND identical ProductCode (isSameBundle). A
+ * same-named record with a different code is a different bundle and is left alone. New bundles are saved with `code`
+ * (the bundle's own code, else the one derived from its name).
+ */
 async function resolveBundleProduct(
   client: SalesforceClient, name: string,
   extraFields: Record<string, unknown>,
   onLog: (level: string, msg: string) => void,
+  code?: string | null,
+  /** A nested bundle named without a code: the one existing bundle with that exact name is the one meant. */
+  reuseByName = false,
 ): Promise<{ id: string; action: "created" | "reused" | "updated" } | null> {
   try {
-    const res = await client.query<{ Id: string; Type: string | null }>(
-      `SELECT Id, Type FROM Product2 WHERE Name = '${soqlEscape(name)}' LIMIT 1`,
+    const res = await client.query<{ Id: string; Type: string | null; Name: string; ProductCode: string | null }>(
+      `SELECT Id, Type, Name, ProductCode FROM Product2 WHERE Name = '${soqlEscape(name)}' ORDER BY CreatedDate DESC LIMIT 20`,
     );
-    if (res.records.length > 0) {
-      const rec = res.records[0];
+    const same = res.records.filter(r => isSameBundle(r, name, code));
+    if (!same.length && reuseByName) {
+      const bundles = res.records.filter(r => r.Type === "Bundle");
+      if (bundles.length === 1) {
+        onLog("warning", `⚠ Reused existing bundle: ${name} (${bundles[0].ProductCode ?? "no code"}) → ${bundles[0].Id}`);
+        return { id: bundles[0].Id, action: "reused" };
+      }
+      if (bundles.length > 1) {
+        onLog("error", `✗ ${bundles.length} bundles are named "${name}" (${bundles.map(b => b.ProductCode ?? b.Id).join(", ")}); give the nested bundle's product code so the right one is used.`);
+        return null;
+      }
+    }
+    if (same.length > 0) {
+      const rec = same.find(r => r.Type === "Bundle") ?? same[0];
       if (rec.Type === "Bundle") {
         onLog("warning", `⚠ Reused bundle: ${name} → ${rec.Id}`);
         return { id: rec.Id, action: "reused" };
@@ -191,7 +218,7 @@ async function resolveBundleProduct(
 
   const result = await client.createRecord("Product2", {
     Name: name,
-    ProductCode: generateCode(name),
+    ProductCode: effectiveBundleCode(name, code),
     IsActive: true,
     Type: "Bundle",
     ...extraFields,
@@ -203,6 +230,56 @@ async function resolveBundleProduct(
   }
   onLog("error", `✗ Failed bundle: ${name}: ${JSON.stringify(result.errors)}`);
   return null;
+}
+
+/**
+ * A bundle with optional components must be configurable during the sale: Salesforce requires every component of a Static
+ * bundle (Configure During Sale blank or Not Allowed) to be added by default, so the seller could never leave one out.
+ */
+type SaleConfigShape = { products?: { isRequired?: boolean }[]; nestedBundles?: SaleConfigShape[] };
+/** Salesforce also only lets a Static parent hold Static children, so a bundle containing a configurable nested bundle must be configurable too. */
+function isConfigurableBundle(b: SaleConfigShape): boolean {
+  return (b.products ?? []).some(p => p.isRequired === false) || (b.nestedBundles ?? []).some(isConfigurableBundle);
+}
+function configurableIfOptional(b: SaleConfigShape): Record<string, unknown> {
+  return isConfigurableBundle(b) ? { ConfigureDuringSale: "Allowed" } : {};
+}
+
+/**
+ * Nested bundles — and components that are themselves existing bundles (e.g. a bundle listed as a component in an import) —
+ * may be Salesforce bundles reused by name, whose Configure During Sale the parse can't see. Bottom-up,
+ * any parent holding a configurable child (as stored in Salesforce) is made configurable too, otherwise Salesforce rejects the
+ * relationship ("You can add only static products as child components of a static parent product").
+ * Returns the names of the bundles that were changed.
+ */
+async function promoteParentsOfConfigurableChildren(
+  client: SalesforceClient, entries: { bundle: ParsedBundle; depth: number }[], ids: Record<string, string>,
+  onLog: (level: string, msg: string) => void,
+): Promise<Set<string>> {
+  const promoted = new Set<string>();
+  const childNames = (b: ParsedBundle) => [...(b.nestedBundles ?? []).map(c => c.bundleName), ...(b.products ?? []).map(p => p.name)];
+  const withChildren = entries.filter(e => childNames(e.bundle).length).sort((a, b) => b.depth - a.depth);
+  for (const { bundle: parent } of withChildren) {
+    const parentId = ids[parent.bundleName];
+    const childIds = [...new Set(childNames(parent).map(n => ids[n]).filter(Boolean))];
+    if (!parentId || !childIds.length) continue;
+    try {
+      const res = await client.query<{ Id: string; Name: string; ConfigureDuringSale: string | null }>(
+        `SELECT Id, Name, ConfigureDuringSale FROM Product2 WHERE Id IN (${[parentId, ...childIds].map(i => `'${soqlEscape(i)}'`).join(",")})`,
+      );
+      const isStatic = (v: string | null) => !v || v === "NotAllowed";
+      const parentRec = res.records.find(r => r.Id === parentId);
+      const configurableChild = res.records.find(r => r.Id !== parentId && !isStatic(r.ConfigureDuringSale));
+      if (parentRec && configurableChild && isStatic(parentRec.ConfigureDuringSale)) {
+        await client.updateRecord("Product2", parentId, { ConfigureDuringSale: configurableChild.ConfigureDuringSale });
+        promoted.add(parent.bundleName);
+        onLog("warning", `⚠ ${parent.bundleName} set to Configure During Sale = ${configurableChild.ConfigureDuringSale}, because its component bundle ${configurableChild.Name} is configurable (Salesforce only allows static children in a static bundle)`);
+      }
+    } catch (err) {
+      onLog("error", `✗ Couldn't check whether ${parent.bundleName} must be configurable: ${(err as Error).message}`);
+    }
+  }
+  return promoted;
 }
 
 /* ─────────────────────────────────────────────────────────────────────────────
@@ -217,9 +294,12 @@ async function createRelationship(
   relationshipTypeId: string | null,
   send: (data: object) => void,
   isRequired: boolean = true,
+  quantity?: number,
+  groupId?: string | null,
+  pricedSeparately?: boolean | null,
 ): Promise<boolean> {
   try {
-    const result = await addBundleComponent(client, parentId, childId, { sequence: seq, relationshipTypeId, isComponentRequired: isRequired });
+    const result = await addBundleComponent(client, parentId, childId, { sequence: seq, relationshipTypeId, isComponentRequired: isRequired, isDefaultComponent: isRequired, quantity, groupId, pricedSeparately });
     if ("error" in result) {
       send({ type: "log", batch: batchNum, level: "error", message: `Relationship failed: ${parentName} → ${childName}: ${result.error}` });
       return false;
@@ -378,8 +458,13 @@ export async function POST(req: NextRequest) {
       /* ── Collect dependency products to create ── */
       const activeDepRules = depRules.filter(r => r.active && r.type !== "EXCLUDES");
       const aiDeps: Array<{ source: string; target: string; targetPrice: number }> = [];
+      const aiExcludes: Array<{ source: string; target: string }> = [];
       const collectDeps = (b: ParsedBundle) => {
-        for (const d of b.dependencies ?? []) aiDeps.push(d);
+        // An exclusion names a product that must NOT be sold with the source — never add it as a component.
+        for (const d of b.dependencies ?? []) {
+          if (String(d.type ?? "").toUpperCase() === "EXCLUDES") aiExcludes.push(d);
+          else aiDeps.push(d);
+        }
         for (const child of b.nestedBundles ?? []) collectDeps(child);
       };
       collectDeps(bundle);
@@ -443,8 +528,9 @@ export async function POST(req: NextRequest) {
           send({ type: "log", batch: 2, level: "info", message: `› [depth ${depth}] ${childBundle.bundleName} (Type=Bundle)` });
           const resolved = await resolveBundleProduct(
             sfClient, childBundle.bundleName,
-            { Description: childBundle.description || childBundle.bundleName, Family: "Bundles" },
+            { Description: childBundle.description || childBundle.bundleName, Family: "Bundles", ...configurableIfOptional(childBundle) },
             (level, msg) => send({ type: "log", batch: 2, level, message: msg }),
+            childBundle.bundleCode, !childBundle.bundleCode,
           );
           if (resolved) {
             hs.bundleIds[childBundle.bundleName] = resolved.id;
@@ -460,8 +546,9 @@ export async function POST(req: NextRequest) {
           ? { id: confirmedRootId, action: "reused" as const }
           : await resolveBundleProduct(
               sfClient, bundle.bundleName,
-              { Description: bundle.description || bundle.bundleName, Family: "Bundles" },
+              { Description: bundle.description || bundle.bundleName, Family: "Bundles", ...configurableIfOptional(bundle) },
               (level, msg) => send({ type: "log", batch: 2, level, message: msg }),
+              bundle.bundleCode,
             );
         if (confirmedRootId) send({ type: "log", batch: 2, level: "warning", message: `⚠ Reused bundle: ${bundle.bundleName} → ${confirmedRootId}` });
         if (!resolvedRoot) {
@@ -472,6 +559,9 @@ export async function POST(req: NextRequest) {
         }
         hs.bundleIds[bundle.bundleName] = resolvedRoot.id;
         send({ type: "record_created", batch: 2, sobject: "Product2", id: resolvedRoot.id, name: bundle.bundleName, action: resolvedRoot.action });
+        const promotedBundles = await promoteParentsOfConfigurableChildren(
+          sfClient, allBundleEntries, { ...hs.leafProductIds, ...hs.bundleIds }, (level, msg) => send({ type: "log", batch: 2, level, message: msg }),
+        );
         send({ type: "batch_complete", batch: 2, name: "Create Bundles", count: Object.keys(hs.bundleIds).length, duration: Date.now() - b2Start });
 
         /* ══════════════════════════════════════════════════════
@@ -505,23 +595,47 @@ export async function POST(req: NextRequest) {
         }
 
         let relCount = 0, seq = 1;
+        // Each configurable bundle's component groups, so components linked later (dependency products) go in a group too.
+        const groupsByParent = new Map<string, { included: string | null; optional: string | null }>();
         for (const { bundle: b } of allBundleEntries) {
           const parentId = hs.bundleIds[b.bundleName];
           if (!parentId) { send({ type: "log", batch: 3, level: "warning", message: `No Id for bundle ${b.bundleName}` }); continue; }
 
+          // A configurable bundle (it has optional components) needs its components in groups: the required ones (and nested
+          // bundles) in one group, the optional ones in a group the seller may leave empty (minimum 0).
+          let includedGroup: string | null = null, optionalGroup: string | null = null;
+          if (Object.keys(configurableIfOptional(b)).length || promotedBundles.has(b.bundleName)) {
+            try {
+              includedGroup = await ensureComponentGroup(sfClient, parentId, "Included Components", { sequence: 1 });
+              optionalGroup = await ensureComponentGroup(sfClient, parentId, "Optional Components", { sequence: 2, min: 0 });
+              groupsByParent.set(parentId, { included: includedGroup, optional: optionalGroup });
+              send({ type: "log", batch: 3, level: "success", message: `✓ Component groups for ${b.bundleName}: Included Components (${includedGroup}) · Optional Components, minimum 0 (${optionalGroup})` });
+            } catch (err) {
+              send({ type: "log", batch: 3, level: "error", message: `✗ Component groups for ${b.bundleName} couldn't be created: ${(err as Error).message}` });
+            }
+          }
+
           for (const product of b.products ?? []) {
             const childId = hs.leafProductIds[product.name];
             if (!childId) { send({ type: "log", batch: 3, level: "warning", message: `No Id for product ${product.name}` }); continue; }
-            if (await createRelationship(sfClient, parentId, childId, b.bundleName, product.name, seq++, 3, relationshipTypeId, send, product.isRequired ?? true)) relCount++;
+            const required = product.isRequired ?? true;
+            if (await createRelationship(sfClient, parentId, childId, b.bundleName, product.name, seq++, 3, relationshipTypeId, send, required, product.quantity, required ? includedGroup : optionalGroup, product.pricedSeparately)) relCount++;
           }
 
           for (const child of b.nestedBundles ?? []) {
             const childId = hs.bundleIds[child.bundleName];
             if (!childId) { send({ type: "log", batch: 3, level: "warning", message: `No Id for child bundle ${child.bundleName}` }); continue; }
-            if (await createRelationship(sfClient, parentId, childId, b.bundleName, child.bundleName, seq++, 3, relationshipTypeId, send)) relCount++;
+            if (await createRelationship(sfClient, parentId, childId, b.bundleName, child.bundleName, seq++, 3, relationshipTypeId, send, true, undefined, includedGroup)) relCount++;
           }
         }
         send({ type: "batch_complete", batch: 3, name: "Create Relationships", count: relCount, duration: Date.now() - b3Start });
+        if (relCount < totalRels) {
+          // A bundle without all its components isn't usable — stop instead of reporting success.
+          send({ type: "batch_error", batch: 3, name: "Create Relationships", error: `${totalRels - relCount} of ${totalRels} components couldn't be added` });
+          send({ type: "error", message: `${totalRels - relCount} of ${totalRels} bundle components couldn't be added in Salesforce (see the Execution Log). Nothing after this step was run.` });
+          controller.close();
+          return;
+        }
 
         /* ══════════════════════════════════════════════════════
          * BATCH 4 — Create Dependencies (dep products + relationships)
@@ -547,10 +661,49 @@ export async function POST(req: NextRequest) {
               // Link dependency to its owner bundle
               const ownerBundleId = hs.bundleIds[dep.ownerBundleName] ?? hs.bundleIds[bundle.bundleName];
               if (ownerBundleId) {
-                await createRelationship(sfClient, ownerBundleId, resolved.id, dep.ownerBundleName, dep.name, seq++, 4, relationshipTypeId, send);
+                // A required component (the rule's product is always added); in a configurable bundle it needs the bundle's group.
+                const linked = await createRelationship(sfClient, ownerBundleId, resolved.id, dep.ownerBundleName, dep.name, seq++, 4, relationshipTypeId, send, true, undefined, groupsByParent.get(ownerBundleId)?.included ?? null);
+                if (!linked) {
+                  send({ type: "batch_error", batch: 4, name: "Create Dependencies", error: `${dep.name} couldn't be added to ${dep.ownerBundleName}` });
+                  send({ type: "error", message: `${dep.name} couldn't be added to ${dep.ownerBundleName} in Salesforce (see the Execution Log). Nothing after this step was run.` });
+                  controller.close();
+                  return;
+                }
               }
             }
           }
+        }
+        // Rules between two products that are BOTH already components of this bundle. Salesforce has no record for
+        // "component A requires component B" outside a Product Configurator rule, so the app enforces the one part it can
+        // store — the required product becomes a required component — and says plainly what isn't stored.
+        for (const rule of depRules.filter(r => r.active)) {
+          const target = allLeaves.find(l => l.product.name.toLowerCase() === rule.target.toLowerCase());
+          if (!target || !allLeaves.some(l => l.product.name.toLowerCase() === rule.source.toLowerCase())) continue;
+          const label = `${rule.source} ${rule.type.replace("_", " ").toLowerCase()} ${rule.target}`;
+          if (rule.type === "REQUIRES" || rule.type === "AUTO_ADD") {
+            const parentId = hs.bundleIds[target.ownerBundleName] ?? hs.bundleIds[bundle.bundleName];
+            const childId = hs.leafProductIds[target.product.name];
+            if (target.product.isRequired === false && parentId && childId) {
+              const ok = await setComponentRequired(sfClient, parentId, childId);
+              send({ type: "log", batch: 4, level: ok ? "success" : "warning", message: ok
+                ? `✓ "${label}": ${rule.target} is now a required component of ${target.ownerBundleName}, so it's always added with ${rule.source}.`
+                : `⚠ "${label}": couldn't make ${rule.target} a required component of ${target.ownerBundleName}.` });
+            } else {
+              send({ type: "log", batch: 4, level: "info", message: `"${label}": ${rule.target} is already a required component of ${target.ownerBundleName}, so the rule is always met. Salesforce stores no separate rule for it.` });
+            }
+          } else {
+            send({ type: "log", batch: 4, level: "warning", message: `⚠ "${label}" isn't stored in Salesforce: a rule between two components of the same bundle needs a Product Configurator rule, which this app doesn't create.` });
+          }
+        }
+        // An exclusion of a product outside the bundle creates nothing (the excluded product is never added), so say so
+        // instead of dropping the rule silently.
+        const exclusions = new Map<string, { source: string; target: string }>();
+        for (const r of [...depRules.filter(r => r.active && r.type === "EXCLUDES"), ...aiExcludes]) {
+          exclusions.set(`${r.source.toLowerCase()}|${r.target.toLowerCase()}`, r);
+        }
+        for (const rule of exclusions.values()) {
+          if (allLeaves.some(l => l.product.name.toLowerCase() === rule.target.toLowerCase())) continue; // reported above
+          send({ type: "log", batch: 4, level: "warning", message: `⚠ "${rule.source} excludes ${rule.target}" isn't stored in Salesforce: an exclusion needs a Product Configurator rule, which this app doesn't create. ${rule.target} was not added to the bundle, but nothing stops a seller adding it next to ${rule.source} on a quote.` });
         }
         send({ type: "batch_complete", batch: 4, name: "Create Dependencies", count: Object.keys(hs.depProductIds).length, duration: Date.now() - b4Start });
 
@@ -604,7 +757,30 @@ export async function POST(req: NextRequest) {
             if (res.records.length > 0) resolvedCatalog = { id: res.records[0].Id, name: res.records[0].Name, action: "reused" };
           } catch { /* */ }
 
-          // Tier 2: any existing
+          // Tier 2: the catalog this bundle's existing products already live in (e.g. a reused nested bundle and its
+          // components), so a parsed catalog name that isn't in this org doesn't scatter them into an unrelated catalog.
+          if (!resolvedCatalog) {
+            try {
+              const ids = Object.values(allProductIds).map(i => `'${soqlEscape(i)}'`);
+              if (ids.length) {
+                const res = await sfClient.query<{ ProductCategory: { CatalogId: string; Catalog: { Name: string } | null } | null }>(
+                  `SELECT ProductCategory.CatalogId, ProductCategory.Catalog.Name FROM ProductCategoryProduct WHERE ProductId IN (${ids.join(",")})`,
+                );
+                const counts = new Map<string, { name: string; n: number }>();
+                for (const r of res.records) {
+                  const cid = r.ProductCategory?.CatalogId; if (!cid) continue;
+                  const c = counts.get(cid) ?? { name: r.ProductCategory?.Catalog?.Name ?? cid, n: 0 }; c.n++; counts.set(cid, c);
+                }
+                const best = [...counts.entries()].sort((a, b) => b[1].n - a[1].n)[0];
+                if (best) {
+                  resolvedCatalog = { id: best[0], name: best[1].name, action: "reused_fallback" };
+                  send({ type: "log", batch: 6, level: "warning", message: `Catalog "${desiredCatalogName}" not found — using "${best[1].name}", where this bundle's existing products already are` });
+                }
+              }
+            } catch { /* fall through to any existing catalog */ }
+          }
+
+          // Tier 3: any existing
           if (!resolvedCatalog) {
             try {
               const res = await sfClient.query<{ Id: string; Name: string }>("SELECT Id, Name FROM ProductCatalog ORDER BY CreatedDate DESC LIMIT 1");
@@ -615,7 +791,7 @@ export async function POST(req: NextRequest) {
             } catch { /* */ }
           }
 
-          // Tier 3: create
+          // Tier 4: create
           if (!resolvedCatalog) {
             try {
               const createRes = await sfClient.createRecord("ProductCatalog", { Name: desiredCatalogName });
@@ -715,7 +891,7 @@ export async function POST(req: NextRequest) {
         if (phase1.models.length) send({ type: "log", batch: 7, level: "info", message: `Org selling models (${phase1.models.length}): ${phase1.models.map(m => `${m.Name}${m.Status && m.Status !== "Active" ? ` [${m.Status}]` : ""}`).join(" · ")}` });
         for (const l of phase1.linked) {
           hs.productSellingModelIds[l.name] = l.model.id;
-          const origin = l.model.defaulted ? `no selling model requested → default "${l.model.name}"` : `requested "${l.sellingModel}" → "${l.model.name}"`;
+          const origin = l.keptExisting ? `existing product keeps its selling model "${l.model.name}" ("${l.keptExisting.requested}" not added)` : l.model.defaulted ? `no selling model requested → default "${l.model.name}"` : `requested "${l.sellingModel}" → "${l.model.name}"`;
           send({ type: "log", batch: 7, level: "info", message: `› [${l.kind}] "${l.name}" — ${origin}${l.existingModels.length ? ` · already linked to: ${l.existingModels.join(", ")}` : ""}${l.activated ? " · activated Draft model" : ""}` });
           if (!l.alreadyLinked) send({ type: "record_created", batch: 7, sobject: "ProductSellingModelOption", id: l.optionId, name: l.name });
           send({ type: "commercialization_update", product: l.name, sellingModel: l.model.name, sellingModelAction: l.alreadyLinked ? "reused" : "created" });
@@ -799,6 +975,24 @@ export async function POST(req: NextRequest) {
           }
         }
 
+        /* ── Pricing data: Salesforce prices and validates bundles from its Price Book Entry decision tables, not from
+         * PricebookEntry. New entries are invisible until those tables are refreshed — saving a quote with this bundle then fails
+         * "couldn't retrieve the product and price information… refresh the Decision Tables". Same refresh as product save. ── */
+        try {
+          const allIds = [...Object.values(hs.bundleIds), ...Object.values(hs.leafProductIds), ...Object.values(hs.depProductIds)];
+          const api = rampApiFor(sfClient, sfClient.apiVersion);
+          const stale = await stalePricingDataFor(api, allIds);
+          if (stale.tables.length) {
+            send({ type: "log", batch: 9, level: "info", message: `Refreshing Salesforce pricing data (${stale.tables.map(t => t.label ?? t.apiName).join(", ")}) so quotes can find the new prices…` });
+            const r = await refreshPricingTables(api, stale.tables, { sleep: ms => new Promise<void>(res => setTimeout(res, ms)), waitMs: 60_000 });
+            send({ type: "log", batch: 9, level: r.failed.length || r.pending.length ? "warning" : "success", message: r.failed.length
+              ? `Salesforce didn't refresh its pricing data, so quotes can't price this bundle yet: ${describeRefresh(r)}. Refresh the Price Book Entry decision tables (Setup → Decision Tables).`
+              : r.pending.length ? `Pricing data is still refreshing in Salesforce (${r.pending.join(", ")}) — quotes can price this bundle once it finishes.` : `✓ Pricing data refreshed: ${describeRefresh(r)}` });
+          }
+        } catch (err) {
+          send({ type: "log", batch: 9, level: "warning", message: `The pricing-data refresh couldn't be checked: ${(err as Error).message}. If a quote says "couldn't retrieve the product and price information", refresh the Price Book Entry decision tables.` });
+        }
+
         /* ══════════════════════════════════════════════════════
          * Done
          * ══════════════════════════════════════════════════════ */
@@ -817,7 +1011,8 @@ export async function POST(req: NextRequest) {
       } catch (err) {
         send({ type: "error", message: (err as Error).message });
       } finally {
-        controller.close();
+        // Early exits above already closed the stream; closing twice throws and turns the error the user should see into a network error.
+        try { controller.close(); } catch { /* already closed */ }
       }
     },
   });

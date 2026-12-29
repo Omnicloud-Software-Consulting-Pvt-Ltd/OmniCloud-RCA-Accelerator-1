@@ -11,9 +11,12 @@ import { isUnsupportedSObject, findOrCreate } from "@/lib/products/server/salesf
 import { persistProductPrice, type PersistedPrice } from "@/lib/products/server/pricebookEntry";
 import { resolveProductFields } from "@/lib/products/server/productFieldResolution";
 import { parseProductPrice } from "@/lib/products/price";
+import { NOT_IN_CATALOG_MESSAGE } from "@/lib/products/catalogPlacement";
 import { checkProductDuplicate } from "@/lib/products/server/duplicateCheck";
 import { configApiFor, readProductConfiguration, relationsOf, resolveRevenueConfig, verifyRequestedConfiguration, type ConfigApi } from "@/lib/products/server/revenueConfig";
 import type { ProductConfiguration, RevenueConfigResolution } from "@/lib/products/revenueConfig";
+import { rampApiFor } from "@/lib/ramp/server/api";
+import { describeRefresh, refreshPricingTables, stalePricingDataFor } from "@/lib/pricing/pricingDataFreshness";
 
 /* ─────────────────────────────────────────────────────────────────────────────
  * Route handler — POST /api/sf/products/save
@@ -158,6 +161,8 @@ export async function POST(req: NextRequest) {
     }
   }
 
+  if (!steps.categoryAssignment) warnings.push(NOT_IN_CATALOG_MESSAGE);
+
   /* ── Step 3: Selling Model — resolve an EXISTING ProductSellingModel (never
    * creates one, so no duplicate models), activate it if it's Draft, and link
    * it to the product via ProductSellingModelOption. The PricebookEntry side
@@ -219,6 +224,23 @@ export async function POST(req: NextRequest) {
         : (e instanceof SalesforceError ? e.message : (e as Error).message);
     }
     if (priceError) errors.push({ step: "pricebookEntry", error: priceError });
+  }
+
+  /* ── Pricing data: Salesforce prices quotes/orders from its Price Book Entry decision tables, not from PricebookEntry, so a new
+   * price is invisible to pricing ("couldn't retrieve the product and price information") until those tables are refreshed. ── */
+  if (steps.pricebookEntry) {
+    try {
+      const api = rampApiFor(client, client.apiVersion);
+      const stale = await stalePricingDataFor(api, [productId]);
+      if (stale.tables.length) {
+        const r = await refreshPricingTables(api, stale.tables, { sleep: ms => new Promise<void>(res => setTimeout(res, ms)), waitMs: 60_000 });
+        steps.pricingData = { refreshed: r.refreshed, pending: r.pending, failed: r.failed, message: describeRefresh(r) };
+        if (r.pending.length) warnings.push(`Pricing data is still refreshing in Salesforce (${r.pending.join(", ")}) — quotes can price this product once it finishes.`);
+        if (r.failed.length) warnings.push(`The price was saved, but Salesforce didn't refresh its pricing data, so quotes can't price this product yet: ${describeRefresh(r)}. Refresh the Price Book Entry decision tables (Setup → Decision Tables).`);
+      }
+    } catch (e) {
+      warnings.push(`The price was saved, but the pricing-data refresh couldn't be checked: ${(e as Error).message}`);
+    }
   }
 
   /* ── Selling model mapping — read back from Salesforce: model Active, option linked, and every written PricebookEntry

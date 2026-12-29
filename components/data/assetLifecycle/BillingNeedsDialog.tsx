@@ -6,6 +6,7 @@ import { LoadingRow, Modal, useBillingData } from "@/components/data/billing/bil
 import { quoteApiPost, toErrorPanelData, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
 import type { BillingNeed, LifecycleTransaction } from "@/lib/assetLifecycle/types";
 import { Badge, Notice, fmtMoney, fmtNum } from "./lifecycleUi";
+import { recordFormColors } from "@/components/forms/RecordForm";
 
 export interface BillingChoicesResponse {
   needs: BillingNeed[];
@@ -94,7 +95,7 @@ export default function BillingNeedsDialog({ isDark, tx, onDone, onEditBilling }
           </Notice>
         )}
         {!review && data && decidable.map(n => (
-          <div key={keyOf(n)} style={{ border: `1px solid ${t.border}`, borderRadius: 12, padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+          <div key={keyOf(n)} style={{ border: recordFormColors(isDark).cardBorder, background: recordFormColors(isDark).cardBg, borderRadius: 12, padding: 16, display: "flex", flexDirection: "column", gap: 8 }}>
             <div style={{ fontSize: 13, fontWeight: 700, color: t.heading }}>{n.kind === "billing-policy" ? `Billing Policy for product ${n.product?.name}` : `Billing Treatment for ${n.product?.name ?? "order product"}`}</div>
             <div style={{ fontSize: 12, color: t.body }}>{n.message}</div>
             {products(n).map(p => (

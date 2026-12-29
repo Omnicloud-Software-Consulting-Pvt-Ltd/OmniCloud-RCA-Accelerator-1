@@ -6,7 +6,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DUPLICATE_RULES, chooseRelationship, coerceValue, mapFieldKeys } from "./operations";
+import { DUPLICATE_RULES, chooseRelationship, coerceValue, deferPolicyActivation, mapFieldKeys } from "./operations";
 import { assistantSystemPrompt, metadataBrief, operationsFromAi } from "./assistantAi";
 import type { FieldMeta, ObjectMeta, TaxMetadata } from "@/lib/tax/types";
 
@@ -113,4 +113,21 @@ test("AI: the system prompt is grounded in this org's metadata (fields, picklist
   assert.doesNotMatch(brief, /OwnerId/);
   assert.match(brief, /GeoState: \(not available in this org\)/);
   assert.match(assistantSystemPrompt(meta), /NEVER output Salesforce Ids/);
+});
+
+test("Active Default-selection policy + its default assignment in one request → created Draft, activated after the assignment (p18 2026-12-09)", () => {
+  const ops = deferPolicyActivation([
+    { key: "op1", op: "create", object: "TaxPolicy", fields: { Name: "Ontario HST Policy", Status: "Active", TreatmentSelection: "Default" } },
+    { key: "op2", op: "create", object: "TaxTreatment", fields: { Name: "Ontario HST Treatment", TaxPolicyId: "Ontario HST Policy", Status: "Active" } },
+    { key: "op3", op: "assign", object: "TaxTreatment", target: { name: "Ontario HST Treatment" }, relation: { object: "TaxPolicy", target: { name: "ontario hst policy" }, kind: "default" } },
+    { key: "op4", op: "assign", object: "Product2", target: { name: "Mouse" }, relation: { object: "TaxPolicy", target: { name: "Ontario HST Policy" } } },
+  ]);
+  assert.equal(ops[0].fields?.Status, "Draft");
+  assert.deepEqual(ops.map(o => `${o.key}:${o.op}`), ["op1:create", "op2:create", "op3:assign", "op1a:activate", "op4:assign"]);
+  assert.equal(ops[3].target?.name, "Ontario HST Policy");
+});
+
+test("Active policy without a default assignment in the request is left as asked", () => {
+  const input = [{ key: "op1", op: "create" as const, object: "TaxPolicy", fields: { Name: "P", Status: "Active", TreatmentSelection: "Default" } }];
+  assert.deepEqual(deferPolicyActivation(input), input);
 });

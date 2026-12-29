@@ -1,7 +1,10 @@
+import { appUsageApiFromRamp, describeAppUsage, ensureRlmAppUsage } from "@/lib/salesforce/appUsage";
 import type { RampApi } from "@/lib/ramp/server/api";
 import { connectFailed, sfMessage, soql } from "@/lib/ramp/server/api";
 import { QUOTE_BUSY, QUOTE_FAILED, QUOTE_PRICED } from "@/lib/ramp/execution";
 import { repriceQuote, type RunDeps } from "@/lib/ramp/server/runner";
+import { withDiagnosis } from "@/lib/pricing/server/pricingDiagnosis";
+import { STALE_PRICING_MESSAGE, stalePricingDataFor, type StalePricingData } from "@/lib/pricing/pricingDataFreshness";
 
 /**
  * Quote → Order with Salesforce's own standard action createOrderFromQuote (Revenue Cloud), so the order carries EVERYTHING on the
@@ -52,6 +55,58 @@ export async function ordersFromQuote(api: RampApi, quoteId: string): Promise<Qu
   return rows.map(r => ({ id: String(r.Id), orderNumber: str(r.OrderNumber), status: str(r.Status), totalAmount: num(r.TotalAmount), createdDate: str(r.CreatedDate), itemCount: ((r.OrderItems as { totalSize?: number; records?: unknown[] } | null)?.totalSize ?? (r.OrderItems as { records?: unknown[] } | null)?.records?.length ?? 0) }));
 }
 
+/* ── Has the quote changed since its latest order? (read-only) ── */
+
+/** Slack for Salesforce stamping lines and the order in the same transaction. */
+const ORDER_CHANGE_SLACK_MS = 60_000;
+
+export interface QuoteOrderStatus {
+  orders: QuoteOrder[];
+  /** True when the quote's line items were added or edited after its latest order was created. */
+  changedSinceOrder: boolean;
+  reason: string | null;
+}
+
+/** Pure: compares the quote's lines with its latest order. */
+export function orderStatusFrom(orders: QuoteOrder[], lines: { count: number; lastModified: string | null }): QuoteOrderStatus {
+  const latest = orders[0];
+  if (!latest) return { orders, changedSinceOrder: false, reason: null };
+  const created = latest.createdDate ? Date.parse(latest.createdDate) : NaN;
+  const changed = lines.lastModified ? Date.parse(lines.lastModified) : NaN;
+  if (Number.isFinite(created) && Number.isFinite(changed) && changed > created + ORDER_CHANGE_SLACK_MS) {
+    return { orders, changedSinceOrder: true, reason: `Quote lines were edited on ${new Date(changed).toLocaleString()}, after order ${latest.orderNumber ?? latest.id} was created.` };
+  }
+  // Line counts are NOT compared: amendment/renewal quotes list every asset while their order carries only the changed lines,
+  // and bundles can differ too (p16 quote 00000017: 5 lines, order 00000110 with 1 product — correctly not "changed").
+  return { orders, changedSinceOrder: false, reason: null };
+}
+
+export async function quoteOrderStatus(api: RampApi, quoteId: string): Promise<QuoteOrderStatus> {
+  const orders = await ordersFromQuote(api, quoteId);
+  if (!orders.length) return { orders, changedSinceOrder: false, reason: null };
+  const [agg] = await api.query<Row>(`SELECT COUNT(Id) c, MAX(LastModifiedDate) m FROM QuoteLineItem WHERE QuoteId = ${soql(quoteId)}`).catch(() => [] as Row[]);
+  return orderStatusFrom(orders, { count: num(agg?.c) ?? 0, lastModified: str(agg?.m) });
+}
+
+/** Order status for many quotes at once (Quote History). Read-only; two queries. */
+export async function quoteOrderStatuses(api: RampApi, quoteIds: string[]): Promise<Record<string, QuoteOrderStatus>> {
+  const ids = [...new Set(quoteIds)].slice(0, 200);
+  const out: Record<string, QuoteOrderStatus> = {};
+  if (!ids.length) return out;
+  const inList = ids.map(soql).join(",");
+  const orderRows = await api.query<Row>(`SELECT Id, QuoteId, OrderNumber, Status, TotalAmount, CreatedDate, (SELECT Id FROM OrderItems) FROM Order WHERE QuoteId IN (${inList}) ORDER BY CreatedDate DESC LIMIT 2000`);
+  const lineRows = await api.query<Row>(`SELECT QuoteId q, COUNT(Id) c, MAX(LastModifiedDate) m FROM QuoteLineItem WHERE QuoteId IN (${inList}) GROUP BY QuoteId`).catch(() => [] as Row[]);
+  const lines = new Map(lineRows.map(r => [String(r.q), { count: num(r.c) ?? 0, lastModified: str(r.m) }]));
+  for (const id of ids) {
+    const orders = orderRows.filter(r => String(r.QuoteId).slice(0, 15) === id.slice(0, 15)).map(r => ({
+      id: String(r.Id), orderNumber: str(r.OrderNumber), status: str(r.Status), totalAmount: num(r.TotalAmount), createdDate: str(r.CreatedDate),
+      itemCount: ((r.OrderItems as { totalSize?: number; records?: unknown[] } | null)?.totalSize ?? (r.OrderItems as { records?: unknown[] } | null)?.records?.length ?? 0),
+    }));
+    out[id] = orderStatusFrom(orders, lines.get(id) ?? [...lines.entries()].find(([k]) => k.slice(0, 15) === id.slice(0, 15))?.[1] ?? { count: 0, lastModified: null });
+  }
+  return out;
+}
+
 /* ── Pricing state (read-only) ── */
 
 export async function readQuotePricing(api: RampApi, quoteId: string): Promise<QuotePricingState> {
@@ -93,6 +148,12 @@ async function waitWhileBusy(api: RampApi, quoteId: string, until: number, sleep
  * waits (never sends a second request). Otherwise ONE Place Sales Transaction (pricingPref "Force") request, then waits and re-reads.
  * `force` reprices even when the quote looks fresh (used when Salesforce itself says the prices aren't updated).
  */
+/** Price Book Entry decision tables older than the newest price of any product on this quote. */
+export async function stalePricingForQuote(api: RampApi, quoteId: string): Promise<StalePricingData> {
+  const lines = await api.query<Row>(`SELECT Product2Id FROM QuoteLineItem WHERE QuoteId = ${soql(quoteId)}`);
+  return stalePricingDataFor(api, [...new Set(lines.map(l => String(l.Product2Id)))]);
+}
+
 export async function ensureQuotePriced(api: RampApi, quoteId: string, deps: CreateOrderDeps, opts: { force?: boolean } = {}): Promise<EnsurePricedOutcome> {
   const until = Date.now() + (deps.repriceBudgetMs ?? REPRICE_BUDGET_MS);
   const timeoutError = (state: QuotePricingState, repriced: boolean): EnsurePricedOutcome => ({ ok: false, status: 504, code: "REPRICE_TIMEOUT", repriced, state,
@@ -109,8 +170,15 @@ export async function ensureQuotePriced(api: RampApi, quoteId: string, deps: Cre
   // re-read quote (failed calculation → REPRICE_FAILED, still not current → QUOTE_PRICES_STALE, still running → REPRICE_TIMEOUT).
   const sent = r.calls[0];
   if (!sent || connectFailed(sent.status, sent.response)) {
-    return { ok: false, status: 422, code: "REPRICE_FAILED", repriced: false, state: await readQuotePricing(api, quoteId).catch(() => null),
-      error: `Salesforce couldn't reprice the quote, so no order was created. ${r.message}` };
+    const state = await readQuotePricing(api, quoteId).catch(() => null);
+    // "couldn't retrieve the product and price information" = a price newer than the Price Book Entry decision tables.
+    const stale = STALE_PRICING_MESSAGE.test(r.message) ? await stalePricingForQuote(api, quoteId).catch(() => null) : null;
+    if (stale?.tables.length) {
+      return { ok: false, status: 422, code: "PRICING_DATA_STALE", repriced: false, state,
+        error: `Salesforce can't price this quote yet: the price for ${stale.newestEntry?.product ?? "a product on it"} was saved ${stale.newestEntry?.modifiedAt ?? ""} — after the last refresh of ${stale.tables.map(t => `${t.apiName} (${t.lastRefreshed ?? "never"})`).join(" and ")}. Refresh the pricing data, then create the order again. No order was created.` };
+    }
+    return { ok: false, status: 422, code: "REPRICE_FAILED", repriced: false, state,
+      error: `Salesforce couldn't reprice the quote, so no order was created. ${await withDiagnosis(api, r.message)}` };
   }
   // Re-read the authoritative quote; wait out any remaining asynchronous pricing within the budget.
   ({ state, verdict } = await waitWhileBusy(api, quoteId, until, deps.sleep, r.requestedAt));
@@ -133,14 +201,18 @@ export async function withQuoteLock<T>(key: string, fn: () => Promise<T>): Promi
 
 /* ── Create the order ── */
 
-export async function createOrderFromQuote(api: RampApi, quoteId: string, deps: CreateOrderDeps): Promise<CreateOrderOutcome> {
+export async function createOrderFromQuote(api: RampApi, quoteId: string, deps: CreateOrderDeps, opts: { newOrder?: boolean } = {}): Promise<CreateOrderOutcome> {
   const [quote] = await api.query<Row>(`SELECT Id, Name, QuoteNumber, Status FROM Quote WHERE Id = ${soql(quoteId)}`);
   if (!quote) return { ok: false, status: 404, code: "QUOTE_NOT_FOUND", error: "This quote no longer exists or isn't visible to your user." };
   const label = str(quote.QuoteNumber) ?? str(quote.Name) ?? quoteId;
 
-  // Idempotent: an order already created from this quote is returned — no repricing, no second order.
-  const existing = await ordersFromQuote(api, quoteId);
-  if (existing.length) return { ok: true, created: false, order: existing[0], message: `Quote ${label} already has order ${existing[0].orderNumber ?? existing[0].id} (${existing[0].status ?? "status unknown"}) — opened it instead of creating a second order.` };
+  // Idempotent: an order already created from this quote is returned — no repricing, no second order — UNLESS the seller asked
+  // for a new order AND the quote changed after its latest order (then the new order carries the edited lines).
+  const status = await quoteOrderStatus(api, quoteId);
+  const existing = status.orders;
+  if (existing.length && !opts.newOrder) return { ok: true, created: false, order: existing[0], message: `Quote ${label} already has order ${existing[0].orderNumber ?? existing[0].id} (${existing[0].status ?? "status unknown"}) — opened it instead of creating a second order.${status.changedSinceOrder ? ` The quote changed since then; use "Create New Order" to order the current lines.` : ""}` };
+  if (existing.length && !status.changedSinceOrder) return { ok: false, status: 409, code: "QUOTE_UNCHANGED_SINCE_ORDER", error: `Quote ${label} hasn't changed since order ${existing[0].orderNumber ?? existing[0].id} was created, so a second order wasn't created (it would be a duplicate). Edit the quote first, or open the existing order.` };
+  const before = new Set(existing.map(o => o.id));
 
   if (NOT_ORDERABLE.test(str(quote.Status) ?? "")) return { ok: false, status: 422, code: "QUOTE_NOT_ORDERABLE", error: `Quote ${label} is ${quote.Status} — an order can't be created from a ${String(quote.Status).toLowerCase()} quote.` };
 
@@ -150,6 +222,10 @@ export async function createOrderFromQuote(api: RampApi, quoteId: string, deps: 
   // Salesforce must have priced the quote first (its own "Reprice All"), or createOrderFromQuote rejects it.
   let pricing = await ensureQuotePriced(api, quoteId, deps);
   if (!pricing.ok) return { ok: false, status: pricing.status, code: pricing.code, error: pricing.error, pricing: { repriced: pricing.repriced, state: pricing.state ?? undefined } };
+
+  // Revenue Lifecycle usage on the quote first — createOrderFromQuote copies it to the order; without it the order is never assetized.
+  const usageApi = appUsageApiFromRamp(api);
+  const quoteUsage = await ensureRlmAppUsage(usageApi, quoteId);
 
   const callAction = () => api.call("POST", `/actions/standard/${CREATE_ORDER_ACTION}`, { inputs: [{ quoteRecordId: quoteId }] });
   const rejection = (r: { status: number; body: unknown }) => {
@@ -176,8 +252,13 @@ export async function createOrderFromQuote(api: RampApi, quoteId: string, deps: 
   // Read the order back (Salesforce may finish creating it a moment after answering).
   const until = Date.now() + (deps.waitMs ?? 20_000);
   for (;;) {
-    const orders = await ordersFromQuote(api, quoteId);
-    if (orders.length) return { ok: true, created: true, order: orders[0], pricing, message: `Order ${orders[0].orderNumber ?? orders[0].id} created from quote ${label} (${orders[0].status ?? "status unknown"}, ${orders[0].itemCount} order product(s)) — read back from Salesforce.` };
+    // Only an order that wasn't there before counts (a quote can already have orders when a new one was requested).
+    const created = (await ordersFromQuote(api, quoteId)).filter(o => !before.has(o.id));
+    if (created.length) {
+      const orderUsage = await ensureRlmAppUsage(usageApi, created[0].id);
+      const usageNote = [describeAppUsage(quoteUsage, "quote"), describeAppUsage(orderUsage, "order")].filter(Boolean).join(" ");
+      return { ok: true, created: true, order: created[0], pricing, message: `${before.size ? "New order" : "Order"} ${created[0].orderNumber ?? created[0].id} created from quote ${label} (${created[0].status ?? "status unknown"}, ${created[0].itemCount} order product(s)) — read back from Salesforce.${usageNote ? ` ${usageNote}` : ""}` };
+    }
     if (Date.now() >= until) return { ok: true, created: true, pending: true, order: null, pricing, message: `Salesforce accepted the request${str(res.outputValues?.requestId) ? ` (${res.outputValues!.requestId})` : ""} but the order isn't readable yet — refresh in a moment.` };
     await deps.sleep(2000);
   }

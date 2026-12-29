@@ -1,3 +1,5 @@
+import { USAGE_MGMT_GUIDES } from "./usageGuides";
+import { DRO_GUIDES } from "./droGuides";
 /**
  * Beginner-friendly module introductions for <ModuleIntro> (components/help/ModuleIntro.tsx), shown at the top of every
  * /data module ("About this module"). One entry per module or workspace view, keyed by the same ids the app already uses
@@ -55,6 +57,10 @@ const PRICING_CONCEPTS: ModuleGuideConcept[] = [
 
 // ─────────────────────────────────────────────────────────────────────────────
 export const MODULE_GUIDES: Record<string, ModuleGuide> = {
+  // ══ Usage Management (sidebar group "usage") — lib/help/usageGuides.ts ══
+  ...USAGE_MGMT_GUIDES,
+  // ══ Dynamic Revenue Orchestrator (sidebar group "dro") — lib/help/droGuides.ts ══
+  ...DRO_GUIDES,
   // ══ Revenue Cloud Core ══
   "revenue-core": {
     title: "Revenue Cloud Core",
@@ -118,10 +124,20 @@ export const MODULE_GUIDES: Record<string, ModuleGuide> = {
     summary: "A Product Catalog is a top-level collection of categories. Categories hold the products sales users browse when adding lines to a quote or order.",
     why: "Without catalogs and categories, users have to search for products by name. Catalogs also let you present different product sets to different channels.",
     where: "Product Catalog Management: ProductCatalog → ProductCategory → ProductCategoryProduct.",
-    how: ["Create a catalog, add categories (they can be nested), then place products into categories."],
-    prerequisites: ["Products to place in categories."],
-    next: ["Assign products to categories, then check the product picker on a quote."],
+    how: ["Create Catalog: type a prompt (or fill the form) → Preview Record → Create Record. It is saved as a Salesforce ProductCatalog.", "Then open Categories to add categories (they can be nested) inside the catalog."],
+    prerequisites: ["Permission to create ProductCatalog records in the connected org."],
+    next: ["Create its categories, then place products into them (product creation can do this)."],
     connects: ["Product creation can find or create a catalog and category for you.", "The Revenue Cloud Core dashboard shows live catalog and category counts."],
+  },
+  categories: {
+    title: "Categories",
+    summary: "A Product Category sits inside a catalog (and optionally inside another category). Products are placed in categories so sales users can browse them.",
+    why: "Categories turn a flat product list into a browsable tree in the quote and order product picker.",
+    where: "Salesforce ProductCategory (Catalog = CatalogId, Parent Category = ParentCategoryId).",
+    how: ["Create Category: type a prompt (or fill the form) → Preview Record → Create Record.", "The Catalog must exist (or be created in the same prompt); the Parent Category is searched only inside that catalog."],
+    prerequisites: ["A catalog (create it under Catalogs or in the same prompt)."],
+    next: ["Place products into the category."],
+    connects: ["Catalogs", "Product creation can assign products to a category."],
   },
   bundles: {
     title: "Product Bundles",
@@ -204,7 +220,7 @@ export const MODULE_GUIDES: Record<string, ModuleGuide> = {
     title: "Orders",
     summary: "An order records what the customer bought (order products / order items). Activating it starts Revenue Cloud Billing.",
     why: "The order is the hand-off from selling to fulfilment and billing. Billing schedules and invoices come from activated order products.",
-    where: "Order and OrderItem. In Salesforce, orders can also come from Place Order / Place Sales Transaction APIs and be fulfilled through Dynamic Revenue Orchestrator. This app creates orders over the REST API and activates them; it doesn't drive orchestration.",
+    where: "Order and OrderItem. In Salesforce, orders can also come from Place Order / Place Sales Transaction APIs and be fulfilled through Dynamic Revenue Orchestrator. This app creates orders over the REST API and activates them; the Dynamic Revenue Orchestrator section submits them to DRO and tracks their fulfillment plans.",
     how: ["Create the order (account, price book, dates, bill-to), add order products, then activate.", "On activation Salesforce creates Billing Schedule Groups and Billing Schedules for billable products.", "Order products carry the tax treatment and billing data used later on the invoice."],
     prerequisites: ["Account with billing address and a bill-to contact.", "Products with a Billing Policy (and a Tax Policy if tax applies)."],
     next: ["Continue with Revenue Cloud Billing: check billing schedules, then generate and post the invoice."],
@@ -853,12 +869,6 @@ export const MODULE_GUIDES: Record<string, ModuleGuide> = {
     connects: ["Decision Tables."],
   },
 
-  // ══ Service Cloud / Custom ══
-  "work-orders": { title: "Work Orders", summary: "Field service jobs.", why: "Schedules and tracks on-site work.", where: "WorkOrder (Field Service). Not part of Revenue Cloud configuration.", how: ["The numbers on this tile are illustrative."], prerequisites: ["An Account/Asset."], next: ["—"], connects: ["Assets, Cases."] },
-  entitlements: { title: "Entitlements", summary: "The support a customer is entitled to.", why: "Drives SLAs.", where: "Entitlement (Service Cloud).", how: ["The numbers on this tile are illustrative."], prerequisites: ["An Account."], next: ["—"], connects: ["Cases, Assets."] },
-  knowledge: { title: "Knowledge", summary: "Help articles.", why: "Self-service and agent answers.", where: "Knowledge (Service Cloud).", how: ["The numbers on this tile are illustrative."], prerequisites: ["Knowledge enabled."], next: ["—"], connects: ["Cases."] },
-  queues: { title: "Queues", summary: "Shared work queues.", why: "Routes records to teams.", where: "Group (Queue).", how: ["The numbers on this tile are illustrative."], prerequisites: ["Users."], next: ["—"], connects: ["Cases, Leads."] },
-  "custom-records": { title: "Custom Records", summary: "Records of your org's custom objects.", why: "Covers org-specific data.", where: "Custom objects (__c).", how: ["The numbers on this tile are illustrative."], prerequisites: ["The custom object."], next: ["—"], connects: ["—"] },
 };
 
 /** Taxes view/module key (taxesNavKey) → guide key. */
@@ -912,7 +922,9 @@ export function moduleGuideKeyFor(ctx: ModuleGuideContext): string | null {
     key = v === "create" || v === "edit" ? "bundle-create" : v === "components" || v === "dependencies" ? "bundle-components" : "bundles";
   } else if (ctx.itemId === "attributes") {
     key = ctx.subView === "create" || ctx.subView === "edit" ? "attribute-create" : "attributes";
-  } else key = ctx.itemId;
+  } else if (ctx.groupId === "usage") key = `um:${ctx.itemId}`;
+  else if (ctx.groupId === "dro") key = `dro:${ctx.itemId}`;
+  else key = ctx.itemId;
   return key in MODULE_GUIDES ? key : null;
 }
 

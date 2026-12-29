@@ -2,11 +2,14 @@
 
 import { useEffect, useState } from "react";
 import { AnimatePresence } from "framer-motion";
-import { Ic } from "@/components/data/dashboardShell";
 import { tokens, inputStyle, PrimaryButton, GhostButton, PageShell, FooterBar, Spinner, ErrorPanel, CodeBlock } from "@/components/data/quotes/shared";
+import {
+  RecordFormShell, RecordFormHeader, RecordFormBody, RecordFormFooter, RecordAiPrompt, RecordNotice, JsonPreviewSection, RecordPrimaryButton,
+} from "@/components/forms/RecordForm";
 import ReferenceLookup from "@/components/data/shared/ReferenceLookup";
 import { BILLING_SEARCH_ENDPOINT } from "@/components/data/billing/BillingFieldInput";
 import { Panel, StatusPill, Modal, Row, LoadingRow, StatTile, useBillingData } from "@/components/data/billing/billingUi";
+import BillingDocCards from "@/components/data/billing/BillingDocCards";
 import { InvoicePicker, Field } from "@/components/data/billing/BillingPaymentsWorkspace";
 import { useSalesforceSuccess, useNotify } from "@/components/notifications/SalesforceSuccessContext";
 import { quoteApiGet, quoteApiPost, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
@@ -14,8 +17,8 @@ import { toBillingErrorPanel } from "@/lib/billing/client";
 import type { DebitInterpretation, DebitMemoLineRecord, DebitMemoModel, DebitMemoRecord, DebitResolution } from "@/lib/billing/server/debitMemos";
 import type { LifecycleState, LifecycleTarget } from "@/lib/billing/server/debitMemoLifecycle";
 import { Disclosure, DISCLOSURE_LABELS, WarningsDisclosure, ConfigNotesDisclosure } from "@/components/ui/Disclosure";
-import PromptGuide from "@/components/ai/PromptGuide";
 import { billingPromptGuides } from "@/lib/ai/promptGuides/billing";
+import { RecordPreviewScreen, RecordSuccessScreen } from "@/components/forms/RecordReview";
 
 const TARGETS: { id: LifecycleTarget; label: string; detail: string }[] = [
   { id: "draft", label: "Create only (leave as Draft)", detail: "Creates the debit memo and its lines. Nothing is posted or billed." },
@@ -204,7 +207,7 @@ function LifecyclePanel({ isDark, id, initialTarget, autoRun, onOpenInvoice }: {
   );
 }
 
-export type DebitMemosView = { mode: "dashboard" } | { mode: "detail"; id: string };
+export type DebitMemosView = { mode: "dashboard" } | { mode: "create" } | { mode: "history" } | { mode: "detail"; id: string };
 
 interface Nav { onNavigate: (view: DebitMemosView) => void; onOpenInvoice: (invoiceId: string) => void }
 
@@ -277,11 +280,11 @@ function ResultCard({ isDark, data, nav, title }: { isDark: boolean; data: { deb
   );
 }
 
-function Dashboard({ isDark, nav }: { isDark: boolean; nav: Nav }) {
+/** Create Debit Memo: prompt or form → validate → preview → create in Salesforce → verified result. */
+function CreateDebitMemo({ isDark, nav }: { isDark: boolean; nav: Nav }) {
   const t = tokens(isDark);
   const notify = useSalesforceSuccess();
   const model = useBillingData<DebitMemoModel>("Discover debit memos", "/api/billing/debit-memos/model");
-  const list = useBillingData<ListResponse>("Load debit memos", "/api/billing/debit-memos?pageSize=10");
   const [prompt, setPrompt] = useState("");
   const [draft, setDraft] = useState<UiDraft>(EMPTY);
   const [interpretation, setInterpretation] = useState<DebitInterpretation | { success: false; requiresInput: boolean; missingFields: string[]; message: string } | null>(null);
@@ -334,15 +337,102 @@ function Dashboard({ isDark, nav }: { isDark: boolean; nav: Nav }) {
     setBusy("create"); setError(null);
     try {
       const r = await quoteApiPost<Created & { success: true }>("Create debit memo", "/api/billing/debit-memos", { draft: toServerDraft(draft), idempotencyKey: preview.key });
-      setCreated(r); setPreview(null); list.reload();
+      setCreated(r); setPreview(null);
       notify({ title: "Debit Memo Created", message: `${r.debitMemo.number} · ${money(r.debitMemo.totalCharge, r.debitMemo.currency)}`, records: [{ objectApiName: "DebitMemo", recordId: r.debitMemo.id, recordName: r.debitMemo.number ?? r.debitMemo.id, salesforceUrl: r.debitMemo.salesforceUrl }] });
     } catch (err) {
       const panel = toBillingErrorPanel(err, "The Debit Memo could not be created");
       setError(panel);
       const raw = panel.raw as { resolution?: DebitResolution } | undefined;
-      if (raw?.resolution) setResolution(raw.resolution);
-      setPreview(null);
+      // The error stays on the Preview Record screen (same request key on retry); a changed, now-invalid draft goes back to the form.
+      if (raw?.resolution) { setResolution(raw.resolution); if (!raw.resolution.valid) setPreview(null); }
     } finally { setBusy(null); }
+  }
+
+  /* ── Record Created ── */
+  if (created) {
+    const dm = created.debitMemo;
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Debit Memo"
+        title={created.duplicate ? "Debit Memo Already Created" : "Debit Memo Created"}
+        recordId={dm.id}
+        recordName={dm.number ? `${dm.number} · ${money(dm.totalCharge, dm.currency)}` : null}
+        salesforceUrl={dm.salesforceUrl}
+        message={created.duplicate ? "A debit memo was already created for this request. Read back from Salesforce." : "Read back from Salesforce after creation."}
+        onCreateAnother={reset}
+        createAnotherLabel="+ Create Another Debit Memo"
+        onReturn={() => nav.onNavigate({ mode: "history" })}
+        returnLabel="Go to Debit Memo History"
+        extraActions={<GhostButton label="View Debit Memo" icon="eye" isDark={isDark} onClick={() => nav.onNavigate({ mode: "detail", id: dm.id })} />}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <ResultCard isDark={isDark} data={created} nav={nav} />
+          <LifecyclePanel isDark={isDark} id={dm.id} initialTarget={target} autoRun={target !== "draft"} onOpenInvoice={nav.onOpenInvoice} />
+        </div>
+      </RecordSuccessScreen>
+    );
+  }
+
+  /* ── Preview Record (Review Debit Memo) ── */
+  if (preview) {
+    const res = preview.res;
+    const then = TARGETS.find(x => x.id === target);
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Debit Memo"
+        recordName={`${res.account?.name ?? "Debit Memo"} · ${money(res.computedTotal, cur)}`}
+        icon="file-text"
+        fields={[
+          { label: "Account", value: res.account?.name ?? "—" },
+          { label: "Invoice", value: res.invoice?.number ?? "—" },
+          { label: "Reason", value: res.reason ?? "—", span: 2 },
+          { label: "Total Debit", value: <strong>{money(res.computedTotal, cur)}</strong> },
+          { label: "Currency", value: m?.currency.code ?? m?.currency.symbol ?? "—" },
+          { label: "Created as", value: res.createAs.status },
+          { label: "Next Billing Date", value: res.nextBillingDate ?? "Resolved from Salesforce before posting (account billing date, else today)" },
+          { label: "Then", value: `${then?.label ?? target}${then?.detail ? ` — ${then.detail}` : ""}`, span: 2 },
+          ...(["invoiced", "settled"].includes(target) ? [{ label: "Billing", value: `${STANDARD_BILLING.label} — ${STANDARD_BILLING.detail}`, span: 2 as const }] : []),
+        ]}
+        checks={[
+          { ok: res.valid, text: res.valid ? "Validated in Salesforce — account, invoice and products resolved." : "Fix the issues on the form first." },
+          ...res.issues.filter(x => x.severity !== "error").map(x => ({ ok: false, icon: "info", text: x.message })),
+          ...(target !== "draft" ? [{ ok: false, text: `Posting a debit memo${target !== "posted" ? " and generating/posting its invoice" : ""} can't be undone from here. Each step is performed through Salesforce and verified before the next one starts.` }] : []),
+          { ok: true, icon: "info", text: "On confirm the server re-resolves and re-validates everything, then creates the debit memo and its lines in one all-or-nothing Salesforce request and reads them back." },
+        ]}
+        checksTitle="PRE-SAVE CHECKS"
+        saving={busy === "create"}
+        createLabel="Create Debit Memo"
+        disabled={!res.valid || (!!busy && busy !== "create")}
+        error={error ? <><strong>{error.title}:</strong> {error.message}</> : undefined}
+        onBack={() => { setPreview(null); setError(null); }}
+        onCancel={reset}
+        onCreate={() => { void create(); }}
+      >
+        <Panel isDark={isDark} title={`Debit Memo Lines (${res.lines.length})`} icon="list">
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+            <thead><tr>{["Line", "Description", "Product", "Qty × Unit Price", "Amount", "Invoice Line"].map(h => <th key={h} style={{ textAlign: "left", padding: "6px 8px", color: t.dim, fontSize: 10.5, textTransform: "uppercase", borderBottom: `1px solid ${t.border}` }}>{h}</th>)}</tr></thead>
+            <tbody>{res.lines.map(l => (
+              <tr key={l.index} style={{ borderBottom: `1px solid ${t.border}` }}>
+                <td style={{ padding: "6px 8px", fontWeight: 700 }}>{l.index + 1}</td>
+                <td style={{ padding: "6px 8px" }}>{l.description}</td>
+                <td style={{ padding: "6px 8px" }}>{l.product?.name ?? "—"}</td>
+                <td style={{ padding: "6px 8px" }}>{l.quantity} × {money(l.unitPrice, cur)}</td>
+                <td style={{ padding: "6px 8px", fontWeight: 700 }}>{money(l.amount, cur)}</td>
+                <td style={{ padding: "6px 8px" }}>{l.invoiceLine ? l.invoiceLine.product ?? l.invoiceLine.name : "—"}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </Panel>
+        <ConfigNotesDisclosure isDark={isDark} notes={res.lines.flatMap(l => l.assumptions)} />
+        <div>
+          <button type="button" onClick={() => setShowTech(v => !v)} style={{ background: "none", border: "none", padding: 0, color: t.dim, fontSize: 11, cursor: "pointer", textDecoration: "underline" }}>{showTech ? "Hide Salesforce request" : "Show Salesforce request"}</button>
+          {showTech && <div style={{ marginTop: 6 }}><CodeBlock open isDark={isDark} data={toServerDraft(draft)} /></div>}
+        </div>
+        {error && <ErrorPanel isDark={isDark} error={error} />}
+      </RecordPreviewScreen>
+    );
   }
 
   const issues = resolution?.issues ?? [];
@@ -350,62 +440,61 @@ function Dashboard({ isDark, nav }: { isDark: boolean; nav: Nav }) {
   const invoiceLines = resolution?.invoice?.lines ?? (invLines && invLines.invoiceId === draft.invoice?.id ? invLines.lines : []);
   const uiTotal = Math.round(draft.lines.reduce((s, l) => s + (lineAmount(l) ?? 0), 0) * 100) / 100;
 
-  return (
-    <PageShell footer={
-      <FooterBar isDark={isDark}>
-        <GhostButton label="Clear" icon="x" isDark={isDark} disabled={!!busy} onClick={reset} />
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          {busy && <Spinner isDark={isDark} size={13} />}
-          <PrimaryButton label={busy === "validate" ? "Validating…" : "Review Debit Memo"} icon="check-circle" isDark={isDark} disabled={!m?.available || !!busy || !editing} onClick={review} />
-        </div>
-      </FooterBar>}>
-      <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
-        <div>
-          <div style={{ fontSize: 16, fontWeight: 800, color: t.heading, letterSpacing: "-0.02em" }}>Debit Memos</div>
-          <div style={{ fontSize: 11.5, color: t.dim }}>A debit memo charges a customer an additional amount (a missed service, extra units, a late fee). Salesforce bills it on an invoice in a later invoice run. Describe the charge — the AI interprets it, every record is resolved in Salesforce, and you review before anything is created.</div>
-        </div>
-        {model.error && <ErrorPanel isDark={isDark} error={model.error} />}
-        {m && !m.available && <div role="alert" style={{ fontSize: 12.5, color: t.warn, fontWeight: 600, padding: "10px 12px", borderRadius: 10, border: `1px solid ${t.warn}55`, background: `${t.warn}0c` }}>⚠ {m.reason}</div>}
-        {list.data && (
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <StatTile isDark={isDark} label="Total Debit Memos" value={String(list.data.totalSize)} />
-            {list.data.statusValues.map(s => <StatTile key={s} isDark={isDark} label={s} value={String(list.data!.byStatus.find(b => b.status === s)?.count ?? 0)} color={/posted/i.test(s) ? "#00C875" : /draft|pending/i.test(s) ? t.warn : /cancel|void|error/i.test(s) ? t.error : t.accent} />)}
-            <StatTile isDark={isDark} label="Total Debit Amount" value={money(list.data.byStatus.filter(b => !/cancel|void/i.test(b.status)).reduce((s, b) => s + (b.amount ?? 0), 0), cur)} />
-          </div>
-        )}
+  const header = (
+    <RecordFormHeader
+      isDark={isDark}
+      icon="file-text"
+      title="Create Debit Memo"
+      onCancel={busy ? undefined : () => nav.onNavigate({ mode: "dashboard" })}
+      cancelLabel="Back to Debit Memos"
+      subtitle="A debit memo charges a customer an additional amount (a missed service, extra units, a late fee). Salesforce bills it on an invoice in a later invoice run."
+      progress={editing ? { filled: (draft.account ? 1 : 0) + (draft.lines.length > 0 ? 1 : 0), total: 2 } : null}
+    />
+  );
 
-        {/* Prompt */}
-        <div style={{ borderRadius: 16, padding: 16, border: `1px solid ${t.accent}45`, background: isDark ? "linear-gradient(135deg, rgba(0,212,255,0.08), rgba(30,144,255,0.04))" : "linear-gradient(135deg, rgba(0,152,204,0.07), rgba(9,104,211,0.03))" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, fontWeight: 800, color: t.heading }}><span style={{ color: t.accent, display: "inline-flex" }}><Ic n="sparkles" s={15} /></span> Describe the debit memo</div>
-          <div style={{ fontSize: 12, color: t.dim, margin: "4px 0 10px" }}>The AI only interprets your request. Accounts, invoices and products are looked up in Salesforce — nothing is created until you review and confirm.{m ? ` This org bills in ${m.currency.code ?? m.currency.symbol ?? "its configured currency"}.` : ""}</div>
-          <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
-            <textarea value={prompt} onChange={e => setPrompt(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void interpret(); }} rows={3}
-              placeholder='e.g. "Create a debit memo for Any Partner Inc for ₹10,000 consisting of ₹6,000 installation and ₹4,000 premium support."' style={{ ...inputStyle(t), flex: "1 1 420px", resize: "vertical", fontSize: 13.5 }} />
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <PrimaryButton label={busy === "interpret" ? "Interpreting…" : "Create Debit Memo"} icon="sparkles" isDark={isDark} disabled={!prompt.trim() || !!busy || !m?.available} onClick={interpret} />
-              <GhostButton label="Enter manually" icon="edit" isDark={isDark} disabled={!!busy} onClick={() => { setDraft(d => (d.lines.length ? d : { ...d, lines: [blankLine()] })); setCreated(null); }} />
-            </div>
-          </div>
-          {busy === "interpret" && <div style={{ marginTop: 10, display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: t.dim }}><Spinner isDark={isDark} size={13} /> Interpreting the request and resolving account, invoice and products in Salesforce…</div>}
+  return (
+    <RecordFormShell header={header} footer={
+      <RecordFormFooter isDark={isDark} onCancel={busy ? undefined : reset} cancelLabel="Clear" note={busy && busy !== "validate" ? <Spinner isDark={isDark} size={13} /> : undefined}>
+        <RecordPrimaryButton isDark={isDark} label="Review Debit Memo" busyLabel="Validating…" busy={busy === "validate"} icon="check-circle" disabled={!m?.available || !!busy || !editing} onClick={review} />
+      </RecordFormFooter>}>
+      <RecordFormBody>
+        {model.error && <ErrorPanel isDark={isDark} error={model.error} />}
+        {m && !m.available && <div role="alert"><RecordNotice isDark={isDark} tone="warn">{m.reason}</RecordNotice></div>}
+
+        {/* Prompt — or enter the debit memo manually */}
+        <RecordAiPrompt
+          isDark={isDark}
+          subject="debit memo"
+          prompt={prompt}
+          onPromptChange={setPrompt}
+          onGenerate={() => { if (!busy && m?.available) void interpret(); }}
+          generating={busy === "interpret"}
+          generateLabel="Generate"
+          placeholder='e.g. "Create a debit memo for Any Partner Inc for ₹10,000 consisting of ₹6,000 installation and ₹4,000 premium support."'
+          guide={billingPromptGuides.debitMemo}
+          status={busy === "interpret"
+            ? <span style={{ fontSize: 11, color: t.dim }}>Interpreting the request and resolving account, invoice and products in Salesforce…</span>
+            : <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <GhostButton label="Enter manually" icon="edit" isDark={isDark} disabled={!!busy} onClick={() => { setDraft(d => (d.lines.length ? d : { ...d, lines: [blankLine()] })); setCreated(null); }} />
+                <span style={{ fontSize: 10.5, color: t.dim }}>Records are looked up in Salesforce — nothing is created until you review and confirm.{m ? ` This org bills in ${m.currency.code ?? m.currency.symbol ?? "its configured currency"}.` : ""}</span>
+              </span>}
+        >
           {interpretation && !interpretation.success && (
-            <div style={{ marginTop: 10, fontSize: 12.5, color: t.warn, fontWeight: 600 }}>⚠ {interpretation.message}{interpretation.missingFields.length ? ` Missing: ${interpretation.missingFields.join(", ")}.` : ""}</div>
+            <div style={{ fontSize: 12.5, color: t.warn, fontWeight: 600 }}>⚠ {interpretation.message}{interpretation.missingFields.length ? ` Missing: ${interpretation.missingFields.join(", ")}.` : ""}</div>
           )}
           {interpretation?.success && (
-            <div style={{ marginTop: 10, fontSize: 12, display: "flex", flexDirection: "column", gap: 3 }}>
+            <div style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 3 }}>
               <Disclosure isDark={isDark} label={DISCLOSURE_LABELS.ai} icon="cpu"><span style={{ color: t.body }}>AI interpretation: {[interpretation.extraction.accountName && `account "${interpretation.extraction.accountName}"`, interpretation.extraction.invoiceNumber && `invoice ${interpretation.extraction.invoiceNumber}`, interpretation.extraction.totalAmount !== null && `total ${interpretation.extraction.totalAmount}`, `${interpretation.extraction.lines.length} line(s)`, interpretation.extraction.currency && `currency ${interpretation.extraction.currency}`].filter(Boolean).join(" · ")}</span></Disclosure>
               {interpretation.requiresInput && <span style={{ color: t.warn, fontWeight: 700 }}>⚠ {interpretation.message}</span>}
               <WarningsDisclosure isDark={isDark} warnings={interpretation.warnings} />
             </div>
           )}
-          <div style={{ marginTop: 10 }}><PromptGuide isDark={isDark} config={billingPromptGuides.debitMemo} onUseExample={setPrompt} /></div>
-        </div>
+        </RecordAiPrompt>
 
         {error && <ErrorPanel isDark={isDark} error={error} />}
-        {created && <ResultCard isDark={isDark} data={created} nav={nav} title={created.duplicate ? "✓ Debit Memo already created for this request" : "✓ Debit Memo Created Successfully"} />}
-        {created && <LifecyclePanel isDark={isDark} id={created.debitMemo.id} initialTarget={target} autoRun={target !== "draft"} onOpenInvoice={nav.onOpenInvoice} />}
 
         {/* Editable preview / manual entry */}
-        {editing && !created && m && (
+        {editing && m && (
           <Panel isDark={isDark} title="Debit Memo" icon="file-text" right={resolution ? <span style={{ fontSize: 11.5, fontWeight: 700, color: resolution.valid ? "#00C875" : t.warn }}>{resolution.valid ? "✓ Validated in Salesforce" : resolution.requiresInput ? "More information needed" : "Fix the issues below"}</span> : <span style={{ fontSize: 11.5, color: t.dim }}>Not validated yet</span>}>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 10 }}>
               <Field t={t} label="Account *">
@@ -472,46 +561,103 @@ function Dashboard({ isDark, nav }: { isDark: boolean; nav: Nav }) {
           </Panel>
         )}
 
-        {/* Recent */}
-        <Panel isDark={isDark} title="Recent Debit Memos" icon="list" right={<GhostButton label="Refresh" icon="refresh" isDark={isDark} onClick={list.reload} />}>
-          {list.error && <ErrorPanel isDark={isDark} error={list.error} />}
-          {!list.data && !list.error && <LoadingRow isDark={isDark} label="Loading debit memos from Salesforce…" />}
-          {list.data && list.data.debitMemos.length === 0 && <div style={{ fontSize: 12.5, color: t.dim }}>No debit memos exist in Salesforce yet.</div>}
-          {list.data && list.data.debitMemos.length > 0 && (
-            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
-              <thead><tr>{["Debit Memo", "Account", "Amount", "Status", "Invoice Generation", "Reason", "Created", ""].map(h => <th key={h || "a"} style={{ textAlign: "left", padding: "6px 8px", color: t.dim, fontSize: 10.5, textTransform: "uppercase", borderBottom: `1px solid ${t.border}` }}>{h}</th>)}</tr></thead>
-              <tbody>{list.data.debitMemos.map(d => <tr key={d.id} style={{ borderBottom: `1px solid ${t.border}` }}><td style={{ padding: "6px 8px", fontWeight: 700, color: t.heading }}>{d.number}</td><td style={{ padding: "6px 8px" }}>{d.account?.name ?? "—"}</td><td style={{ padding: "6px 8px" }}>{money(d.totalCharge, d.currency)}</td><td style={{ padding: "6px 8px" }}><StatusPill status={d.status} isDark={isDark} /></td><td style={{ padding: "6px 8px" }}>{d.invoiceGenerationStatus ?? "—"}</td><td style={{ padding: "6px 8px", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{d.reason ?? "—"}</td><td style={{ padding: "6px 8px" }}>{d.createdDate?.slice(0, 10) ?? "—"}</td><td style={{ padding: "6px 8px" }}><GhostButton label="View" icon="eye" isDark={isDark} onClick={() => nav.onNavigate({ mode: "detail", id: d.id })} /></td></tr>)}</tbody>
-            </table>
-          )}
-        </Panel>
-      </div>
 
-      <AnimatePresence>
-        {preview && (
-          <Modal isDark={isDark} title="Debit Memo Preview" tone="accent" actions={<>
-            <GhostButton label="Back" isDark={isDark} onClick={() => setPreview(null)} />
-            <PrimaryButton label={busy === "create" ? "Creating…" : "Create Debit Memo"} icon="check" isDark={isDark} disabled={!!busy || !preview.res.valid} onClick={create} />
-          </>}>
-            <Row isDark={isDark} label="Account">{preview.res.account?.name}</Row>
-            <Row isDark={isDark} label="Invoice">{preview.res.invoice?.number ?? "—"}</Row>
-            <Row isDark={isDark} label="Reason">{preview.res.reason ?? "—"}</Row>
-            {preview.res.lines.map(l => <Row key={l.index} isDark={isDark} label={`Line ${l.index + 1}`}>{l.description}{l.product ? ` [${l.product.name}]` : ""} · Qty {l.quantity} × {money(l.unitPrice, cur)} = {money(l.amount, cur)}{l.invoiceLine ? ` · invoice line ${l.invoiceLine.product ?? l.invoiceLine.name}` : ""}</Row>)}
-            <Row isDark={isDark} label="Total Debit"><strong>{money(preview.res.computedTotal, cur)}</strong></Row>
-            <Row isDark={isDark} label="Currency">{m?.currency.code ?? m?.currency.symbol ?? "—"}</Row>
-            <Row isDark={isDark} label="Created as">{preview.res.createAs.status}</Row>
-            <Row isDark={isDark} label="Then">{TARGETS.find(x => x.id === target)?.label} — {TARGETS.find(x => x.id === target)?.detail}</Row>
-            {["invoiced", "settled"].includes(target) && <Row isDark={isDark} label="Billing">{STANDARD_BILLING.label} — {STANDARD_BILLING.detail}</Row>}
-            <Row isDark={isDark} label="Next Billing Date">{preview.res.nextBillingDate ?? "Resolved from Salesforce before posting (account billing date, else today)"}</Row>
-            {target !== "draft" && <div style={{ fontSize: 12, color: t.warn, fontWeight: 600 }}>Posting a debit memo{target !== "posted" ? " and generating/posting its invoice" : ""} can&apos;t be undone from here. Each step is performed through Salesforce and verified before the next one starts.</div>}
-            <ConfigNotesDisclosure isDark={isDark} notes={preview.res.lines.flatMap(l => l.assumptions)} />
-            <div>
-              <button type="button" onClick={() => setShowTech(v => !v)} style={{ background: "none", border: "none", padding: 0, color: t.dim, fontSize: 11, cursor: "pointer", textDecoration: "underline" }}>{showTech ? "Hide Salesforce request" : "Show Salesforce request"}</button>
-              {showTech && <div style={{ marginTop: 6 }}><CodeBlock open isDark={isDark} data={toServerDraft(draft)} /></div>}
-            </div>
-            <div style={{ fontSize: 11.5, color: t.dim }}>On confirm the server re-resolves and re-validates everything, then creates the debit memo and its lines in one all-or-nothing Salesforce request and reads them back.</div>
-          </Modal>
+        {/* ── JSON Preview — the request Create Debit Memo sends (hidden by default) ── */}
+        {editing && (
+          <JsonPreviewSection
+            isDark={isDark}
+            data={{ request: "POST /api/billing/debit-memos", body: { draft: toServerDraft(draft), idempotencyKey: "(set by Review Debit Memo)" } }}
+            description={<>Review Debit Memo first sends the same draft to <code>POST /api/billing/debit-memos/validate</code>.</>}
+          />
         )}
-      </AnimatePresence>
+      </RecordFormBody>
+    </RecordFormShell>
+  );
+}
+
+/** Debit Memos dashboard ("cards": stats + Create / History cards) and Debit Memo History ("history": every debit memo). */
+function DebitDashboard({ isDark, nav, section }: { isDark: boolean; nav: Nav; section: "cards" | "history" }) {
+  const t = tokens(isDark);
+  const model = useBillingData<DebitMemoModel>("Discover debit memos", "/api/billing/debit-memos/model");
+  const [search, setSearch] = useState("");
+  const [debounced, setDebounced] = useState("");
+  const [status, setStatus] = useState("");
+  const [page, setPage] = useState(1);
+  useEffect(() => { const h = setTimeout(() => setDebounced(search.trim()), 350); return () => clearTimeout(h); }, [search]);
+  const qs = new URLSearchParams({ page: String(page), pageSize: "20", ...(debounced ? { search: debounced } : {}), ...(status ? { status } : {}) });
+  const list = useBillingData<ListResponse>("Load debit memos", `/api/billing/debit-memos?${qs.toString()}`);
+  const m = model.data, data = list.data;
+  const cur = m?.currency.symbol ?? m?.currency.code ?? null;
+  const pages = data ? Math.max(1, Math.ceil(data.totalSize / 20)) : 1;
+  const filtered = !!(debounced || status);
+  const statusColor = (s: string) => (/posted/i.test(s) ? "#00C875" : /draft|pending/i.test(s) ? t.warn : /cancel|void|error/i.test(s) ? t.error : t.accent);
+
+  return (
+    <PageShell footer={
+      <FooterBar isDark={isDark}>
+        {section === "history" ? <GhostButton label="Back to Debit Memos" icon="arrow-left" isDark={isDark} onClick={() => nav.onNavigate({ mode: "dashboard" })} /> : <span />}
+        <GhostButton label="Refresh" icon="refresh" isDark={isDark} onClick={() => { list.reload(); model.reload(); }} />
+      </FooterBar>}>
+      <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
+        <div>
+          <div style={{ fontSize: 16, fontWeight: 800, color: t.heading, letterSpacing: "-0.02em" }}>{section === "history" ? "Debit Memo History" : "Debit Memos"}</div>
+          <div style={{ fontSize: 11.5, color: t.dim }}>{section === "history" ? "Every Salesforce debit memo — search, filter by status and open one to post it or bill it." : "Charge a customer an additional amount (a missed service, extra units, a late fee) and see every debit memo in the org — read live from Salesforce."}</div>
+        </div>
+        {model.error && <ErrorPanel isDark={isDark} error={model.error} />}
+        {section === "cards" && m && !m.available && <div role="alert"><RecordNotice isDark={isDark} tone="warn">{m.reason}</RecordNotice></div>}
+        {section === "cards" && data && (
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <StatTile isDark={isDark} label="Total Debit Memos" value={String(data.totalSize)} />
+            {data.statusValues.map(st => <StatTile key={st} isDark={isDark} label={st} value={String(data.byStatus.find(b => b.status === st)?.count ?? 0)} color={statusColor(st)} />)}
+            <StatTile isDark={isDark} label="Total Debit Amount" value={money(data.byStatus.filter(b => !/cancel|void/i.test(b.status)).reduce((sum, b) => sum + (b.amount ?? 0), 0), cur)} />
+          </div>
+        )}
+        {section === "cards" && (
+          <BillingDocCards isDark={isDark} onLaunch={id => nav.onNavigate(id === "create" ? { mode: "create" } : { mode: "history" })} cards={[
+            { id: "create", title: "Create Debit Memo", desc: "AI prompt or form: account, optional invoice and charge lines → validate in Salesforce → preview → create, then post / invoice if you choose.", icon: "plus", accent: "#00D4FF", workflow: m?.available ? "create" : undefined, badge: m && !m.available ? "Not available" : undefined },
+            { id: "history", title: "Debit Memo History", desc: "Every debit memo in the org — search, filter by status, and open one to post it or follow its invoice.", icon: "list", accent: "#7C83FF", workflow: "history", badge: data ? String(data.totalSize) : undefined },
+          ]} />
+        )}
+        {section === "history" && (
+          <Panel isDark={isDark} title="Debit Memo History" icon="list" right={list.loading ? <Spinner isDark={isDark} size={13} /> : null}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 8, marginBottom: 12 }}>
+              <input value={search} onChange={e => { setSearch(e.target.value); setPage(1); }} placeholder="Search number, account or description…" style={{ ...inputStyle(t), fontSize: 12.5 }} />
+              <select value={status} onChange={e => { setStatus(e.target.value); setPage(1); }} style={{ ...inputStyle(t), fontSize: 12.5 }}>
+                <option value="">All statuses</option>
+                {(data?.statusValues ?? m?.statusValues ?? []).map(st => <option key={st} value={st}>{st}</option>)}
+              </select>
+            </div>
+            {list.error && <ErrorPanel isDark={isDark} error={list.error} />}
+            {!data && !list.error && <LoadingRow isDark={isDark} label="Loading debit memos from Salesforce…" />}
+            {data && data.debitMemos.length === 0 && <div style={{ padding: 20, textAlign: "center", fontSize: 13, color: t.dim }}>{filtered ? "No debit memos match these filters." : "No debit memos exist in Salesforce yet."}</div>}
+            {data && data.debitMemos.length > 0 && (
+              <div style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                  <thead><tr>{["Debit Memo", "Account", "Invoice", "Amount", "Status", "Invoice Generation", "Reason", "Created", ""].map(h => <th key={h || "a"} style={{ textAlign: "left", padding: "6px 8px", color: t.dim, fontSize: 10.5, textTransform: "uppercase", borderBottom: `1px solid ${t.border}` }}>{h}</th>)}</tr></thead>
+                  <tbody>{data.debitMemos.map(d => (
+                    <tr key={d.id} style={{ borderBottom: `1px solid ${t.border}` }}>
+                      <td style={{ padding: "6px 8px", fontWeight: 700, color: t.heading }}>{d.number}</td>
+                      <td style={{ padding: "6px 8px" }}>{d.account?.name ?? "—"}</td>
+                      <td style={{ padding: "6px 8px" }}>{d.invoice?.number ?? "—"}</td>
+                      <td style={{ padding: "6px 8px" }}>{money(d.totalCharge, d.currency)}</td>
+                      <td style={{ padding: "6px 8px" }}><StatusPill status={d.status} isDark={isDark} /></td>
+                      <td style={{ padding: "6px 8px" }}>{d.invoiceGenerationStatus ?? "—"}</td>
+                      <td style={{ padding: "6px 8px", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{d.reason ?? "—"}</td>
+                      <td style={{ padding: "6px 8px" }}>{d.createdDate?.slice(0, 10) ?? "—"}</td>
+                      <td style={{ padding: "6px 8px" }}><GhostButton label="View" icon="eye" isDark={isDark} onClick={() => nav.onNavigate({ mode: "detail", id: d.id })} /></td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 8, marginTop: 10, fontSize: 12, color: t.dim }}>
+                  <span>{data.totalSize} debit memo(s) · page {page} of {pages}</span>
+                  <GhostButton label="Previous" icon="chevron-left" isDark={isDark} disabled={page <= 1} onClick={() => setPage(p => p - 1)} />
+                  <GhostButton label="Next" icon="chevron-right" isDark={isDark} disabled={page >= pages} onClick={() => setPage(p => p + 1)} />
+                </div>
+              </div>
+            )}
+          </Panel>
+        )}
+      </div>
     </PageShell>
   );
 }
@@ -519,7 +665,7 @@ function Dashboard({ isDark, nav }: { isDark: boolean; nav: Nav }) {
 function Detail({ isDark, nav, id }: { isDark: boolean; nav: Nav; id: string }) {
   const d = useBillingData<{ debitMemo: DebitMemoRecord; lines: DebitMemoLineRecord[] }>("Load debit memo", `/api/billing/debit-memos/${id}`);
   return (
-    <PageShell footer={<FooterBar isDark={isDark}><GhostButton label="Back to Debit Memos" icon="arrow-left" isDark={isDark} onClick={() => nav.onNavigate({ mode: "dashboard" })} /><GhostButton label="Refresh" icon="refresh" isDark={isDark} onClick={d.reload} /></FooterBar>}>
+    <PageShell footer={<FooterBar isDark={isDark}><GhostButton label="Back to Debit Memo History" icon="arrow-left" isDark={isDark} onClick={() => nav.onNavigate({ mode: "history" })} /><GhostButton label="Refresh" icon="refresh" isDark={isDark} onClick={d.reload} /></FooterBar>}>
       <div style={{ padding: 20 }}>
         {d.error && <ErrorPanel isDark={isDark} error={d.error} />}
         {!d.data && !d.error && <LoadingRow isDark={isDark} label="Loading the debit memo from Salesforce…" />}
@@ -537,5 +683,7 @@ function Detail({ isDark, nav, id }: { isDark: boolean; nav: Nav; id: string }) 
  */
 export default function BillingDebitMemosWorkspace({ isDark, view, ...nav }: { isDark: boolean; view: DebitMemosView } & Nav) {
   if (view.mode === "detail") return <Detail isDark={isDark} nav={nav} id={view.id} />;
-  return <Dashboard isDark={isDark} nav={nav} />;
+  if (view.mode === "create") return <CreateDebitMemo isDark={isDark} nav={nav} />;
+  if (view.mode === "history") return <DebitDashboard isDark={isDark} nav={nav} section="history" />;
+  return <DebitDashboard isDark={isDark} nav={nav} section="cards" />;
 }

@@ -381,7 +381,8 @@ export async function previewOperations(client: SalesforceClient, req: Assistant
 export async function previewWith(api: TaxOrgApi, req: AssistantRequest): Promise<AssistantPreview> {
   const ctx: Ctx = { api, meta: api.meta, selections: req.selections ?? {}, planned: [], overlay: new Map(), names: new Map(), describes: new Map(), lifecycleNoop: new Set() };
   const previews: OpPreview[] = [];
-  for (const [i, op] of (req.operations ?? []).slice(0, 15).entries()) previews.push(await previewOne(ctx, { ...op, key: op.key || `op${i + 1}` }));
+  const ops = deferPolicyActivation((req.operations ?? []).slice(0, 15).map((op, i) => ({ ...op, key: op.key || `op${i + 1}` })));
+  for (const op of ops) previews.push(await previewOne(ctx, op));
   // Lifecycle summary for records with a Status: the status before this request and every status change the steps make.
   for (const p of previews) {
     if (!objectMeta(ctx.meta, p.object)?.fields.Status || !p.record || p.op === "show") continue;
@@ -392,6 +393,32 @@ export async function previewWith(api: TaxOrgApi, req: AssistantRequest): Promis
   const ok = previews.length > 0 && previews.every(p => p.status !== "blocked" && p.status !== "needs-selection") && previews.some(p => p.steps.length > 0);
   const token = createHash("sha256").update(JSON.stringify([connection.orgId, connection.userId, previews.map(p => [p.key, p.status, p.steps.map(s => [s.id, s.kind, s.recordId, s.fields, s.changes.map(c => c.current)])])])).digest("hex").slice(0, 32);
   return { success: true, ok, connection, operations: previews, needsSelection: previews.some(p => p.status === "needs-selection"), token };
+}
+
+const sameName = (a: unknown, b: unknown) => typeof a === "string" && typeof b === "string" && a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/**
+ * "Create an ACTIVE policy (Default selection) … set treatment X as its default" in ONE request: Salesforce refuses an Active
+ * Default-selection policy without a default treatment, and the default can only be assigned once the policy exists. So the policy
+ * is created as Draft and activated right after the request's default-treatment assignment (a separate step) — the same order
+ * Salesforce requires (treatment → default → policy Active). Without the assignment in the request the create stays as asked.
+ */
+export function deferPolicyActivation(ops: AssistantOperation[]): AssistantOperation[] {
+  const out = [...ops];
+  for (const create of ops) {
+    if (create.op !== "create" || create.object !== "TaxPolicy" || !create.fields) continue;
+    const f = create.fields as Record<string, unknown>;
+    if (!/^active$/i.test(String(f.Status ?? "")) || f.DefaultTaxTreatmentId) continue;
+    const name = f.Name;
+    const assignIdx = out.findIndex(o => o.op === "assign" && o.object === "TaxTreatment" && o.relation?.object === "TaxPolicy" && (o.relation.kind === "default" || /default/i.test(String(o.relation.field ?? ""))) && sameName(o.relation.target?.name, name));
+    if (assignIdx < 0) continue;
+    const at = out.indexOf(create);
+    out[at] = { ...create, fields: { ...f, Status: "Draft" } };
+    if (!out.some(o => o.op === "activate" && o.object === "TaxPolicy" && sameName(o.target?.name, name))) {
+      out.splice(assignIdx + 1, 0, { key: `${create.key}a`, op: "activate", object: "TaxPolicy", target: { name: String(name) } as AssistantOperation["target"], fields: null, relation: null, date: null } as AssistantOperation);
+    }
+  }
+  return out;
 }
 
 async function previewOne(ctx: Ctx, op: AssistantOperation): Promise<OpPreview> {
@@ -908,6 +935,13 @@ export async function executeWith(api: TaxOrgApi, req: AssistantRequest, token: 
     }
     audit.push(entry);
   }
+  // A record can be written by several steps of one run (created Draft → activated; policy created → default assigned). Each step
+  // is verified against the LAST value the run wrote to that field of that record — what Salesforce must hold now.
+  const finalValue = new Map<string, unknown>();
+  for (const [i, { s }] of steps.entries()) {
+    const id = audit[i]?.result === "success" ? audit[i].recordId : null;
+    if (id && s.kind !== "delete" && s.kind !== "replace-rate") for (const [k, v] of Object.entries(s.fields)) finalValue.set(`${id}:${k}`, resolve(v));
+  }
   // Re-read every changed record from Salesforce (deleted ones must be gone) — success is only what Salesforce now holds.
   for (const [i, { s }] of steps.entries()) {
     const entry = audit[i];
@@ -916,7 +950,7 @@ export async function executeWith(api: TaxOrgApi, req: AssistantRequest, token: 
     if (s.kind === "delete") { const [row] = await api.query(`SELECT Id FROM ${s.object} WHERE Id = '${soqlEscape(entry.recordId)}'`).catch(() => []); if (row) { entry.result = "verification-failed"; entry.message = "Salesforce reported success but the record still exists."; } else entry.message = `Deleted — no longer in Salesforce.`; continue; }
     const fields = Object.keys(s.fields).filter(k => objectMeta(meta, s.object)?.fields[k]);
     const [row] = await api.query(`SELECT Id${fields.length ? `, ${fields.join(", ")}` : ""} FROM ${s.object} WHERE Id = '${soqlEscape(entry.recordId)}'`).catch(() => []);
-    const bad = fields.filter(k => !sameValue(row?.[k], resolve(s.fields[k])));
+    const bad = fields.filter(k => !sameValue(row?.[k], finalValue.has(`${entry.recordId}:${k}`) ? finalValue.get(`${entry.recordId}:${k}`) : resolve(s.fields[k])));
     if (!row || bad.length) { entry.result = "verification-failed"; entry.message = row ? `Salesforce holds different values for ${bad.join(", ")}.` : "Record not found after the change."; }
     else entry.message = `Verified in Salesforce: ${fields.map(k => `${k} = ${row[k]}`).join(", ") || "record exists"}.`;
   }

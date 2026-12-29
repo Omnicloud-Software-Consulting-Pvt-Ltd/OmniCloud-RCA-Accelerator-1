@@ -81,7 +81,10 @@ export function draftFingerprint(draft: BillingDraftRecord | null, links: Billin
 /** Fields shown in a create form — createable, non-system, never the auto-filled parent reference. */
 export function formFields(schema: BillingModuleSchema, parentField?: string | null, mode: "create" | "edit" = "create"): BillingFieldMeta[] {
   // Edit shows the same fields plus anything updateable-only; non-updateable ones render read-only.
-  return schema.fields.filter(f => (mode === "edit" ? (f.createable || f.updateable) && !f.calculated : f.createable) && !f.system && f.name !== parentField && f.type !== "base64");
+  // A module with a curated form (registry `formFields`) shows those fields plus anything Salesforce requires.
+  const allow = getBillingModule(schema.moduleKey)?.formFields;
+  return schema.fields.filter(f => (mode === "edit" ? (f.createable || f.updateable) && !f.calculated : f.createable) && !f.system && f.name !== parentField && f.type !== "base64"
+    && (!allow || f.required || allow.includes(f.name)));
 }
 
 /** Edit mode: the record as loaded from Salesforce, and what can't be changed (with Salesforce's reason). */
@@ -144,13 +147,13 @@ export interface BillingNavTarget {
   /** Open the Revenue Cloud Billing — Order Setup workspace for an Order. */
   order?: { id: string };
   /** Debit Memos: dashboard (prompt + create) or one Debit Memo's details. */
-  debitMemo?: { mode: "dashboard" } | { mode: "detail"; id: string };
+  debitMemo?: { mode: "dashboard" } | { mode: "create" } | { mode: "history" } | { mode: "detail"; id: string };
   /** Tax: dashboard / create / verification / readiness, or one end-to-end verification run (by Order). */
   tax?: { mode: "dashboard"; tab?: "dashboard" | "create" | "verification" | "readiness" } | { mode: "run"; orderId: string };
   /** Credit Memos: dashboard, Create Credit Memo (optionally for an invoice) or one Credit Memo's details. */
-  creditMemo?: { mode: "dashboard" } | { mode: "create"; invoiceId?: string | null } | { mode: "detail"; id: string };
+  creditMemo?: { mode: "dashboard" } | { mode: "history" } | { mode: "create"; invoiceId?: string | null } | { mode: "detail"; id: string };
   /** Payments: dashboard, Record Payment (optionally for an invoice) or one Payment's details. */
-  payment?: { mode: "dashboard" } | { mode: "record"; invoiceId?: string | null } | { mode: "settle"; invoiceId?: string | null; paymentId?: string | null } | { mode: "detail"; id: string };
+  payment?: { mode: "dashboard" } | { mode: "history" } | { mode: "record"; invoiceId?: string | null } | { mode: "settle"; invoiceId?: string | null; paymentId?: string | null } | { mode: "detail"; id: string };
   /** Navigate within the billing workspace. */
   billing?: { moduleKey: string; view: "module" | "history" | "create" | "detail" | "edit" | "bulk-assignment" | "rate-library"; id?: string };
   /** Open an existing app module (optionally a specific record). */

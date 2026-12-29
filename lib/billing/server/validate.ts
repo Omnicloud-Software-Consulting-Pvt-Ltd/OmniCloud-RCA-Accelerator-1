@@ -4,6 +4,7 @@ import { getBillingModule, type BillingModuleDef } from "@/lib/billing/registry"
 import { billingDescribe, getModuleSchema } from "@/lib/billing/server/discovery";
 import { SALESFORCE_ID } from "@/lib/billing/server/lookup";
 import { coerceFieldValue, isEmptyValue } from "@/lib/billing/server/values";
+import { isPlainDateForDateTime, lazyTimeZone } from "@/lib/billing/server/timeZone";
 import { evaluateBillingRules } from "@/lib/billing/server/rules";
 import type {
   BillingDraftLink, BillingDraftRecord, BillingFieldMeta, BillingModuleSchema,
@@ -103,6 +104,8 @@ export async function prepareAndValidate(
   const refChecks: RefCheck[] = [];
   const nodes: PreparedNode[] = [];
   const references: BillingResolvedReference[] = [];
+  // A plain date for a date/time field (manual API callers, imports) means the start of that day in the user's zone, like the form's picker.
+  const timeZone = lazyTimeZone(client);
   const add = (check: CheckId, severity: IssueWithCheck["severity"], path: string, moduleKey: string, field: string | null, message: string) =>
     issues.push({ check, severity, path, moduleKey, field, message });
 
@@ -129,7 +132,7 @@ export async function prepareAndValidate(
       if (!field) { add("fields", "warning", path, draft.moduleKey, name, `${name} doesn't exist on ${schema.label} in this org — it will be ignored.`); continue; }
       if (!field.createable) { if (!isEmptyValue(raw)) add("fields", "warning", path, draft.moduleKey, name, `${field.label} is read-only in this org — it will be ignored.`); continue; }
       if (field.type === "reference") continue;
-      const coerced = coerceFieldValue(field, raw);
+      const coerced = coerceFieldValue(field, raw, isPlainDateForDateTime(field, raw) ? { timeZone: await timeZone() } : {});
       if (!coerced.ok) { add(field.type === "picklist" || field.type === "multipicklist" ? "picklists" : "types", "error", path, draft.moduleKey, name, coerced.reason); continue; }
       if (coerced.value !== null) payload[name] = coerced.value;
     }
@@ -224,6 +227,13 @@ export async function prepareAndValidate(
           add("rules", "error", path, draft.moduleKey, name, `${field.label} must be "${valueLabel}" — ${def.defaultsReason ?? "required by Salesforce for this configuration."}`);
         }
       }
+    }
+
+    // A value Salesforce requires on CREATE (registry `createStatus`) — e.g. "You can create the record when it's in Draft status only".
+    const cs = def?.createStatus;
+    const csField = cs ? fieldByName.get(cs.field) : undefined;
+    if (cs && csField?.createable && !isEmptyValue(payload[cs.field]) && payload[cs.field] !== cs.value) {
+      add("status", "error", path, draft.moduleKey, csField.name, `${csField.label} must be "${cs.value}" when a ${singular} is created — ${cs.reason}`);
     }
 
     // Org-verified platform rules (one item per treatment, activation prerequisites, parent status…).

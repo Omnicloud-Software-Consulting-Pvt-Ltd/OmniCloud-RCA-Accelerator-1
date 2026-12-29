@@ -83,6 +83,8 @@ export interface LinkedItem extends CommercialItem {
   activated: boolean;
   /** Selling models the product was already linked to before this run (existing products). */
   existingModels: string[];
+  /** An existing product kept its own selling model: the bundle's model wasn't added to it (see resolveAndLinkSellingModels). */
+  keptExisting?: { requested: string };
 }
 
 export interface CommercialFailure { name: string; kind: ComponentKind; productId: string; stage: "selling-model" | "price" | "verify"; error: string; checks?: SellingModelMappingCheck[] }
@@ -99,7 +101,17 @@ export async function resolveAndLinkSellingModels(client: SalesforceClient, item
   const linked: LinkedItem[] = [];
   for (const item of items) {
     const requested = clean(item.sellingModel);
-    const model = matchSellingModel(models, requested ?? DEFAULT_SELLING_MODEL);
+    let model = matchSellingModel(models, requested ?? DEFAULT_SELLING_MODEL);
+    // An EXISTING product that already sells under its own selling model(s), with no price stated for it in the bundle, keeps
+    // them: the bundle doesn't add another (inherited or guessed) model and with it a new, unpriced Price Book entry. A model
+    // stated together with a price still gets its own entry.
+    let links: { optionId: string; modelId: string; modelName: string | null }[] = [];
+    try { links = await productSellingModelLinks(client, item.productId); } catch { links = []; }
+    let keptExisting: LinkedItem["keptExisting"];
+    if (links.length && !(item.unitPrice > 0) && !(model && links.some(l => l.modelId === model!.Id))) {
+      const own = links.map(l => models!.find(m => m.Id === l.modelId)).find((m): m is SellingModelRecord => !!m && m.Status !== "Inactive");
+      if (own) { keptExisting = { requested: requested ?? DEFAULT_SELLING_MODEL }; model = own; }
+    }
     if (!model) {
       failures.push({ name: item.name, kind: item.kind, productId: item.productId, stage: "selling-model",
         error: requested
@@ -108,9 +120,9 @@ export async function resolveAndLinkSellingModels(client: SalesforceClient, item
       continue;
     }
     try {
-      const existingModels = (await productSellingModelLinks(client, item.productId).catch(() => [])).map(l => l.modelName ?? l.modelId);
+      const existingModels = links.map(l => l.modelName ?? l.modelId);
       const link = await linkSellingModelToProduct(client, item.productId, model);
-      linked.push({ ...item, model: { id: model.Id, name: model.Name, defaulted: !requested }, optionId: link.optionId, alreadyLinked: link.alreadyLinked, activated: link.activated, existingModels });
+      linked.push({ ...item, model: { id: model.Id, name: model.Name, defaulted: !requested }, optionId: link.optionId, alreadyLinked: link.alreadyLinked, activated: link.activated, existingModels, ...(keptExisting ? { keptExisting } : {}) });
     } catch (e) {
       failures.push({ name: item.name, kind: item.kind, productId: item.productId, stage: "selling-model", error: explainSalesforceError(e) });
     }

@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSFClient, sfErrorResponse } from "@/lib/salesforce/serverSession";
-import type { SalesforceClient } from "@/lib/salesforce/client";
+import { soqlEscape, type SalesforceClient } from "@/lib/salesforce/client";
 import { createTTLCache } from "@/lib/salesforce/cache";
 import { resolveBundleObjectDiscovery } from "@/lib/quotes/metadata/relationshipFields";
 import {
   resolveProductConfigurationBase, computeConfigurationBlockingReasons,
   type ProductConfigurationBase,
 } from "@/lib/quotes/server/productConfiguration";
+import { listPriceEntries } from "@/lib/quotes/catalog/priceEntries";
 import type {
   BillingFrequencyResolution,
   BundleComponent,
@@ -35,11 +36,39 @@ import type {
 const configureCache = createTTLCache<ProductConfigurationBase>();
 const configureInFlight = new Map<string, Promise<ProductConfigurationBase>>();
 
+/**
+ * When this product's bundle components last changed (count + newest SystemModstamp). It is part of the cache key, so a
+ * bundle edited after it was cached — a component added or removed, or "Bundle Price Includes Child" switched — is read
+ * fresh on the next add instead of the stale structure being reused for up to 10 minutes. One small query per add.
+ */
+async function bundleStamp(client: SalesforceClient, productId: string): Promise<string> {
+  try {
+    // Every level counts: a change inside a sub-bundle (nested bundle) must also be read fresh. One small query per level.
+    const parts: string[] = [];
+    let parents = [productId];
+    const seen = new Set<string>([productId.slice(0, 15)]);
+    for (let level = 0; level < 4 && parents.length; level++) {
+      const list = parents.map(x => `'${soqlEscape(x)}'`).join(",");
+      const rows = (await client.query<{ ChildProductId: string | null; SystemModstamp: string }>(
+        `SELECT ChildProductId, SystemModstamp FROM ProductRelatedComponent WHERE ParentProductId IN (${list}) LIMIT 500`,
+      )).records;
+      const latest = rows.map(r => r.SystemModstamp).sort().pop() ?? "-";
+      parts.push(`${rows.length}@${latest}`);
+      parents = [...new Set(rows.map(r => r.ChildProductId).filter((x): x is string => !!x))].filter(x => !seen.has(x.slice(0, 15)));
+      parents.forEach(x => seen.add(x.slice(0, 15)));
+    }
+    return parts.join("/");
+  } catch {
+    return "na";
+  }
+}
+
 async function resolveCachedBaseConfiguration(
   client: SalesforceClient,
   discovery: BundleObjectDiscovery,
   product: CatalogProduct,
   pricebookId: string,
+  key: string,
 ): Promise<ProductConfigurationBase> {
   // §Cache key MUST include pricebookEntryId: a single Product2 can have
   // MULTIPLE PricebookEntry rows in the SAME price book — one per Selling
@@ -51,7 +80,6 @@ async function resolveCachedBaseConfiguration(
   // select it again via its Annual/Evergreen PricebookEntry and get back
   // the stale One-Time result, skipping the configurator dialog entirely
   // and reaching line-item creation with a null Billing Frequency.
-  const key = `${client.cacheScope}:${product.id}:${pricebookId}:${product.pricebookEntryId ?? "none"}`;
   const cached = configureCache.get(key);
   if (cached) return cached;
   const existing = configureInFlight.get(key);
@@ -109,9 +137,9 @@ export async function POST(req: NextRequest) {
   try {
     const t0 = Date.now();
     const discovery = await resolveBundleObjectDiscovery(client);
-    const cacheKey = `${client.cacheScope}:${product.id}:${pricebookId}:${product.pricebookEntryId ?? "none"}`;
+    const cacheKey = `${client.cacheScope}:${product.id}:${pricebookId}:${product.pricebookEntryId ?? "none"}:${await bundleStamp(client, product.id)}`;
     const wasCached = !!configureCache.get(cacheKey);
-    const base = await resolveCachedBaseConfiguration(client, discovery, product, pricebookId);
+    const base = await resolveCachedBaseConfiguration(client, discovery, product, pricebookId, cacheKey);
     const { attributes, sellingModel, billingTreatment, subscriptionTerm } = base;
 
     const billingFrequency = sellingModel.chosen?.requiresBillingFrequency
@@ -148,6 +176,8 @@ export async function POST(req: NextRequest) {
       billingTreatment,
       requiresConfiguration: reasons.length > 0,
       requiresConfigurationReasons: reasons,
+      // Every price of the product (one per selling model) so the seller can pick one, like an attribute. Not cached: prices change.
+      priceEntries: await listPriceEntries(client, pricebookId, product.id).catch(() => []),
     };
 
     // §TEMP DIAGNOSTIC (remove once Antivirus-class Billing Frequency

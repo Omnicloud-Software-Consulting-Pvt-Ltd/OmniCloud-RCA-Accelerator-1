@@ -215,6 +215,8 @@ interface RelationshipRow {
   Quantity: number;
   IsDefault: boolean;
   IsRequired: boolean;
+  /** The org has the Is Component Required field and it is false for this row. */
+  IsOptional: boolean;
 }
 
 /**
@@ -253,6 +255,7 @@ async function queryRelationshipRows(client: SalesforceClient, discovery: Bundle
       Quantity: fields.quantityField ? ((r[fields.quantityField.apiName] as number) ?? 1) : 1,
       IsDefault: fields.isDefaultField ? !!r[fields.isDefaultField.apiName] : false,
       IsRequired: fields.isRequiredField ? !!r[fields.isRequiredField.apiName] : false,
+      IsOptional: fields.isRequiredField ? r[fields.isRequiredField.apiName] === false : false,
     }));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -398,6 +401,7 @@ async function expandNode(ctx: ExpandContext, parentProductId: string, depth: nu
         relationshipTypeId: row.RelationshipTypeId,
         isDefault: row.IsDefault,
         isRequired: row.IsRequired,
+      isOptional: row.IsOptional,
         quantity: row.Quantity,
         pricingInclusion: row.PricingInclusion,
         pricebookStatus: "missing",
@@ -458,6 +462,7 @@ async function expandNode(ctx: ExpandContext, parentProductId: string, depth: nu
       relationshipTypeId: row.RelationshipTypeId,
       isDefault: row.IsDefault,
       isRequired: row.IsRequired,
+      isOptional: row.IsOptional,
       quantity: row.Quantity,
       pricingInclusion: row.PricingInclusion,
       pricebookStatus: "resolved",

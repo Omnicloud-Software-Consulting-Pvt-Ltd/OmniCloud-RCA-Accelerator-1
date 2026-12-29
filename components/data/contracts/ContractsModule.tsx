@@ -114,7 +114,7 @@ export default function ContractsModule({
         <div className="flex-1 min-h-0 overflow-hidden" style={{ display: "flex", flexDirection: "column" }}>
           {view.mode === "history" && <ContractHistoryList isDark={isDark} onOpen={id => setView({ mode: "workspace", contractId: id })} />}
           {view.mode === "create" && (
-            <CreateContractFlow isDark={isDark} onViewContract={id => setView({ mode: "workspace", contractId: id, tab: "documents" })} />
+            <CreateContractFlow isDark={isDark} onViewContract={id => setView({ mode: "workspace", contractId: id, tab: "documents" })} onCancel={() => setView({ mode: "history" })} />
           )}
           {view.mode === "workspace" && (
             <ContractWorkspace

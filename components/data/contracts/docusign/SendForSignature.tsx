@@ -1,8 +1,9 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { CodeBlock, EmptyState, ErrorPanel, Field, GhostButton, Ic, PrimaryButton, Section, Spinner, inputStyle, tokens } from "@/components/data/quotes/shared";
-import { Modal } from "@/components/data/billing/billingUi";
+import { CodeBlock, EmptyState, ErrorPanel, Field, GhostButton, Ic, PrimaryButton, Spinner, tokens } from "@/components/data/quotes/shared";
+import { JsonPreviewSection, RecordSection, recordInputStyle } from "@/components/forms/RecordForm";
+import { RecordPreviewScreen, RecordSuccessScreen } from "@/components/forms/RecordReview";
 import { quoteApiGet, quoteApiPost, toErrorPanelData, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
 import { getCompanySettings } from "@/lib/contracts/documents/localTemplateStore";
 import { DEFAULT_EMAIL_TEMPLATE_ID, type EmailTemplate } from "@/lib/contracts/docusign/emailTemplates";
@@ -114,10 +115,10 @@ export default function SendForSignature({ isDark, contractId, contractName, con
   };
 
   async function send() {
-    setReviewing(false); setSending(true); setSendError(null);
+    setSending(true); setSendError(null);
     try {
       const r = await quoteApiPost<{ envelope: { envelopeId: string; status: string; statusDateTime: string | null }; view: EnvelopeView | null; message: string }>("Send for signature", `/api/contracts/${contractId}/signature/envelopes`, { confirmed: true, ...request });
-      setResult(r);
+      setResult(r); setReviewing(false);
     } catch (e) { setSendError(toErrorPanelData(e, "DocuSign did not send the envelope")); }
     finally { setSending(false); }
   }
@@ -127,21 +128,66 @@ export default function SendForSignature({ isDark, contractId, contractName, con
 
   if (result) {
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <Note isDark={isDark} tone="ok"><strong>Sent for signature.</strong> {result.message}</Note>
-        <Section title="DocuSign's response" icon="check-circle" isDark={isDark}>
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel="Envelope"
+        title="Envelope Sent"
+        recordId={result.envelope.envelopeId}
+        recordName={contractName}
+        message={result.message}
+        onCreateAnother={() => { setResult(null); setSelected([]); setRecipients([newRecipient(1)]); }}
+        createAnotherLabel="+ Send Another"
+        extraActions={onSent ? <PrimaryButton isDark={isDark} label="Track signatures" icon="activity" onClick={() => onSent(result.envelope.envelopeId)} /> : undefined}
+      >
+        <RecordSection isDark={isDark} label="DocuSign's response" icon="check-circle" columns={0}>
           <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5, color: t.body }}>
             <span>Envelope ID: <code style={{ color: t.heading }}>{result.envelope.envelopeId}</code></span>
             <span>Status from DocuSign: <strong style={{ color: t.heading }}>{result.envelope.status}</strong> {result.view && <EnvelopeStatusPill isDark={isDark} envelope={result.view} />}</span>
             <span>Time: {fmtDateTime(result.envelope.statusDateTime)}</span>
             <CodeBlock isDark={isDark} data={result.envelope} />
           </div>
-        </Section>
-        <div style={{ display: "flex", gap: 8 }}>
-          {onSent && <PrimaryButton isDark={isDark} label="Track signatures" icon="activity" onClick={() => onSent(result.envelope.envelopeId)} />}
-          <GhostButton isDark={isDark} label="Send another" icon="plus" onClick={() => { setResult(null); setSelected([]); setRecipients([newRecipient(1)]); }} />
-        </div>
-      </div>
+        </RecordSection>
+      </RecordSuccessScreen>
+    );
+  }
+
+  if (reviewing) {
+    const ordered = [...recipients].sort((a, b) => a.order - b.order);
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel="Envelope"
+        recordName={resolvePlaceholders(subject, values) || contractName}
+        icon="send"
+        color="#1E90FF"
+        fields={[
+          { label: "Contract", value: contractName },
+          { label: "DocuSign account", value: `${status?.connection?.accountName ?? status?.connection?.accountId ?? "—"}${status?.connection?.environment === "demo" ? " (Demo — not legally binding)" : ""}` },
+          { label: "Documents", value: selected.map(id => docById.get(id)?.title ?? id).join(", "), span: 2 },
+          { label: "Subject", value: resolvePlaceholders(subject, values), span: 2 },
+          { label: "Message", value: <span style={{ whiteSpace: "pre-wrap" }}>{resolvePlaceholders(message, values)}</span>, span: 2 },
+        ]}
+        checks={[
+          { ok: issues.length === 0, text: issues.length === 0 ? "Everything looks ready." : issues.map(i => i.message).join(" ") },
+          { ok: false, icon: "alert", text: `DocuSign will email ${recipients.length} ${recipients.length === 1 ? "person" : "people"} as soon as you click Send for Signature.` },
+        ]}
+        saving={sending}
+        error={sendError ? sendError.message || sendError.title : undefined}
+        disabled={issues.length > 0}
+        onBack={() => setReviewing(false)}
+        onCreate={() => void send()}
+        createLabel="Send for Signature"
+        savingLabel="Sending to DocuSign…"
+        backLabel="Go back"
+      >
+        <RecordSection isDark={isDark} label={`Recipients (in signing order) — ${ordered.length}`} icon="user" columns={0}>
+          <ol style={{ margin: 0, paddingLeft: 18, fontSize: 12.5, color: t.body, display: "flex", flexDirection: "column", gap: 4 }}>
+            {ordered.map(r => <li key={r.key}>#{r.order} {r.name} &lt;{r.email}&gt; — {RECIPIENT_TYPE_LABEL[r.type]}{r.role ? ` (${r.role})` : ""}{r.type === "signer" ? ` · ${placementSummary(r.placement)}` : ""}</li>)}
+          </ol>
+        </RecordSection>
+        {sendError && <ErrorPanel isDark={isDark} error={sendError} />}
+        <JsonPreviewSection isDark={isDark} data={{ request: `POST /api/contracts/${contractId}/signature/envelopes`, body: { confirmed: true, ...request } }} description="The server validates again before calling DocuSign." />
+      </RecordPreviewScreen>
     );
   }
 
@@ -149,7 +195,7 @@ export default function SendForSignature({ isDark, contractId, contractName, con
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <Note isDark={isDark}>Sending from DocuSign account <strong>{status?.connection?.accountName ?? status?.connection?.accountId}</strong> as <strong>{status?.connection?.userName ?? "you"}</strong>{status?.connection?.environment === "demo" ? " (Demo — not legally binding)" : ""}.</Note>
 
-      <Section title="1. Choose the documents to sign" icon="file-text" isDark={isDark}>
+      <RecordSection isDark={isDark} label="1. Choose the documents to sign" icon="file-text" columns={0}>
         {docsError && <ErrorPanel isDark={isDark} error={docsError} />}
         {!docs && !docsError && <div style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12.5, color: t.dim }}><Spinner isDark={isDark} size={13} /> Loading documents…</div>}
         {docs && docs.length === 0 && <EmptyState isDark={isDark} icon="file-text" title="No documents on this contract yet" hint="Open the Documents tab, generate the contract document, then come back here." />}
@@ -181,9 +227,9 @@ export default function SendForSignature({ isDark, contractId, contractName, con
             )}
           </div>
         )}
-      </Section>
+      </RecordSection>
 
-      <Section title="2. Who needs to sign or receive it?" icon="user" isDark={isDark}>
+      <RecordSection isDark={isDark} label="2. Who needs to sign or receive it?" icon="user" columns={0}>
         <div style={{ fontSize: 12.5, color: t.body, marginBottom: 10 }}>Recipients will receive the document in the order configured. People with the same number receive it at the same time.</div>
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {recipients.map((r, i) => (
@@ -195,13 +241,13 @@ export default function SendForSignature({ isDark, contractId, contractName, con
           <GhostButton isDark={isDark} label="Add copy (CC)" icon="plus" onClick={() => setRecipients(list => [...list, newRecipient(list.length + 1, "cc")])} />
           <GhostButton isDark={isDark} label="Number in list order" icon="list" onClick={() => setRecipients(list => list.map((r, i) => ({ ...r, order: i + 1 })))} />
         </div>
-      </Section>
+      </RecordSection>
 
-      <Section title="3. Write the email" icon="send" isDark={isDark}>
+      <RecordSection isDark={isDark} label="3. Write the email" icon="send" columns={0}>
         <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) minmax(0,1fr)", gap: 14 }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <Field label="Template" isDark={isDark} help={null}>
-              <select value={templateId} onChange={e => applyTemplate(e.target.value)} style={inputStyle(t)}>
+              <select value={templateId} onChange={e => applyTemplate(e.target.value)} style={recordInputStyle(isDark)}>
                 <optgroup label="Built-in">{templates.filter(x => x.builtIn).map(x => <option key={x.id} value={x.id}>{x.name}</option>)}</optgroup>
                 {templates.some(x => !x.builtIn) && <optgroup label="My templates">{templates.filter(x => !x.builtIn).map(x => <option key={x.id} value={x.id}>{x.name}</option>)}</optgroup>}
               </select>
@@ -214,10 +260,10 @@ export default function SendForSignature({ isDark, contractId, contractName, con
             </div>
             {templateNote && <div style={{ fontSize: 11.5, color: t.dim }}>{templateNote} Custom templates are saved in this browser.</div>}
             <Field label="Email subject" isDark={isDark} hint="Up to 100 characters after placeholders are filled in." help={null}>
-              <input value={subject} onChange={e => setSubject(e.target.value)} style={inputStyle(t)} />
+              <input value={subject} onChange={e => setSubject(e.target.value)} style={recordInputStyle(isDark)} />
             </Field>
             <Field label="Email message" isDark={isDark} help={null}>
-              <textarea value={message} onChange={e => setMessage(e.target.value)} rows={8} style={{ ...inputStyle(t), resize: "vertical", fontFamily: "inherit" }} />
+              <textarea value={message} onChange={e => setMessage(e.target.value)} rows={8} style={{ ...recordInputStyle(isDark), resize: "vertical", fontFamily: "inherit" }} />
             </Field>
             <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
               <span style={{ fontSize: 11.5, color: t.dim }}>Insert:</span>
@@ -236,9 +282,9 @@ export default function SendForSignature({ isDark, contractId, contractName, con
             </div>
           </div>
         </div>
-      </Section>
+      </RecordSection>
 
-      <Section title="4. Where should people sign?" icon="edit" isDark={isDark}>
+      <RecordSection isDark={isDark} label="4. Where should people sign?" icon="edit" columns={0}>
         {signerCount === 0 ? <div style={{ fontSize: 12.5, color: t.dim }}>Add a signer in step 2.</div> : (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ fontSize: 12.5, color: t.body }}>By default each signer chooses where to sign. For documents made from OmniCloud&apos;s built-in templates you can place signatures next to <code>Customer Signed Date:</code> and <code>Company Signed Date:</code>.</div>
@@ -247,40 +293,23 @@ export default function SendForSignature({ isDark, contractId, contractName, con
             ))}
           </div>
         )}
-      </Section>
+      </RecordSection>
 
-      <Section title="5. Review and send" icon="check-circle" isDark={isDark}>
+      <RecordSection isDark={isDark} label="5. Review and send" icon="check-circle" columns={0}>
         {issues.length > 0 ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <div style={{ fontSize: 12.5, color: t.body, marginBottom: 2 }}>Fix these before sending:</div>
             {issues.slice(0, 12).map((i, n) => <div key={n} style={{ fontSize: 12.5, color: t.warn, display: "flex", gap: 6 }}><Ic n="alert" s={13} /> {i.message}</div>)}
           </div>
-        ) : <Note isDark={isDark} tone="ok">Everything looks ready. Click <strong>Review and send</strong> to see a final summary.</Note>}
+        ) : <Note isDark={isDark} tone="ok">Everything looks ready. Click <strong>Review and send</strong> to see the Preview Record screen.</Note>}
         {sendError && <div style={{ marginTop: 10 }}><ErrorPanel isDark={isDark} error={sendError} /></div>}
         <div style={{ marginTop: 12 }}>
           <PrimaryButton isDark={isDark} label={sending ? "Sending to DocuSign…" : "Review and send"} icon="send" disabled={issues.length > 0 || sending} onClick={() => setReviewing(true)} />
         </div>
-      </Section>
+      </RecordSection>
 
-      {reviewing && (
-        <Modal isDark={isDark} title="Send for signature?" tone="accent" actions={<>
-          <GhostButton isDark={isDark} label="Go back" onClick={() => setReviewing(false)} />
-          <PrimaryButton isDark={isDark} label="Send for Signature" icon="send" onClick={send} />
-        </>}>
-          <div style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 12.5 }}>
-            <div><strong>Contract:</strong> {contractName}</div>
-            <div><strong>Documents:</strong> {selected.map(id => docById.get(id)?.title ?? id).join(", ")}</div>
-            <div><strong>Recipients (in signing order):</strong>
-              <ol style={{ margin: "4px 0 0", paddingLeft: 18 }}>
-                {[...recipients].sort((a, b) => a.order - b.order).map(r => <li key={r.key}>#{r.order} {r.name} &lt;{r.email}&gt; — {RECIPIENT_TYPE_LABEL[r.type]}{r.role ? ` (${r.role})` : ""}{r.type === "signer" ? ` · ${placementSummary(r.placement)}` : ""}</li>)}
-              </ol>
-            </div>
-            <div><strong>Subject:</strong> {resolvePlaceholders(subject, values)}</div>
-            <div style={{ whiteSpace: "pre-wrap", maxHeight: 140, overflowY: "auto" }}><strong>Message:</strong> {resolvePlaceholders(message, values)}</div>
-            <div style={{ color: tokens(isDark).warn }}>DocuSign will email {recipients.length} {recipients.length === 1 ? "person" : "people"} as soon as you click Send.</div>
-          </div>
-        </Modal>
-      )}
+      <JsonPreviewSection isDark={isDark} data={{ request: `POST /api/contracts/${contractId}/signature/envelopes`, body: { confirmed: true, ...request } }} description="Sent only after you confirm on the Preview Record screen; the server validates again before calling DocuSign." />
+
     </div>
   );
 }
@@ -303,15 +332,15 @@ function RecipientRow({ isDark, r, index, count, onChange, onMove, onRemove }: {
   return (
     <div style={{ border: `1px solid ${t.border}`, borderRadius: 12, padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
       <div style={{ display: "grid", gridTemplateColumns: "64px minmax(0,1.2fr) minmax(0,1.4fr) minmax(0,1fr) minmax(0,1fr) auto", gap: 8, alignItems: "end" }}>
-        <Field label="Order" isDark={isDark} help={null}><input type="number" min={1} max={99} value={r.order} onChange={e => onChange({ order: Number(e.target.value) })} style={inputStyle(t)} /></Field>
-        <Field label="Full name" isDark={isDark} help={null}><input value={r.name} onChange={e => onChange({ name: e.target.value })} placeholder="Jane Smith" style={inputStyle(t)} /></Field>
-        <Field label="Email" isDark={isDark} help={null}><input type="email" value={r.email} onChange={e => onChange({ email: e.target.value })} placeholder="jane@company.com" style={inputStyle(t)} /></Field>
+        <Field label="Order" isDark={isDark} help={null}><input type="number" min={1} max={99} value={r.order} onChange={e => onChange({ order: Number(e.target.value) })} style={recordInputStyle(isDark)} /></Field>
+        <Field label="Full name" isDark={isDark} help={null}><input value={r.name} onChange={e => onChange({ name: e.target.value })} placeholder="Jane Smith" style={recordInputStyle(isDark)} /></Field>
+        <Field label="Email" isDark={isDark} help={null}><input type="email" value={r.email} onChange={e => onChange({ email: e.target.value })} placeholder="jane@company.com" style={recordInputStyle(isDark)} /></Field>
         <Field label="What they do" isDark={isDark} help={null}>
-          <select value={r.type} onChange={e => onChange({ type: e.target.value as RecipientType })} style={inputStyle(t)}>
+          <select value={r.type} onChange={e => onChange({ type: e.target.value as RecipientType })} style={recordInputStyle(isDark)}>
             {(Object.keys(RECIPIENT_TYPE_LABEL) as RecipientType[]).map(k => <option key={k} value={k}>{RECIPIENT_TYPE_LABEL[k]}</option>)}
           </select>
         </Field>
-        <Field label="Role (label)" isDark={isDark} help={null}><input value={r.role} onChange={e => onChange({ role: e.target.value })} placeholder="Customer" style={inputStyle(t)} /></Field>
+        <Field label="Role (label)" isDark={isDark} help={null}><input value={r.role} onChange={e => onChange({ role: e.target.value })} placeholder="Customer" style={recordInputStyle(isDark)} /></Field>
         <div style={{ display: "flex", gap: 4, paddingBottom: 2 }}>
           {iconBtn("chevron-left", "Move up", () => onMove(-1), index === 0)}
           {iconBtn("chevron-right", "Move down", () => onMove(1), index === count - 1)}
@@ -322,7 +351,7 @@ function RecipientRow({ isDark, r, index, count, onChange, onMove, onRemove }: {
         {r.type === "signer" ? "Signs the document." : r.type === "cc" ? "Gets a copy when everyone has signed; does not sign." : "Must open and view the document; does not sign."}{" "}
         <button type="button" onClick={() => setShowNote(v => !v)} style={{ background: "none", border: "none", color: t.accent, cursor: "pointer", fontSize: 11.5, padding: 0 }}>{showNote ? "Hide private message" : "Add a private message"}</button>
       </div>
-      {showNote && <textarea value={r.note ?? ""} onChange={e => onChange({ note: e.target.value })} rows={2} placeholder="Only this person sees this message." style={{ ...inputStyle(t), resize: "vertical", fontFamily: "inherit" }} />}
+      {showNote && <textarea value={r.note ?? ""} onChange={e => onChange({ note: e.target.value })} rows={2} placeholder="Only this person sees this message." style={{ ...recordInputStyle(isDark), resize: "vertical", fontFamily: "inherit" }} />}
     </div>
   );
 }
@@ -348,15 +377,15 @@ function PlacementEditor({ isDark, r, onChange }: { isDark: boolean; r: Recipien
       <div style={{ fontSize: 11.5, color: t.dim }}>{MODES.find(m => m.id === p.mode)?.help}</div>
       {p.mode === "anchor" && (
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end" }}>
-          <div style={{ flex: "1 1 260px" }}><Field label="Place next to this text" isDark={isDark} help={null}><input value={p.anchorText ?? ""} onChange={e => set({ anchorText: e.target.value })} style={inputStyle(t)} /></Field></div>
+          <div style={{ flex: "1 1 260px" }}><Field label="Place next to this text" isDark={isDark} help={null}><input value={p.anchorText ?? ""} onChange={e => set({ anchorText: e.target.value })} style={recordInputStyle(isDark)} /></Field></div>
           {ANCHOR_PRESETS.map(a => <GhostButton key={a} isDark={isDark} label={a} onClick={() => set({ anchorText: a })} />)}
         </div>
       )}
       {p.mode === "fixed" && (
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <div style={{ width: 110 }}><Field label="Page" isDark={isDark} help={null}><input type="number" min={1} value={p.page ?? 1} onChange={e => set({ page: Number(e.target.value) })} style={inputStyle(t)} /></Field></div>
+          <div style={{ width: 110 }}><Field label="Page" isDark={isDark} help={null}><input type="number" min={1} value={p.page ?? 1} onChange={e => set({ page: Number(e.target.value) })} style={recordInputStyle(isDark)} /></Field></div>
           <div style={{ width: 200 }}><Field label="Position" isDark={isDark} help={null}>
-            <select value={p.position ?? "bottom-left"} onChange={e => set({ position: e.target.value as FixedPosition })} style={inputStyle(t)}>{POSITIONS.map(x => <option key={x.id} value={x.id}>{x.label}</option>)}</select>
+            <select value={p.position ?? "bottom-left"} onChange={e => set({ position: e.target.value as FixedPosition })} style={recordInputStyle(isDark)}>{POSITIONS.map(x => <option key={x.id} value={x.id}>{x.label}</option>)}</select>
           </Field></div>
         </div>
       )}

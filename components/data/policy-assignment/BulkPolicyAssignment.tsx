@@ -2,8 +2,10 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Ic } from "@/components/data/dashboardShell";
-import { tokens, inputStyle, PrimaryButton, GhostButton, Spinner, ErrorPanel, EmptyState } from "@/components/data/quotes/shared";
-import { Modal, Panel, StatusPill } from "@/components/data/billing/billingUi";
+import { tokens, GhostButton, Spinner, ErrorPanel, EmptyState } from "@/components/data/quotes/shared";
+import { StatusPill } from "@/components/data/billing/billingUi";
+import { RecordPreviewScreen, RecordSuccessScreen } from "@/components/forms/RecordReview";
+import { RecordSection, RecordFormFooter, RecordGhostButton, RecordPrimaryButton, JsonPreviewSection, recordFormColors, recordInputStyle } from "@/components/forms/RecordForm";
 import FieldHelp from "@/components/help/FieldHelp";
 import { useNotify } from "@/components/notifications/SalesforceSuccessContext";
 import { quoteApiGet, quoteApiPost, toErrorPanelData, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
@@ -150,7 +152,6 @@ export default function BulkPolicyAssignment({ isDark, kind, onAssigned, onClose
       setReloadToken(n => n + 1); // re-read the eligible list from Salesforce
     } catch (err) {
       setSubmitError(toErrorPanelData(err, `Could not assign the ${L.policy}`));
-      setConfirming(false);
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
@@ -174,18 +175,87 @@ export default function BulkPolicyAssignment({ isDark, kind, onAssigned, onClose
     </div>
   );
 
-  return (
-    <Panel isDark={isDark} title="Bulk Product Assignment" icon="layers"
-      right={onClose ? <GhostButton label="Close" icon="x" isDark={isDark} onClick={onClose} /> : undefined}>
-      <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-        <p style={{ margin: 0, fontSize: 12.5, color: t.body }}>
-          Assign one existing {L.policy} to many products at once. Only products with <b>no {L.policy}</b> are listed — their{" "}
-          {kind === "billing" ? "Tax" : "Billing"} Policy doesn&apos;t matter. Existing assignments are never overwritten; every product is re-checked in Salesforce right before it&apos;s updated.
-        </p>
+  const requestPreview = useMemo(() => ({
+    request: `POST ${base}/assign`,
+    body: { policyId: policyId || null, productIds: [...selection.keys()] },
+    reads: [`GET ${base}/policies`, ...(policyId ? [`GET ${base}/eligible-products?policyId=${policyId}${debouncedQ ? `&q=${encodeURIComponent(debouncedQ)}` : ""}`] : [])],
+  }), [base, policyId, selection, debouncedQ]);
 
-        {/* Step 1 — policy */}
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {sectionLabel(1, `Select ${L.policy}`)}
+  /* ── Preview Record (replaces the old confirm modal) ── */
+  if (confirming) {
+    const policyName = selectedPolicy?.name ?? policyCheck?.name ?? "";
+    return (
+      <RecordPreviewScreen
+        isDark={isDark}
+        objectLabel={`${L.policy} Assignment`}
+        recordName={`${policyName} → ${selection.size} product${selection.size === 1 ? "" : "s"}`}
+        icon="link"
+        fields={[
+          { label: L.policy, value: `${policyName}${selectedPolicy?.status ? ` (${selectedPolicy.status})` : ""}` },
+          { label: "Products", value: String(selection.size) },
+          { label: "Salesforce field", value: `Product2.${policies?.field ?? "policy field"}` },
+          ...(itemSummary ? [{ label: `${kind === "tax" ? "Tax" : "Billing"} Treatment Items`, value: MODE_LABEL[itemSummary.mode] }] : []),
+          ...(itemSummary?.treatmentName ? [{ label: "Treatment", value: `${itemSummary.treatmentName}${itemSummary.treatmentStatus ? ` (${itemSummary.treatmentStatus})` : ""}` }] : []),
+          ...(itemSummary?.mode === "tax-per-product" ? [{ label: "Tax Code", value: itemSummary.resolvedTaxCode ?? "Not configured (left empty)" }] : []),
+        ]}
+        checks={[
+          { ok: true, text: <>Each product is re-checked first: any that already has a {L.policy} — including one assigned by someone else since this list loaded — is skipped and reported, never overwritten.</> },
+          ...(itemSummary?.mode === "tax-per-product" ? [{ ok: true, icon: "info", text: <>Before each product is linked, its Tax Treatment Item under &ldquo;{itemSummary.treatmentName}&rdquo; is reused or created with Tax Code {itemSummary.resolvedTaxCode ?? "not configured"} — resolved from the policy&apos;s {itemSummary.taxCodeSource === "tax-engine" ? "Tax Engine" : "Tax Treatment"}. Existing items keep their Tax Code. A product whose item can&apos;t be configured is not linked.</> }] : []),
+          ...(itemSummary?.mode === "billing-shared" ? [{ ok: true, icon: "info", text: "Billing Treatment Items are shared by every product on this policy — none are created; the shared item is verified for each product." }] : []),
+          ...(policyCheck?.warnings ?? []).map(w => ({ ok: false, text: w })),
+          ...(policyCheck?.blockers ?? []).map(b => ({ ok: false, icon: "x", text: b })),
+        ]}
+        checksTitle="PRE-SAVE CHECKS"
+        saving={submitting}
+        savingLabel="Assigning…"
+        createLabel="Confirm Assignment"
+        disabled={!policyId || selection.size === 0 || blocked}
+        error={submitError ? <><strong>{submitError.title}:</strong> {submitError.message}</> : undefined}
+        onBack={() => { if (!submitting) { setConfirming(false); setSubmitError(null); } }}
+        backLabel="Back to Selection"
+        onCancel={onClose}
+        onCreate={() => { void assign(); }}
+      >
+        <div style={{ border: `1px solid ${t.border}`, borderRadius: 12, padding: "10px 14px", background: t.surfaceAlt }}>
+          <div style={{ fontSize: 11, fontWeight: 800, letterSpacing: 0.4, textTransform: "uppercase", color: t.dim, marginBottom: 6 }}>Selected products ({selection.size})</div>
+          <div style={{ maxHeight: 220, overflowY: "auto", fontSize: 12, color: t.body }}>
+            {[...selection.values()].slice(0, 200).map(p => <div key={p.id} style={{ padding: "2px 0" }}>{p.name}{p.code ? <span style={{ color: t.dim }}> — {p.code}</span> : null}</div>)}
+            {selection.size > 200 && <div style={{ color: t.dim }}>…and {selection.size - 200} more</div>}
+          </div>
+        </div>
+        {submitError && <ErrorPanel isDark={isDark} error={submitError} />}
+      </RecordPreviewScreen>
+    );
+  }
+
+  /* ── Record Created (per-product results) ── */
+  if (result) {
+    const issues = result.failed > 0 || result.incomplete > 0;
+    return (
+      <RecordSuccessScreen
+        isDark={isDark}
+        objectLabel={`${L.policy} Assignment`}
+        title={issues ? `${L.policy} Assignment Completed with Issues` : `${L.policy} Assigned`}
+        recordId={result.policy.id}
+        recordName={result.policy.name}
+        message={`${result.assigned} assigned · ${result.skipped} skipped${result.incomplete ? ` · ${result.incomplete} incomplete` : ""} · ${result.failed} failed`}
+        onCreateAnother={() => { setResult(null); setSubmitError(null); }}
+        createAnotherLabel="+ Assign More Products"
+        onReturn={onClose}
+        returnLabel="Close"
+      >
+        <ResultSummary isDark={isDark} result={result} kindLabel={L.policy} onRetry={retryFailed} />
+      </RecordSuccessScreen>
+    );
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 24 }}>
+        <RecordSection isDark={isDark} icon="shield" label={`1 · Select ${L.policy}`} index={0} columns={0}
+          right={onClose ? <RecordGhostButton isDark={isDark} small label="Close" icon="x" onClick={onClose} /> : undefined}
+          description={<>Assign one existing {L.policy} to many products at once. Only products with <b>no {L.policy}</b> are listed — their{" "}
+          {kind === "billing" ? "Tax" : "Billing"} Policy doesn&apos;t matter. Existing assignments are never overwritten; every product is re-checked in Salesforce right before it&apos;s updated.</>}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {policiesError && <ErrorPanel isDark={isDark} error={policiesError} />}
           {!policies && !policiesError && <div style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12.5, color: t.dim }}><Spinner isDark={isDark} /> Loading {L.policies} from Salesforce…</div>}
           {policies && policies.policies.length === 0 && (
@@ -196,7 +266,7 @@ export default function BulkPolicyAssignment({ isDark, kind, onAssigned, onClose
               {policies.policies.length > 8 && (
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: "1 1 180px", minWidth: 0 }}>
                   <span style={{ fontSize: 11, fontWeight: 600, color: t.dim }}>Search policies</span>
-                  <input value={policyFilter} onChange={e => setPolicyFilter(e.target.value)} placeholder="Filter by name…" style={inputStyle(t)} />
+                  <input value={policyFilter} onChange={e => setPolicyFilter(e.target.value)} placeholder="Filter by name…" style={recordInputStyle(isDark)} />
                 </label>
               )}
               <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: "2 1 260px", minWidth: 0 }}>
@@ -204,7 +274,7 @@ export default function BulkPolicyAssignment({ isDark, kind, onAssigned, onClose
                   Select {L.policy}
                   <FieldHelp isDark={isDark} label={`Select ${L.policy}`} entry={{ text: `The existing ${L.policy} to assign. Its status and how many products already use it are shown. ${kind === "billing" ? "Its Billing Treatment chain is validated before anything is written." : "Inactive policies can't be assigned; Draft policies can, but Salesforce won't calculate tax with them until they're Active."}` }} />
                 </span>
-                <select value={policyId} onChange={e => choosePolicy(e.target.value)} style={{ ...inputStyle(t), cursor: "pointer" }} aria-label={`Select ${L.policy}`}>
+                <select value={policyId} onChange={e => choosePolicy(e.target.value)} style={{ ...recordInputStyle(isDark), cursor: "pointer" }} aria-label={`Select ${L.policy}`}>
                   <option value="">Choose a {L.policy}…</option>
                   {visiblePolicies.map(p => (
                     <option key={p.id} value={p.id}>{p.name}{p.status ? ` — ${p.status}` : ""}{p.productCount !== null ? ` · ${p.productCount} product${p.productCount === 1 ? "" : "s"}` : ""}</option>
@@ -220,16 +290,17 @@ export default function BulkPolicyAssignment({ isDark, kind, onAssigned, onClose
             </div>
           )}
         </div>
+        </RecordSection>
 
         {itemSummary && <TreatmentItemPanel key={policyId} isDark={isDark} kind={kind} summary={itemSummary} />}
 
         {/* Steps 2–3 — eligible products + selection */}
         {policyId && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {sectionLabel(2, `Products without a ${L.policy}`)}
+          <RecordSection isDark={isDark} icon="package" label={`2 · Products without a ${L.policy}`} index={1} columns={0}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
               <div style={{ flex: "1 1 220px", position: "relative", minWidth: 0 }}>
-                <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search by product name or code…" aria-label="Search eligible products" style={{ ...inputStyle(t), paddingLeft: 30 }} />
+                <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search by product name or code…" aria-label="Search eligible products" style={{ ...recordInputStyle(isDark), paddingLeft: 30 }} />
                 <span style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", color: t.dim, display: "inline-flex" }}><Ic n="search" s={13} /></span>
               </div>
               <GhostButton label={selectingAll ? "Selecting…" : "Select All Eligible"} icon="check-circle" isDark={isDark} disabled={selectingAll || loadingList || !current?.total || blocked} onClick={selectAllEligible} />
@@ -292,46 +363,24 @@ export default function BulkPolicyAssignment({ isDark, kind, onAssigned, onClose
               </div>
             )}
           </div>
+          </RecordSection>
         )}
 
-        {/* Step 4 — assign */}
+        {/* Step 3 — assign */}
         {policyId && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {sectionLabel(3, "Assign")}
-            <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-              <PrimaryButton label={submitting ? "Assigning…" : `Assign ${L.policy}${selection.size ? ` to ${selection.size} Product${selection.size === 1 ? "" : "s"}` : ""}`} icon="link" isDark={isDark}
+          <div className="rounded-xl overflow-hidden" style={{ border: recordFormColors(isDark).cardBorder }}>
+            <RecordFormFooter isDark={isDark} left={selectedPolicy ? <span style={{ fontSize: 12, color: t.dim }}>Selected {L.policy}: <b style={{ color: t.heading }}>{selectedPolicy.name}</b></span> : undefined}>
+              <RecordPrimaryButton isDark={isDark} busy={submitting} busyLabel="Assigning…" label={`Assign ${L.policy}${selection.size ? ` to ${selection.size} Product${selection.size === 1 ? "" : "s"}` : ""}`} icon="link"
                 disabled={!policyId || selection.size === 0 || submitting || blocked || loadingList} onClick={() => setConfirming(true)} />
-              {selectedPolicy && <span style={{ fontSize: 12, color: t.dim }}>Selected {L.policy}: <b style={{ color: t.heading }}>{selectedPolicy.name}</b></span>}
-            </div>
-            {submitError && <ErrorPanel isDark={isDark} error={submitError} />}
+            </RecordFormFooter>
           </div>
         )}
+        {submitError && <ErrorPanel isDark={isDark} error={submitError} />}
 
-        {result && <ResultSummary isDark={isDark} result={result} kindLabel={L.policy} onRetry={retryFailed} />}
-      </div>
 
-      {confirming && (
-        <Modal isDark={isDark} title={`Assign ${L.policy} to ${selection.size} product${selection.size === 1 ? "" : "s"}?`} tone="warn"
-          actions={<>
-            <GhostButton label="Cancel" isDark={isDark} disabled={submitting} onClick={() => setConfirming(false)} />
-            <PrimaryButton label={submitting ? "Assigning…" : "Confirm Assignment"} icon="check" isDark={isDark} disabled={submitting} onClick={assign} />
-          </>}>
-          <div><b>{L.policy}:</b> {selectedPolicy?.name ?? policyCheck?.name}{selectedPolicy?.status ? ` (${selectedPolicy.status})` : ""}</div>
-          <div><b>Products:</b> {selection.size}</div>
-          <div>
-            Salesforce will set <code>Product2.{policies?.field}</code> to this policy on each selected product. Each product is re-checked first:
-            any that already has a {L.policy} — including one assigned by someone else since this list loaded — is skipped and reported, never overwritten.
-          </div>
-          {itemSummary?.mode === "tax-per-product" && <div style={{ fontSize: 12 }}>Before each product is linked, its Tax Treatment Item under &ldquo;{itemSummary.treatmentName}&rdquo; is reused or created with Tax Code {itemSummary.resolvedTaxCode ? <b>{itemSummary.resolvedTaxCode}</b> : <b>not configured (left empty)</b>} — resolved from the policy&apos;s {itemSummary.taxCodeSource === "tax-engine" ? "Tax Engine" : "Tax Treatment"}. Existing items keep their Tax Code. A product whose item can&apos;t be configured is not linked.</div>}
-          {itemSummary?.mode === "billing-shared" && <div style={{ fontSize: 12 }}>Billing Treatment Items are shared by every product on this policy — none are created; the shared item is verified for each product.</div>}
-          {policyCheck?.warnings.map((w, i) => <div key={i} style={{ color: t.warn, fontSize: 12 }}>{w}</div>)}
-          <div style={{ maxHeight: 140, overflowY: "auto", fontSize: 12, color: t.dim, border: `1px solid ${t.border}`, borderRadius: 8, padding: "6px 10px" }}>
-            {[...selection.values()].slice(0, 50).map(p => <div key={p.id}>{p.name}{p.code ? ` — ${p.code}` : ""}</div>)}
-            {selection.size > 50 && <div>…and {selection.size - 50} more</div>}
-          </div>
-        </Modal>
-      )}
-    </Panel>
+        <JsonPreviewSection isDark={isDark} data={requestPreview} description={`The assignment request sent when you confirm (Product2.${policies?.field ?? "policy field"} is set on each selected product), and the reads that fill this page.`} />
+
+    </div>
   );
 }
 

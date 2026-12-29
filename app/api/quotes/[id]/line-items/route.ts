@@ -1,10 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
-import { soqlEscape } from "@/lib/salesforce/client";
+import { soqlEscape, type SalesforceClient } from "@/lib/salesforce/client";
 import { requireSFClient, sfErrorResponse } from "@/lib/salesforce/serverSession";
 import { resolveQuoteLineItemFieldSchema } from "@/lib/quotes/metadata/lineItemFields";
-import { resolveBundleObjectDiscovery, resolveQuoteLineRelationshipSchema } from "@/lib/quotes/metadata/relationshipFields";
 import { createQuoteLineItems } from "@/lib/quotes/server/lineItemCreate";
-import type { ExistingQuoteLineItem, QuoteLineItemDraft } from "@/lib/quotes/types";
+import { readQuoteLineTree } from "@/lib/quotes/server/readLineItems";
+import type { LineItemCreationResult, QuoteLineItemDraft } from "@/lib/quotes/types";
+import { flattenDraftTree } from "@/lib/quotes/pricing/calc";
+import { resolveQuoteCurrency } from "@/lib/quotes/server/currency";
+import { abpcContextFor } from "@/lib/pricing-rules/attribute-combination/server/context";
+import { priceNewQuoteLines, type NewLineAttributePricing } from "@/lib/pricing-rules/attribute-combination/server/quoteIntegration";
+import { autoRouteQuote, syncPlanDefault, type AutoRouteResult, type PlanDefaultSync } from "@/lib/pricing-rules/formula-pricing/server/quoteRouting";
+import { quotePricingInsight } from "@/lib/quotes/server/linePricingInsight";
+
+export const maxDuration = 120;
 
 type Params = { params: Promise<{ id: string }> };
 
@@ -26,12 +34,65 @@ export async function POST(req: NextRequest, { params }: Params) {
   }
 
   try {
+    const ctx = await abpcContextFor(req, client).catch(() => null);
+    // Formula pricing: when a product being added has an active formula, route the quote to the formula procedure
+    // BEFORE the lines are priced, so Salesforce prices them with it. Best effort — never blocks adding the lines.
+    let formulaRouting: AutoRouteResult | { procedure: null; message: string } | null = null;
+    if (ctx) {
+      try { formulaRouting = await autoRouteQuote(ctx, quoteId, flattenDraftTree(draftRoots).map(d => d.productId)); }
+      catch (err) { formulaRouting = { procedure: null, message: `Couldn't check formula pricing for these products: ${err instanceof Error ? err.message : String(err)}` }; }
+    }
+    // Lines on a quote with a blank Pricing Procedure are priced by the plan's catch-all route: keep it on the org's CURRENT
+    // default procedure (changed in Setup after the plan was built), BEFORE the lines are priced. Best effort.
+    let defaultRouting: PlanDefaultSync | { changed: false; message: string } | null = null;
+    try { defaultRouting = await syncPlanDefault(client); }
+    catch (err) { defaultRouting = { changed: false, message: `Couldn't check the quote pricing plan against the org's default procedure: ${err instanceof Error ? err.message : String(err)}` }; }
     const result = await createQuoteLineItems(client, quoteId, pricebookId, draftRoots);
-    return NextResponse.json(result, { status: result.success ? 201 : 422 });
+    if (!result.success) return NextResponse.json(result, { status: 422 });
+    // Attribute-based pricing: lines whose product has an active Attribute Pricing Combination procedure are priced
+    // from the attribute values chosen when the line was added. Best effort — the lines are already created.
+    let attributePricing: NewLineAttributePricing | { ran: false; message: string } = { ran: false, message: "" };
+    try {
+      if (ctx) attributePricing = await priceNewQuoteLines(ctx, quoteId, flattenDraftTree(draftRoots).map(d => d.productId), result.createdIds);
+    } catch (err) {
+      attributePricing = { ran: false, message: `The lines were created, but attribute-based pricing couldn't run: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    // The read-back above happened BEFORE attribute pricing, so re-read the final, saved prices (Net* when Salesforce
+    // priced the line, else Sales Price) — what the seller sees here must match Salesforce's Calculation Details.
+    let refreshedLineItems = result.refreshedLineItems;
+    refreshedLineItems = await rereadPrices(client, refreshedLineItems).catch(() => refreshedLineItems);
+    const currencyIsoCode = await resolveQuoteCurrency(client, quoteId).catch(() => null);
+    const pricingInsight = await quotePricingInsight(client, quoteId, ctx?.orgId ?? null).catch(() => null);
+    return NextResponse.json({ ...result, refreshedLineItems, attributePricing, formulaRouting, defaultRouting, pricingInsight, currencyIsoCode }, { status: 201 });
   } catch (err) {
     return sfErrorResponse(err, "Failed to create line items");
   }
 }
+
+type Refreshed = LineItemCreationResult["refreshedLineItems"];
+
+/** Current saved unit/total price of each line, preferring Revenue Cloud's Net* fields when Salesforce filled them. */
+async function rereadPrices(client: SalesforceClient, items: Refreshed): Promise<Refreshed> {
+  const flat: Refreshed = [];
+  const walk = (ns: Refreshed) => { for (const n of ns) { flat.push(n); walk(n.children); } };
+  walk(items);
+  if (flat.length === 0) return items;
+  const schema = await resolveQuoteLineItemFieldSchema(client);
+  const f = { unit: schema.unitPriceField?.apiName, total: schema.totalPriceField?.apiName, netUnit: schema.netUnitPriceField?.apiName, netTotal: schema.netTotalPriceField?.apiName };
+  const fields = ["Id", ...new Set(Object.values(f).filter((x): x is string => !!x))];
+  const rows = (await client.query<Record<string, unknown>>(`SELECT ${fields.join(", ")} FROM QuoteLineItem WHERE Id IN (${flat.map(n => `'${soqlEscape(n.id)}'`).join(",")})`)).records;
+  const byId = new Map(rows.map(r => [String(r.Id), r]));
+  const num = (r: Record<string, unknown>, k?: string) => (k && typeof r[k] === "number" ? (r[k] as number) : null);
+  const update = (ns: Refreshed): Refreshed => ns.map(n => {
+    const r = byId.get(n.id);
+    if (!r) return { ...n, children: update(n.children) };
+    const unit = num(r, f.netUnit) || num(r, f.unit);
+    const total = num(r, f.netTotal) || num(r, f.total);
+    return { ...n, unitPrice: unit ?? n.unitPrice, totalPrice: total ?? n.totalPrice, children: update(n.children) };
+  });
+  return update(items);
+}
+
 
 // GET /api/quotes/[id]/line-items — existing QLIs, hierarchy reconstructed from whichever
 // native mechanism the org actually supports (§4.8, §5.5); flat with hierarchySupported:false otherwise.
@@ -42,124 +103,9 @@ export async function GET(req: NextRequest, { params }: Params) {
   const { id: quoteId } = await params;
 
   try {
-    const qliSchema = await resolveQuoteLineItemFieldSchema(client);
-    const discovery = await resolveBundleObjectDiscovery(client);
-    const qlrSchema = await resolveQuoteLineRelationshipSchema(client, discovery);
-
-    const selectFields = ["Id"];
-    // Dot-walk the product relationship using Describe's own relationshipName
-    // (e.g. "Product2" for Product2Id) — never guessed by stripping "Id".
-    if (qliSchema.productField) {
-      selectFields.push(qliSchema.productField.apiName);
-      if (qliSchema.productField.relationshipName) selectFields.push(`${qliSchema.productField.relationshipName}.Name`);
-    }
-    if (qliSchema.quantityField) selectFields.push(qliSchema.quantityField.apiName);
-    if (qliSchema.unitPriceField) selectFields.push(qliSchema.unitPriceField.apiName);
-    if (qliSchema.listPriceField) selectFields.push(qliSchema.listPriceField.apiName);
-    if (qliSchema.discountField) selectFields.push(qliSchema.discountField.apiName);
-    if (qliSchema.totalPriceField) selectFields.push(qliSchema.totalPriceField.apiName);
-    if (qliSchema.netUnitPriceField) selectFields.push(qliSchema.netUnitPriceField.apiName);
-    if (qliSchema.netTotalPriceField) selectFields.push(qliSchema.netTotalPriceField.apiName);
-    if (qliSchema.pricingStatusField) selectFields.push(qliSchema.pricingStatusField.apiName);
-    if (qlrSchema.mechanism === "self-reference") {
-      if (qlrSchema.mainQuoteLineField) selectFields.push(qlrSchema.mainQuoteLineField.apiName);
-      if (qlrSchema.associatedQuoteLineField) selectFields.push(qlrSchema.associatedQuoteLineField.apiName);
-    }
-
-    const quoteFilterField = qliSchema.quoteField?.apiName ?? "QuoteId";
-    const res = await client.query<Record<string, unknown>>(
-      `SELECT ${[...new Set(selectFields)].join(", ")} FROM QuoteLineItem WHERE ${quoteFilterField} = '${soqlEscape(quoteId)}' LIMIT 2000`,
-    );
-
-    const nodeById = new Map<string, ExistingQuoteLineItem>();
-    const productRelName = qliSchema.productField?.relationshipName ?? null;
-    for (const row of res.records) {
-      const productRel = productRelName ? (row[productRelName] as Record<string, unknown> | undefined) : undefined;
-      // §$0.00 pricing bug: on reload, prefer Revenue Cloud's own
-      // NetUnitPrice/NetTotalPrice over plain UnitPrice/TotalPrice whenever
-      // this org exposes them — same rule as the just-created path
-      // (lib/quotes/server/lineItemCreate.ts readBackLineItems), so a
-      // reloaded Quote shows the same authoritative price it showed right
-      // after creation, not $0.00.
-      const rawUnitPrice = qliSchema.netUnitPriceField
-        ? (row[qliSchema.netUnitPriceField.apiName] as number | null | undefined)
-        : qliSchema.unitPriceField ? (row[qliSchema.unitPriceField.apiName] as number | null | undefined) : undefined;
-      const rawTotalPrice = qliSchema.netTotalPriceField
-        ? (row[qliSchema.netTotalPriceField.apiName] as number | null | undefined)
-        : qliSchema.totalPriceField ? (row[qliSchema.totalPriceField.apiName] as number | null | undefined) : undefined;
-      nodeById.set(row.Id as string, {
-        id: row.Id as string,
-        productId: qliSchema.productField ? ((row[qliSchema.productField.apiName] as string) ?? "") : "",
-        productName: (productRel?.Name as string) ?? "Unknown product",
-        quantity: qliSchema.quantityField ? ((row[qliSchema.quantityField.apiName] as number) ?? 1) : 1,
-        unitPrice: rawUnitPrice ?? 0,
-        listPrice: qliSchema.listPriceField ? ((row[qliSchema.listPriceField.apiName] as number) ?? 0) : 0,
-        discount: qliSchema.discountField ? ((row[qliSchema.discountField.apiName] as number) ?? 0) : 0,
-        totalPrice: rawTotalPrice ?? 0,
-        pricingStatus: qliSchema.pricingStatusField ? ((row[qliSchema.pricingStatusField.apiName] as string) ?? null) : null,
-        // Set below once bundle-relationship edges are resolved (relationship-object
-        // mechanism) — a standalone/root line always stays false (it's never a bundle child).
-        pricingInclusion: false,
-        parentDraftId: null,
-        rootItemId: qlrSchema.mechanism === "self-reference" && qlrSchema.mainQuoteLineField ? ((row[qlrSchema.mainQuoteLineField.apiName] as string) ?? null) : null,
-        parentItemId: qlrSchema.mechanism === "self-reference" && qlrSchema.associatedQuoteLineField ? ((row[qlrSchema.associatedQuoteLineField.apiName] as string) ?? null) : null,
-        children: [],
-      });
-    }
-
-    let hierarchySupported = false;
-    if (qlrSchema.mechanism === "relationship-object" && qlrSchema.objectName && qlrSchema.mainQuoteLineField && qlrSchema.associatedQuoteLineField) {
-      hierarchySupported = true;
-      const idList = [...nodeById.keys()].map(i => `'${soqlEscape(i)}'`).join(",");
-      if (idList) {
-        try {
-          const edgeSelectFields = [qlrSchema.mainQuoteLineField.apiName, qlrSchema.associatedQuoteLineField.apiName];
-          if (qlrSchema.pricingInclusionField) edgeSelectFields.push(qlrSchema.pricingInclusionField.apiName);
-          const edgeRes = await client.query<Record<string, unknown>>(
-            `SELECT ${[...new Set(edgeSelectFields)].join(", ")} FROM ${qlrSchema.objectName} WHERE ${qlrSchema.mainQuoteLineField.apiName} IN (${idList})`,
-          );
-          const childIds = new Set<string>();
-          for (const edge of edgeRes.records) {
-            const parentId = edge[qlrSchema.mainQuoteLineField.apiName] as string;
-            const childId = edge[qlrSchema.associatedQuoteLineField.apiName] as string;
-            const parent = nodeById.get(parentId);
-            const child = nodeById.get(childId);
-            if (parent && child) {
-              parent.children.push(child);
-              childIds.add(childId);
-              // The relationship record already carries an explicit, real
-              // AssociatedQuoteLinePricing/IsComponentPriceIncluded value
-              // (resolved at creation time, §Bundle Pricing) — read it back
-              // rather than re-guessing a default here.
-              if (qlrSchema.pricingInclusionField) {
-                const raw = edge[qlrSchema.pricingInclusionField.apiName];
-                child.pricingInclusion = qlrSchema.pricingInclusionKind === "picklist"
-                  ? raw === qlrSchema.pricingInclusionIncludedValue
-                  : !!raw;
-              }
-            }
-          }
-          const roots = [...nodeById.values()].filter(n => !childIds.has(n.id));
-          return NextResponse.json({ success: true, lineItems: roots, hierarchySupported });
-        } catch {
-          hierarchySupported = false;
-        }
-      }
-    } else if (qlrSchema.mechanism === "self-reference") {
-      hierarchySupported = true;
-      const childIds = new Set<string>();
-      for (const node of nodeById.values()) {
-        if (node.parentItemId && nodeById.has(node.parentItemId)) {
-          nodeById.get(node.parentItemId)!.children.push(node);
-          childIds.add(node.id);
-        }
-      }
-      const roots = [...nodeById.values()].filter(n => !childIds.has(n.id));
-      return NextResponse.json({ success: true, lineItems: roots, hierarchySupported });
-    }
-
-    // Unsupported mechanism, or hierarchy query failed — return a genuinely flat list (§3.9: never imply a false hierarchy).
-    return NextResponse.json({ success: true, lineItems: [...nodeById.values()], hierarchySupported: false });
+    const ctx = await abpcContextFor(req, client).catch(() => null);
+    const [tree, pricingInsight] = await Promise.all([readQuoteLineTree(client, quoteId), quotePricingInsight(client, quoteId, ctx?.orgId ?? null).catch(() => null)]);
+    return NextResponse.json({ success: true, ...tree, pricingInsight });
   } catch (err) {
     return sfErrorResponse(err, "Failed to list existing line items");
   }

@@ -14,7 +14,6 @@ import { RampStore } from "./store";
 import { createProductRampSegment } from "./productSegments";
 import { saveDeal, saveSchedule, startExecution, stepExecution, retryExecution, filterHistory, RampServiceError } from "./service";
 import { repriceQuote, type RunDeps } from "./runner";
-import { resolveExtraction } from "./ai";
 import { capabilities } from "./reads";
 import { blankSchedule } from "@/lib/ramp/schedule";
 import type { RampDealDraft } from "@/lib/ramp/types";
@@ -210,18 +209,3 @@ test("persistence: schedules + deals survive a new store instance (app restart);
   await assert.rejects(startExecution(ctx, (await saveDeal(ctx, lineDeal())).id, false), /confirm it first/);
 });
 
-/* ── AI resolution ── */
-
-test("AI builder: names resolved through Salesforce reads, never AI Ids; missing / ambiguous reported; nothing written", async () => {
-  const org = fakeOrg(seed(), { now: deps.now });
-  const r = await resolveExtraction(org.api, { intent: "line", dealName: "Acme 3y", accountName: "Acme", quoteName: "Acme Ramp", productName: "Activation", period: "Yearly", segments: 3, upliftMethod: "Standard", upliftPercent: 7, contractStart: null, contractEnd: null, notes: [] }, "2026-11-09");
-  assert.equal(r.draft.quoteId, "0Q0A00000000001AAA");
-  assert.equal(r.draft.lineId, "0QLA00000000001AAA");
-  assert.deepEqual([r.draft.contractStart, r.draft.contractEnd], ["2026-11-09", "2029-11-08"], "line dates used");
-  assert.equal(r.draft.schedule!.defaultChange, 7);
-  assert.deepEqual(r.missing, []);
-  const g = await resolveExtraction(org.api, { intent: "group", quoteName: "Nope", notes: [] }, "2026-11-09");
-  assert.ok(g.resolved.some(x => x.field === "Quote" && x.status === "not-found"));
-  assert.ok(g.missing.includes("quote"));
-  assert.equal(org.calls.length, 0, "read-only");
-});

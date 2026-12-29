@@ -2,6 +2,7 @@
 
 import { useState, type ReactNode } from "react";
 import { tokens, inputStyle, PrimaryButton, GhostButton, ErrorPanel, Field } from "@/components/data/quotes/shared";
+import { RecordSection, RecordOutlineButton, RecordPrimaryButton, JsonPreviewSection } from "@/components/forms/RecordForm";
 import { Panel, Modal, LoadingRow } from "@/components/data/billing/billingUi";
 import { QuoteApiError, quoteApiGet, quoteApiPost, type ErrorPanelDataLike } from "@/lib/quotes/client/apiClient";
 import { isRecoverableCalculationError, resultNeedsPlan } from "@/lib/tax/calcRecovery";
@@ -371,17 +372,22 @@ export default function SalesforceTaxPanel({ isDark, initial, onNotReady }: { is
   }
   const base = { product: product ? { id: product.id } : null, accountId: account?.id ?? null, contactId: contact?.id ?? null, quantity: Number(f.quantity) || 1, unitPrice: f.unitPrice ? Number(f.unitPrice) : null, country: (country?.facts?.iso as string | undefined) ?? country?.code ?? null, state: (state?.facts?.iso as string | undefined) ?? state?.code ?? null };
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value });
+  const jsonPreview = {
+    request: "POST /api/taxes/calculation/salesforce",
+    bodies: { validate: { ...base, action: "validate" }, preview: { ...base, action: "preview" }, calculate: { ...base, action: "calculate" } },
+    ...(invoice ? { existingInvoice: { request: "POST /api/taxes/calculation/salesforce", body: { mode: "invoice", invoiceId: invoice.id, readOnly: true, waitMs: 0 } } } : {}),
+  };
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <Panel isDark={isDark} title="Tax Calculation" icon="zap">
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 8, alignItems: "start" }}>
-          <Field label="Customer account" isDark={isDark} hint={account?.facts?.billingComplete === false ? "No complete billing address — Calculate needs one." : undefined}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <RecordSection isDark={isDark} icon="zap" label="Tax Calculation" index={0}
+        description="Validate and Preview are read-only (Preview asks Salesforce to evaluate the decision table — a preview, not tax). Calculate with Salesforce validates first and then asks you to confirm each Salesforce step: order, activation, billing schedule, invoice. Only Salesforce's InvoiceLineTax is reported as tax.">
+          <Field label="Customer account" isDark={isDark} apiName="AccountId" hint={account?.facts?.billingComplete === false ? "No complete billing address — Calculate needs one." : undefined}>
             <SalesforceLookup isDark={isDark} object="Account" label="Customer account" value={account} onChange={setAccount} resolveText={initial?.account} placeholder="Search accounts by name or number…" />
           </Field>
-          <Field label="Contact (optional)" isDark={isDark}>
+          <Field label="Contact (optional)" isDark={isDark} apiName="ContactId">
             <SalesforceLookup isDark={isDark} object="Contact" label="Contact" value={contact} onChange={setContact} params={{ accountId: account?.id }} blockedReason={account ? null : "Select an account first"} placeholder="Defaults to the account's first contact" />
           </Field>
-          <Field label="Product" isDark={isDark}>
+          <Field label="Product *" isDark={isDark} apiName="Product2Id">
             <SalesforceLookup isDark={isDark} object="Product2" label="Product" value={product} onChange={setProduct} resolveText={initial?.product} placeholder="Search by name, code or Product2 Id…" />
           </Field>
           <Field label="Quantity" isDark={isDark}><input type="number" value={f.quantity} onChange={set("quantity")} style={inputStyle(t)} /></Field>
@@ -392,25 +398,19 @@ export default function SalesforceTaxPanel({ isDark, initial, onNotReady }: { is
           <Field label="State (no account)" isDark={isDark}>
             <SalesforceLookup isDark={isDark} object="GeoState" label="State" value={state} onChange={setState} params={{ country: base.country }} blockedReason={country ? null : "Select a country first"} placeholder="Optional" />
           </Field>
+        <div className="sm:col-span-2 flex gap-2 flex-wrap justify-end">
+          <RecordOutlineButton isDark={isDark} label={busy === "validate" ? "Validating…" : "Validate"} icon="check" disabled={!product || !!busy} onClick={() => void call({ ...base, action: "validate" }, "validate")} />
+          <RecordOutlineButton isDark={isDark} label={busy === "preview" ? "Previewing…" : "Preview Tax"} icon="eye" disabled={!product || !!busy} onClick={() => void call({ ...base, action: "preview" }, "preview")} />
+          <RecordPrimaryButton isDark={isDark} label="Calculate with Salesforce…" busyLabel="Validating…" busy={busy === "calculate"} icon="zap" disabled={!product || !account || !!busy} onClick={() => { setRunKey(`sftax-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`); void call({ ...base, action: "calculate" }, "calculate"); }} />
         </div>
-        <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
-          <GhostButton label={busy === "validate" ? "Validating…" : "Validate"} icon="check" isDark={isDark} disabled={!product || !!busy} onClick={() => void call({ ...base, action: "validate" }, "validate")} />
-          <GhostButton label={busy === "preview" ? "Previewing…" : "Preview Tax"} icon="eye" isDark={isDark} disabled={!product || !!busy} onClick={() => void call({ ...base, action: "preview" }, "preview")} />
-          <PrimaryButton label={busy === "calculate" ? "Validating…" : "Calculate with Salesforce…"} icon="zap" isDark={isDark} disabled={!product || !account || !!busy} onClick={() => { setRunKey(`sftax-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`); void call({ ...base, action: "calculate" }, "calculate"); }} />
-        </div>
-        <div style={{ fontSize: 11.5, color: t.dim, marginTop: 6 }}>Validate and Preview are read-only (Preview asks Salesforce to evaluate the decision table — a preview, not tax). Calculate with Salesforce validates first and then asks you to confirm each Salesforce step: order, activation, billing schedule, invoice. Only Salesforce&apos;s InvoiceLineTax is reported as tax.</div>
-      </Panel>
-      <Panel isDark={isDark} title="Existing invoice" icon="file-text">
-        <div style={{ display: "flex", gap: 8, alignItems: "end", flexWrap: "wrap" }}>
-          <div style={{ flex: "1 1 280px", maxWidth: 420 }}>
-            <Field label="Invoice" isDark={isDark}>
-              <SalesforceLookup isDark={isDark} object="Invoice" label="Invoice" value={invoice} onChange={setInvoice} placeholder="Search by invoice number or account…" />
-            </Field>
-          </div>
+      </RecordSection>
+      <RecordSection isDark={isDark} icon="file-text" label="Existing invoice" index={1}>
+          <Field label="Invoice" isDark={isDark} apiName="InvoiceId">
+            <SalesforceLookup isDark={isDark} object="Invoice" label="Invoice" value={invoice} onChange={setInvoice} placeholder="Search by invoice number or account…" />
+          </Field>
           {/* The selected Invoice's Id — the service re-reads it and rejects one that no longer exists before reading InvoiceLineTax. */}
-          <GhostButton label="Show Salesforce tax result" icon="search" isDark={isDark} disabled={!invoice || !!busy} onClick={() => void call({ mode: "invoice", invoiceId: invoice!.id, readOnly: true, waitMs: 0 }, "invoice")} />
-        </div>
-      </Panel>
+          <div className="flex items-end"><RecordOutlineButton isDark={isDark} label="Show Salesforce tax result" icon="search" disabled={!invoice || !!busy} onClick={() => void call({ mode: "invoice", invoiceId: invoice!.id, readOnly: true, waitMs: 0 }, "invoice")} /></div>
+      </RecordSection>
       {busy && <LoadingRow isDark={isDark} label={busy === "validate" ? "Validating the tax configuration in Salesforce…" : busy === "preview" ? "Validating and asking Salesforce to evaluate the decision table…" : busy === "calculate" ? "Validating before the first Salesforce step…" : busy === "invoice" ? "Reading the invoice from Salesforce…" : busy.endsWith("…") ? busy : "Running the confirmed Salesforce step and reading the result…"} />}
       {error && <ErrorPanel isDark={isDark} error={error} />}
       {r && <ResultView key={`${r.status}-${r.awaiting?.step ?? ""}-${r.orderId ?? ""}`} isDark={isDark} r={r} busy={!!busy} autoConfirm={last === "calculate"}
@@ -421,6 +421,7 @@ export default function SalesforceTaxPanel({ isDark, initial, onNotReady }: { is
       {planNote && autoPlan && <Notice isDark={isDark} tone="info">{planNote}</Notice>}
       {autoPlan && <CalculationPlanView key={autoPlan.key} isDark={isDark} embedded initialPlan={autoPlan.plan} initialSalesforce={autoPlan.salesforce}
         initial={{ product: product ? { id: product.id } : { name: "" }, account: account?.label ?? "", accountId: account?.id, country: base.country ?? "", state: base.state ?? "", taxCode: "", rate: "", basis: "", quantity: f.quantity, unitPrice: f.unitPrice, treatmentId: "", engineId: "" }} />}
+      <JsonPreviewSection isDark={isDark} data={jsonPreview} description="The requests these buttons send, built from the fields above. Each Salesforce write step after Calculate is confirmed separately." />
     </div>
   );
 }

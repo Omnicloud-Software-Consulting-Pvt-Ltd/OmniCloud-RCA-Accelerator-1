@@ -36,7 +36,7 @@ export default function BillingModuleDashboard({ isDark, moduleKey, status, onNa
   const { data, error, loading, reload } = useBillingData<BillingListResponse>(`Load ${def.label}`, status?.available === false ? null : `/api/billing/${moduleKey}?limit=25`);
 
   const parents = useMemo(() => BILLING_MODULES.filter(m => m.children?.includes(moduleKey)), [moduleKey]);
-  const groupLabel = def.group === "taxes" ? "Taxes" : BILLING_GROUPS.find(g => g.id === def.group)?.label ?? "Revenue Cloud Billing";
+  const groupLabel = def.group === "taxes" ? "Taxes" : def.group === "usage-management" ? "Usage Management" : def.group === "dro" ? "Dynamic Revenue Orchestrator" : BILLING_GROUPS.find(g => g.id === def.group)?.label ?? "Revenue Cloud Billing";
 
   const obj: DashboardObject = useMemo(() => {
     const breakdown = (status?.statusBreakdown ?? []).slice().sort((a, b) => b.count - a.count);
